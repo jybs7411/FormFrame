@@ -1,0 +1,216 @@
+{
+  "base_clip": "Idle",
+  "axes": [
+    [
+      1,
+      0,
+      0
+    ],
+    [
+      0,
+      0,
+      1
+    ],
+    [
+      0,
+      -1,
+      0
+    ]
+  ],
+  "joint_names": [
+    "nose",
+    "ear.L",
+    "ear.R",
+    "shoulder.L",
+    "shoulder.R",
+    "elbow.L",
+    "elbow.R",
+    "wrist.L",
+    "wrist.R",
+    "index.L",
+    "index.R",
+    "hip.L",
+    "hip.R",
+    "knee.L",
+    "knee.R",
+    "ankle.L",
+    "ankle.R",
+    "heel.L",
+    "heel.R",
+    "toe.L",
+    "toe.R"
+  ],
+  "bones": [
+    {
+      "bone": "hips",
+      "tip": "spine",
+      "from": "hip.L+hip.R",
+      "to": "shoulder.L+shoulder.R",
+      "lateral": [
+        "hip.L",
+        "hip.R"
+      ]
+    },
+    {
+      "bone": "chest",
+      "tip": "neck",
+      "from": "hip.L+hip.R",
+      "to": "shoulder.L+shoulder.R",
+      "lateral": [
+        "shoulder.L",
+        "shoulder.R"
+      ]
+    },
+    {
+      "bone": "neck",
+      "tip": "head",
+      "from": "shoulder.L+shoulder.R",
+      "to": "ear.L+ear.R",
+      "weight": 0.7
+    },
+    {
+      "bone": "upper_arm.L",
+      "tip": "forearm.L",
+      "from": "shoulder.L",
+      "to": "elbow.L"
+    },
+    {
+      "bone": "forearm.L",
+      "tip": "hand.L",
+      "from": "elbow.L",
+      "to": "wrist.L"
+    },
+    {
+      "bone": "thigh.L",
+      "tip": "shin.L",
+      "from": "hip.L",
+      "to": "knee.L"
+    },
+    {
+      "bone": "shin.L",
+      "tip": "foot.L",
+      "from": "knee.L",
+      "to": "ankle.L"
+    },
+    {
+      "bone": "foot.L",
+      "tip": "toe.L",
+      "from": "ankle.L",
+      "to": "toe.L"
+    },
+    {
+      "bone": "upper_arm.R",
+      "tip": "forearm.R",
+      "from": "shoulder.R",
+      "to": "elbow.R"
+    },
+    {
+      "bone": "forearm.R",
+      "tip": "hand.R",
+      "from": "elbow.R",
+      "to": "wrist.R"
+    },
+    {
+      "bone": "thigh.R",
+      "tip": "shin.R",
+      "from": "hip.R",
+      "to": "knee.R"
+    },
+    {
+      "bone": "shin.R",
+      "tip": "foot.R",
+      "from": "knee.R",
+      "to": "ankle.R"
+    },
+    {
+      "bone": "foot.R",
+      "tip": "toe.R",
+      "from": "ankle.R",
+      "to": "toe.R"
+    }
+  ],
+  "feet": [
+    {
+      "bones": [
+        "thigh.L",
+        "shin.L",
+        "foot.L"
+      ],
+      "joint": "ankle.L",
+      "contact": "L",
+      "pole": [
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "bones": [
+        "thigh.R",
+        "shin.R",
+        "foot.R"
+      ],
+      "joint": "ankle.R",
+      "contact": "R",
+      "pole": [
+        1,
+        0,
+        0
+      ]
+    }
+  ],
+  "swap_groups": [
+    [
+      [
+        "shoulder.L",
+        "shoulder.R"
+      ],
+      [
+        "elbow.L",
+        "elbow.R"
+      ],
+      [
+        "wrist.L",
+        "wrist.R"
+      ],
+      [
+        "index.L",
+        "index.R"
+      ]
+    ],
+    [
+      [
+        "hip.L",
+        "hip.R"
+      ],
+      [
+        "knee.L",
+        "knee.R"
+      ],
+      [
+        "ankle.L",
+        "ankle.R"
+      ],
+      [
+        "heel.L",
+        "heel.R"
+      ],
+      [
+        "toe.L",
+        "toe.R"
+      ]
+    ]
+  ],
+  "root": {
+    "bone": "hips",
+    "joint": "hip.L+hip.R",
+    "scale_bones": [
+      "thigh.L",
+      "foot.L"
+    ],
+    "scale_joints": [
+      "hip.L",
+      "ankle.L"
+    ]
+  }
+}

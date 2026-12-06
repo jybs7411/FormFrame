@@ -1,0 +1,688 @@
+use super::{
+    mask::*,
+    parts::*,
+    report::Report,
+    solver::{Solver, Stage, Symmetry},
+};
+use crate::{R, fail, json::*, math::*, model::*};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+// Collapse nearby vertices sharing a dominant joint, retaining their original skin and morph attributes.
+pub(super) fn proxy(mesh: &Mesh, target: usize) -> Mesh {
+    let mut cells = BTreeMap::new();
+    let mut selected = vec![];
+    let mut indices = vec![];
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for p in &mesh.verts {
+        for (i, x) in p.a().into_iter().enumerate() {
+            lo[i] = lo[i].min(x);
+            hi[i] = hi[i].max(x);
+        }
+    }
+    let mut resolution = (target as f64).sqrt().max(2.);
+    let faces = loop {
+        selected.clear();
+        indices.clear();
+        cells.clear();
+        let size = (0..3).map(|i| hi[i] - lo[i]).fold(1e-12, f64::max) / resolution;
+        for (i, p) in mesh.verts.iter().enumerate() {
+            let xyz = p.a();
+            let cell: [i64; 3] = std::array::from_fn(|k| ((xyz[k] - lo[k]) / size).floor() as i64);
+            let joint = mesh
+                .weights
+                .get(i)
+                .and_then(|ws| ws.iter().max_by(|a, b| a.1.total_cmp(&b.1)))
+                .map(|v| v.0);
+            indices.push(*cells.entry((cell, joint)).or_insert_with(|| {
+                selected.push(i);
+                selected.len() - 1
+            }));
+        }
+        let mut unique = BTreeSet::new();
+        let faces: Vec<_> = mesh
+            .triangles
+            .iter()
+            .map(|f| f.map(|i| indices[i]))
+            .filter(|f| {
+                let mut k = *f;
+                k.sort_unstable();
+                k[0] != k[1] && k[1] != k[2] && unique.insert(k)
+            })
+            .collect();
+        if faces.len() <= target || resolution <= 2. {
+            break faces;
+        }
+        resolution = (resolution * 0.75).max(2.);
+    };
+    Mesh {
+        node: mesh.node,
+        binds: mesh.binds.clone(),
+        verts: selected.iter().map(|&i| mesh.verts[i]).collect(),
+        weights: selected
+            .iter()
+            .filter_map(|&i| mesh.weights.get(i).cloned())
+            .collect(),
+        targets: mesh
+            .targets
+            .iter()
+            .map(|(p, _)| {
+                (
+                    selected.iter().filter_map(|&i| p.get(i).copied()).collect(),
+                    vec![],
+                )
+            })
+            .collect(),
+        defaults: mesh.defaults.clone(),
+        triangles: faces,
+        uv: vec![],
+        normals: vec![],
+        material: None,
+        double_sided: mesh.double_sided,
+    }
+}
+
+pub fn fit(m: &Model, j: &J) -> R<J> {
+    let direct = j["from_video"] == J::Bool(true)
+        || (j["from_video"] == J::Null && j["source_clip"] == J::Null);
+    let inferred;
+    let source = if direct && j["init_clip"] != J::Null {
+        j["init_clip"].s()?
+    } else if direct && j["source_clip"] == J::Null {
+        inferred = crate::rig::idle(m)?;
+        &inferred
+    } else {
+        j["source_clip"].s()?
+    };
+    let mut c = m.clip(source)?;
+    let mut spec = j.clone();
+    let (fps, n) = if direct {
+        let pts = crate::reference::timestamps(Path::new(j["video"].s()?))?;
+        let fps = crate::tracks::rate(
+            &j["fps"],
+            if pts.len() > 1 {
+                (pts.len() - 1) as f64 / (pts[pts.len() - 1] - pts[0])
+            } else {
+                30.
+            },
+        )?;
+        let [a, b] = if j["video_range"] == J::Null {
+            [0, pts.len() - 1]
+        } else {
+            crate::timeline::pair(&j["video_range"])?
+        };
+        if a > b || b >= pts.len() || b - a >= 36001 {
+            return fail("video_range outside video or pose budget");
+        }
+        spec["source_frames"] = arr((a..=b).map(num));
+        if spec["shadow_suppress"] == J::Null {
+            spec["shadow_suppress"] = J::Bool(true)
+        }
+        let init = j["init_frame"].opt_u(0)?;
+        if init > (c.duration * fps).round() as usize {
+            return fail("init_frame outside init_clip");
+        }
+        c.freeze(init as f64 / fps);
+        (fps, b - a + 1)
+    } else {
+        let fps = crate::tracks::rate(&j["fps"], 30.)?;
+        (fps, (c.duration * fps).round() as usize + 1)
+    };
+    if n > 36001 || n.saturating_mul(m.rest.len()) > 500_000 {
+        return fail("silhouette clip exceeds pose budget");
+    }
+    let step = j["keyframe_step"].opt_u(if direct || n <= 32 { 1 } else { 3 })?;
+    let mut keys = if j["keyframes"] != J::Null {
+        j["keyframes"]
+            .items()?
+            .iter()
+            .map(J::u)
+            .collect::<R<Vec<_>>>()?
+    } else {
+        let mut v: Vec<_> = (0..n).step_by(step).collect();
+        if v.last() != Some(&(n - 1)) {
+            v.push(n - 1);
+        }
+        v
+    };
+    keys.sort_unstable();
+    if keys.is_empty() || keys.last().unwrap() >= &n {
+        return fail("keyframes outside clip");
+    }
+    let auto = !direct
+        && j["auto_align_frames"] == J::Bool(true)
+        && j["source_frames"] == J::Null
+        && j["retime"] == J::Null;
+    let levels = pyramid(j)?;
+    spec["work_size"] = num(levels[0]);
+    let mut reference = Reference::read(&spec, n, fps, auto)?;
+    if auto {
+        reference.align(m, &c, &keys, fps)?;
+    }
+    let matched = (0..n)
+        .map(|f| reference.source_frame(f))
+        .collect::<Vec<_>>();
+    let mut guide_spec = j.clone();
+    if direct || auto || j["retime"] != J::Null {
+        guide_spec["source_frames"] = arr(matched.iter().copied().map(num))
+    }
+    let guide = crate::quality::Fidelity::read(m, &guide_spec, n, fps)?;
+    let anatomy = Anatomy::new(
+        m,
+        j,
+        guide
+            .iter()
+            .flat_map(|g| g.joints.iter().map(|(i, r)| (*i, r.as_str()))),
+    )?;
+    let joints: BTreeSet<_> = m
+        .meshes
+        .iter()
+        .flat_map(|m| {
+            m.binds
+                .iter()
+                .map(|b| b.0)
+                .chain(m.binds.is_empty().then_some(m.node))
+        })
+        .collect();
+    let root = *m
+        .order
+        .iter()
+        .find(|i| joints.contains(i))
+        .or(m.order.first())
+        .ok_or("empty skeleton")?;
+    let rest = m.world(&m.rest);
+    let symmetry = Symmetry::new(m, &joints, &rest, root);
+    let deforming: BTreeSet<_> = m
+        .meshes
+        .iter()
+        .flat_map(|mesh| {
+            mesh.weights
+                .iter()
+                .flatten()
+                .filter(|w| w.1 > 0.)
+                .map(|w| mesh.binds[w.0].0)
+                .chain(mesh.binds.is_empty().then_some(mesh.node))
+        })
+        .collect();
+    let mut tail = if j["tail_bones"] == J::Null {
+        m.order
+            .iter()
+            .copied()
+            .filter(|i| {
+                anatomy.bones[*i] == 12
+                    && (deforming.contains(i)
+                        || m.names[*i].to_ascii_lowercase().contains("tail")
+                        || m.parent.contains(&Some(*i)))
+            })
+            .collect()
+    } else {
+        j["tail_bones"]
+            .items()?
+            .iter()
+            .map(|b| m.id(b.s()?))
+            .collect::<R<Vec<_>>>()?
+    };
+
+    let mut chosen = if j["bones"] != J::Null {
+        j["bones"]
+            .items()?
+            .iter()
+            .map(|v| m.id(v.s()?))
+            .collect::<R<BTreeSet<_>>>()?
+    } else {
+        joints.clone()
+    };
+    let fit_root = j["fit_root"] != J::Bool(false);
+    if fit_root {
+        chosen.insert(root);
+    }
+    if !fit_root && j["bones"] == J::Null {
+        chosen.remove(&root);
+    }
+    let mut bones: Vec<_> = m
+        .order
+        .iter()
+        .copied()
+        .filter(|i| chosen.contains(i) && !tail.contains(i))
+        .collect();
+    if j["fit_tail"] == J::Bool(false) {
+        tail.clear()
+    }
+    bones.sort_by_key(|&i| anatomy.bones[i]);
+    let mut affected: Vec<u16> = anatomy.bones.iter().map(|&p| 1 << p).collect();
+    let mut chains = vec![];
+    for &c in m.order.iter().rev() {
+        if let Some(b) = m.parent[c] {
+            affected[b] |= affected[c];
+            if j["fit_ik"] != J::Bool(false)
+                && let Some(a) = m.parent[b]
+                && chosen.contains(&a)
+                && chosen.contains(&b)
+                && (4..12).contains(&anatomy.bones[c])
+                && anatomy.bones[a] == anatomy.bones[c]
+                && anatomy.bones[b] == anatomy.bones[c]
+                && m.parent[a].is_none_or(|p| anatomy.bones[p] != anatomy.bones[a])
+            {
+                chains.push([a, b, c]);
+            }
+        }
+    }
+    let count = m.meshes.iter().map(|m| m.triangles.len()).sum::<usize>();
+    let budget = j["proxy_faces"].opt_u(2500)?;
+    let make_proxy = |budget: usize| {
+        if count > 4000 && count > budget {
+            Some(
+                m.meshes
+                    .iter()
+                    .map(|m| proxy(m, (budget.saturating_mul(m.triangles.len()) / count).max(1)))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        }
+    };
+    let proxies = make_proxy(budget);
+    let detailed = if *levels.last().unwrap() >= 256 {
+        make_proxy(budget.saturating_mul(4))
+    } else {
+        None
+    };
+    let meshes = proxies.as_deref().unwrap_or(&m.meshes);
+    let cfg = crate::quality::params(j)?;
+    let limits = super::stabilize::limits(m, j, &cfg, &c, &chosen, &anatomy, root, &rest, direct)?;
+    let hull_hits = std::sync::atomic::AtomicUsize::new(0);
+    let use_hull = reference.panels.len() >= 2
+        && (j["use_hull"] == J::Bool(true) || direct && j["use_hull"] == J::Null);
+    let hull_res = j["hull_res"].opt_u(48)?;
+    let (lo, hi) = bounds(&meshes.iter().map(|p| p.skin(&rest)).collect::<Vec<_>>())?;
+    let first = fit_root && j["root_first"] != J::Bool(false);
+    let mut schedule = vec![];
+    if first {
+        for (l, &size) in levels.iter().enumerate() {
+            schedule.push((Stage::Root, size, l))
+        }
+    }
+    for (l, &size) in levels.iter().enumerate() {
+        schedule.push((if first { Stage::Pose } else { Stage::Combined }, size, l))
+    }
+    if !tail.is_empty() {
+        schedule.push((Stage::Tail, *levels.last().unwrap(), 0))
+    }
+    let iterations = j["iterations"].opt_u(2)?;
+    let mut deltas = vec![vec![Tr::default(); m.rest.len()]; keys.len()];
+    for (stage, size, level) in schedule {
+        if reference.size != size {
+            drop(reference);
+            spec["work_size"] = num(size);
+            spec["retime"] = J::Null;
+            spec["source_frames"] = arr(matched.iter().copied().map(num));
+            reference = Reference::read(&spec, n, fps, false)?;
+        }
+        let active_meshes = if size >= 256 {
+            detailed.as_deref().unwrap_or(&m.meshes)
+        } else {
+            meshes
+        };
+        let labels = anatomy.labels(active_meshes);
+        let mut partitions = BTreeMap::new();
+        if stage != Stage::Root {
+            let mut remaining = 32_000_000;
+            for &i in if stage == Stage::Tail { &tail } else { &bones } {
+                let p =
+                    super::raster::Partition::new(&m.parent, &m.order, i, active_meshes, &labels);
+                if p.bytes() > remaining {
+                    break;
+                }
+                remaining -= p.bytes();
+                partitions.insert(i, p);
+            }
+        }
+        let mut solver = Solver {
+            partitions,
+            direct,
+            hull_hits: &hull_hits,
+            hull_res: use_hull.then_some(hull_res),
+            anatomy: &anatomy,
+            affected: &affected,
+            labels,
+            chains: &chains,
+            robust: j["robust_panels"] != J::Bool(false),
+            m,
+            c: &c,
+            reference: &reference,
+            meshes: active_meshes,
+            bones: if stage == Stage::Tail {
+                tail.clone()
+            } else {
+                bones.clone()
+            },
+            root,
+            fit_root,
+            stage,
+            step: (hi - lo).len().max(1e-6),
+            max: match stage {
+                Stage::Root => j["max_root_tilt_deg"]
+                    .opt_f(j["max_angle_deg"].opt_f(if direct { 150. } else { 25. })?)?,
+                Stage::Tail => j["tail_max_angle_deg"].opt_f(40.)?,
+                _ => j["max_angle_deg"].opt_f(if direct { 150. } else { 28. })?,
+            },
+            regularize: j["regularize"].opt_f(if direct { 0.015 } else { 0.08 })?,
+            limits: &limits,
+            fps,
+            tail: &tail,
+            tail_smooth: j["tail_smooth"].opt_f(0.12)?,
+            symmetry: &symmetry,
+            symmetry_weight: j["symmetry_weight"].opt_f(0.)?,
+            guidance: guide.as_ref(),
+            kp_weight: j["keypoint_weight"].opt_f(0.15)?,
+            rest: &rest,
+        };
+        let workspace = reference.panels.len() * size * size * 46
+            + solver
+                .meshes
+                .iter()
+                .map(|m| m.verts.len() * 64)
+                .sum::<usize>()
+            + m.rest.len() * 512;
+        let steps = [12., 6., 3., 1.5, 0.75];
+        let sweeps = match stage {
+            Stage::Root if level == 0 => iterations.max(3),
+            Stage::Tail => iterations.max(2),
+            _ => iterations,
+        };
+        for sweep in 0..sweeps {
+            if stage == Stage::Tail && sweep == 1 {
+                solver.bones.reverse()
+            }
+            let step = steps[(sweep + level).min(4)];
+            let solve = |k: usize, deltas: &[Vec<Tr>], seed: Option<usize>| -> R<Vec<Tr>> {
+                let f = keys[k];
+                let base = c.pose(m, f as f64 / fps);
+                let mut pose = base.clone();
+                for (p, v) in pose.iter_mut().zip(&deltas[k]) {
+                    p.q = p.q * v.q;
+                    p.t = p.t + v.t;
+                }
+                let neighbors = k
+                    .checked_sub(1)
+                    .into_iter()
+                    .chain((k + 1 < keys.len()).then_some(k + 1))
+                    .filter(|&i| !direct || seed.is_none() || Some(i) == seed)
+                    .map(|i| deltas[i].as_slice())
+                    .collect::<Vec<_>>();
+                let velocity = if direct && k >= 2 && seed == Some(k - 1) {
+                    Some(
+                        deltas[k - 2]
+                            .iter()
+                            .zip(&deltas[k - 1])
+                            .map(|(a, b)| Tr {
+                                q: a.q.slerp(b.q, 1.65),
+                                t: a.t.lerp(b.t, 1.65),
+                                ..*b
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    None
+                };
+                solver.sweep(
+                    f,
+                    &mut pose,
+                    step,
+                    &neighbors,
+                    seed.map(|i| deltas[i].as_slice()),
+                    velocity.as_deref(),
+                )?;
+                for (p, b) in pose.iter_mut().zip(base) {
+                    p.q = b.q.inv() * p.q;
+                    p.t = p.t - b.t
+                }
+                Ok(pose)
+            };
+            if level == 0 && sweep == 0 && keys.len() > 1 && j["warm_start"] != J::Bool(false) {
+                for k in 0..keys.len() {
+                    deltas[k] = solve(k, &deltas, k.checked_sub(1))?
+                }
+                for k in (0..keys.len() - 1).rev() {
+                    deltas[k] = solve(k, &deltas, Some(k + 1))?
+                }
+            } else {
+                let mut next = vec![];
+                crate::parallel::ordered(
+                    keys.len(),
+                    workspace,
+                    |k| solve(k, &deltas, None),
+                    |_, d| {
+                        next.push(d);
+                        Ok(())
+                    },
+                )?;
+                deltas = next;
+            }
+        }
+    }
+    let src = m.animation(source)?;
+    let (events, qa) = crate::clip_edit::metadata(src, &c, n, fps)?;
+    let mut feet = vec![];
+    if j["preserve_feet"] != J::Bool(false) {
+        for foot in qa["feet"].list()? {
+            let i = m.id(foot["bone"].s()?)?;
+            if let Some(b) = m.parent[i]
+                && let Some(a) = m.parent[b]
+            {
+                feet.push(([a, b, i], foot, None::<V>));
+            }
+        }
+    }
+    let mut poses = vec![];
+    let mut before = vec![];
+    let mut after = vec![];
+    let mut shift_before = vec![];
+    let mut shift_after = vec![];
+    let mut frame_shifts = vec![];
+    let mut crossovers = vec![];
+    let mut max_twist = 0_f64;
+    let mut prev_roll = vec![0.; symmetry.torso.len()];
+    let labels = anatomy.labels(&m.meshes);
+    let (mut pre, mut post) = (Report::default(), Report::default());
+    let measure = |report: &mut Report, w: &World, f| {
+        let (data, _) = report.observe(
+            &reference,
+            m,
+            w,
+            f,
+            &labels,
+            j["robust_panels"] != J::Bool(false),
+            false,
+        );
+        (
+            data.iter().map(|x| x.0).sum::<f64>() / data.len() as f64,
+            data.iter().map(|(_, d)| d[0].hypot(d[1])).sum::<f64>() / data.len() as f64,
+            data,
+        )
+    };
+    for f in 0..n {
+        crate::system::check_canceled()?;
+        let t = f as f64 / fps;
+        let mut pose = c.pose(m, t);
+        let (a, b, u) = bracket(&keys, f);
+        let u = crate::timeline::smoothstep(u);
+        for (i, p) in pose.iter_mut().enumerate() {
+            let (l, r) = (deltas[a][i], deltas[b][i]);
+            p.q = (p.q * l.q.slerp(r.q, u)).unit();
+            p.t = p.t + l.t.lerp(r.t, u);
+        }
+        poses.push(pose);
+    }
+    drop(deltas);
+    crate::timeline::smooth_rotations(
+        &mut poses,
+        j["smooth_sigma"].opt_f(if direct { 0.8 } else { 0. })?,
+        None,
+        0,
+    )?;
+    let locked = if j["auto_foot_lock"] == J::Bool(true) || direct && j["auto_foot_lock"] == J::Null
+    {
+        super::stabilize::feet(
+            m,
+            &mut poses,
+            &anatomy,
+            fps,
+            (hi.1 - lo.1).max(1e-6),
+            cfg["floor_y"].opt_f(qa["floor_y"].opt_f(lo.1)?)?,
+            &qa,
+        )?
+    } else {
+        0
+    };
+    for (f, pose) in poses.iter_mut().enumerate() {
+        crate::system::check_canceled()?;
+        let t = f as f64 / fps;
+        let original = c.world(m, t);
+        let (iou, d, initial) = measure(&mut pre, &original, f);
+        before.push(iou);
+        shift_before.push(d);
+        if feet.iter().any(|(_, foot, _)| {
+            foot["contacts"]
+                .items()
+                .is_ok_and(|v| v.get(f) == Some(&J::Bool(true)))
+        }) && let Some(floor) = cfg["floor_y"].f().ok().or_else(|| qa["floor_y"].f().ok())
+        {
+            let w = c.world_pose(m, t, pose);
+            let lift = (floor - crate::motion::lowest(m, &w)).max(0.);
+            for &i in &m.order {
+                if m.parent[i].is_none() {
+                    pose[i].t.1 += lift;
+                }
+            }
+        }
+        for (chain, foot, anchor) in &mut feet {
+            if foot["contacts"].list()?.get(f) == Some(&J::Bool(true)) {
+                let ids = foot["contact_ids"].list()?;
+                if f > 0 && ids.get(f) != ids.get(f - 1) {
+                    *anchor = None;
+                }
+                let goal = *anchor.get_or_insert(original[chain[2]].1);
+                crate::kinematics::ik(m, pose, *chain, goal, V(0., 0., 1.), false);
+            } else {
+                *anchor = None;
+            }
+        }
+        for rule in &limits {
+            rule.apply(m, pose);
+        }
+        let w = c.world_pose(m, t, pose);
+        for (l, r, margin) in symmetry.margins(&w, root) {
+            if margin < -1e-6 {
+                crossovers.push(obj([
+                    ("frame", num(f)),
+                    ("pair", arr([st(&m.names[l]), st(&m.names[r])])),
+                    ("lateral_margin", J::Num(margin)),
+                ]))
+            }
+        }
+        for (last, &i) in prev_roll.iter_mut().zip(&symmetry.torso) {
+            let roll = symmetry.roll(&w, &rest, i);
+            let delta = roll - *last;
+            max_twist = max_twist.max(delta.sin().atan2(delta.cos()).abs().to_degrees());
+            *last = roll
+        }
+        let (iou, d, fitted) = measure(&mut post, &w, f);
+        let mut panels = obj([]);
+        for ((name, (_, a)), (_, b)) in reference.names().zip(initial).zip(fitted) {
+            panels[name] = obj([
+                ("shift_before_px", J::Num(a[0].hypot(a[1]))),
+                ("shift_after_px", J::Num(b[0].hypot(b[1]))),
+            ]);
+        }
+        frame_shifts.push(obj([
+            ("frame", num(f)),
+            ("source_frame", num(reference.source_frame(f))),
+            ("panels", panels),
+        ]));
+        after.push(iou);
+        shift_after.push(d);
+    }
+    export_animation(
+        m,
+        j["clip"].s()?,
+        fps,
+        &poses,
+        false,
+        Path::new(j["output"].s()?),
+        AnimationOptions {
+            keep_static_bones: j["keep_static_bones"] == J::Bool(true),
+            source: (!direct).then_some(src),
+            morph: if direct {
+                let mut morph = BTreeMap::new();
+                for mesh in &m.meshes {
+                    if mesh.targets.is_empty() || morph.contains_key(&mesh.node) {
+                        continue;
+                    }
+                    let values = c.weights(mesh.node, 0., &mesh.defaults);
+                    if values != mesh.defaults {
+                        morph.insert(
+                            mesh.node,
+                            values
+                                .into_iter()
+                                .map(|x| x as f32)
+                                .collect::<Vec<_>>()
+                                .repeat(n),
+                        );
+                    }
+                }
+                morph
+            } else {
+                BTreeMap::new()
+            },
+            qa: Some(&qa),
+            events: Some(&events),
+            ..Default::default()
+        },
+    )?;
+    let min = |v: &[f64]| v.iter().copied().fold(100., f64::min);
+    let mut result = obj([
+        ("frames", num(n)),
+        ("fps", J::Num(fps)),
+        ("fitted_keyframes", arr(keys.into_iter().map(num))),
+        ("panels_used", arr(reference.names().map(st))),
+        ("mean_iou_before_pct", J::Num(mean(&before))),
+        ("mean_iou_after_pct", J::Num(mean(&after))),
+        ("min_iou_before_pct", J::Num(min(&before))),
+        ("min_iou_after_pct", J::Num(min(&after))),
+        (
+            "improved_frames",
+            num(before.iter().zip(&after).filter(|(a, b)| b > a).count()),
+        ),
+        ("per_frame_iou", arr(after.into_iter().map(J::Num))),
+    ]);
+    let mut warnings = vec![];
+    if !crossovers.is_empty() {
+        warnings.push(st("Left/right limbs crossed"))
+    }
+    if max_twist > 45. {
+        warnings.push(st("Abrupt torso roll"))
+    }
+    result["symmetry_report"] = obj([
+        ("checked_pairs", num(symmetry.pairs.len())),
+        ("crossovers", arr(crossovers)),
+        ("max_torso_twist_deg", J::Num(max_twist)),
+        ("warnings", arr(warnings.clone())),
+    ]);
+    result["hull_seeded_limbs"] = num(hull_hits.load(std::sync::atomic::Ordering::Relaxed));
+    result["auto_locked_foot_frames"] = num(locked);
+    result["parts_before"] = pre.parts(true);
+    result["parts_after"] = post.parts(true);
+    result["panel_reliability"] = post.reliability();
+    result["symmetry_warnings"] = arr(warnings);
+    result["tail_bones_fitted"] = num(tail.len());
+    result["per_frame_shift"] = arr(frame_shifts);
+    result["mean_shift_before_px"] = J::Num(mean(&shift_before));
+    result["mean_shift_after_px"] = J::Num(mean(&shift_after));
+    if auto || direct {
+        result["matched_source_frames"] = arr(matched.into_iter().map(num));
+    }
+    Ok(result)
+}

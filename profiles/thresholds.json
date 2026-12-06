@@ -1,0 +1,68 @@
+{
+  "jitter_m_s2": {
+    "warn": 35,
+    "fail": 100,
+    "direction": "max"
+  },
+  "foot_slide_cm": {
+    "warn": 1,
+    "fail": 4,
+    "direction": "max"
+  },
+  "bone_length_change_pct": {
+    "warn": 0.1,
+    "fail": 1,
+    "direction": "max"
+  },
+  "joint_limit_excess_deg": {
+    "warn": 1,
+    "fail": 5,
+    "direction": "max"
+  },
+  "floor_penetration_cm": {
+    "warn": 1,
+    "fail": 3,
+    "direction": "max"
+  },
+  "apparel_penetration_cm": {
+    "warn": 0.5,
+    "fail": 2,
+    "direction": "max"
+  },
+  "hit_error_f": {
+    "warn": 1,
+    "fail": 2,
+    "direction": "max"
+  },
+  "tell_hold_frames": {
+    "warn": 3,
+    "fail": 1,
+    "direction": "min"
+  },
+  "duration_error_pct": {
+    "warn": 3,
+    "fail": 10,
+    "direction": "max"
+  },
+  "reproj_error_px": {
+    "warn": 4,
+    "fail": 12,
+    "direction": "max"
+  },
+  "bone_dir_error_deg": {
+    "warn": 10,
+    "fail": 25,
+    "direction": "max"
+  },
+  "silhouette_iou_pct": {
+    "warn": 75,
+    "fail": 60,
+    "direction": "min"
+  },
+  "silhouette_shift_px": {
+    "warn": 10,
+    "fail": 22,
+    "unit": "px",
+    "direction": "max"
+  }
+}

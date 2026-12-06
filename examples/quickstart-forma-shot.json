@@ -1,0 +1,47 @@
+{
+  "op": "batch",
+  "root_dir": "../results/quickstart",
+  "actions": [
+    {
+      "name": "forma_vfx_demo",
+      "version": "v1",
+      "steps": [
+        {
+          "id": "sword",
+          "op": "forma",
+          "args": ["eval", "--strict", "-"],
+          "stdin": "blade = box(0.05, 0.018, 0.95) | align_z0(0.18) | bevel(sharp, 0.004)\nguard = box(0.22, 0.036, 0.032) | align_z0(0.15)\nhilt = cyl(0.018, 0.16) | align_z0(0)\npommel = sphere(0.026) | move(0, 0, -0.01)\npedestal = cyl(0.32, 0.14) | move(0, 0, -0.14)\nweapon = (blade | mat(\"steel\", color=(0.82, 0.86, 0.92), metallic=0.92, roughness=0.2)) | add(guard | mat(\"gold\", color=(0.85, 0.68, 0.25), metallic=0.9, roughness=0.25)) | add(hilt | mat(\"leather\", color=(0.18, 0.12, 0.09), metallic=0.0, roughness=0.75)) | add(pommel | mat(\"gold\", color=(0.85, 0.68, 0.25), metallic=0.9, roughness=0.25)) | add(pedestal | mat(\"stone\", color=(0.24, 0.25, 0.28), metallic=0.0, roughness=0.85))"
+        },
+        {
+          "id": "info",
+          "op": "inspect",
+          "model": "@sword",
+          "compact": true
+        },
+        {
+          "id": "hero_still",
+          "op": "shot",
+          "model": "@sword",
+          "frame": 0,
+          "width": 960,
+          "height": 540,
+          "quality": "high",
+          "lighting": "dramatic",
+          "tonemap_mode": "agx",
+          "floor": true,
+          "background": { "top": [14, 18, 28], "bottom": [36, 38, 48] },
+          "camera": { "pos": [1.55, 0.85, 1.85], "target": [0, 0.52, 0], "fov_deg": 38 },
+          "point_lights": [
+            { "id": "arcane", "pos": [0.35, 0.65, 0.45], "color": [0.35, 0.75, 1.0], "intensity": 1.6, "range": 3.0 }
+          ],
+          "bloom": { "threshold": 1.0, "intensity": 0.45, "radius": 8 },
+          "vignette": 0.25,
+          "vfx_particles": [
+            { "kind": "bolt", "pos": [0, 0.95, 0], "target": [0.28, 0.18, 0.2], "jitter": 0.08, "branches": 3, "flicker_hz": 24, "seed": 7, "color": [[0.35, 0.75, 1.0], [0.15, 0.45, 1.0]], "intensity": 4.0 },
+            { "kind": "ring", "pos": [0, 0.02, 0], "normal": [0, 1, 0], "t0": 0.0, "size": [0.25, 0.65], "life_s": 1.0, "color": [[0.4, 0.8, 1.0], [0.1, 0.4, 0.9]], "intensity": 2.5 }
+          ]
+        }
+      ]
+    }
+  ]
+}

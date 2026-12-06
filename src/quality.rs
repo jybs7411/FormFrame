@@ -1,0 +1,1289 @@
+use crate::{R, fail, json::*, math::*, model::*, take::Take, tracks::rate};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+#[derive(Default, Clone)]
+struct Peak {
+    value: f64,
+    frame: usize,
+}
+impl Peak {
+    fn see(&mut self, v: f64, f: usize) {
+        if v > self.value {
+            self.value = v;
+            self.frame = f
+        }
+    }
+    fn report(&self) -> J {
+        obj([("value", J::Num(self.value)), ("frame", num(self.frame))])
+    }
+}
+fn angle(a: Q, b: Q) -> f64 {
+    2. * a.dot(b).abs().clamp(0., 1.).acos().to_degrees()
+}
+fn joints(m: &Model) -> Vec<usize> {
+    m.meshes
+        .iter()
+        .flat_map(|p| p.binds.iter().map(|v| v.0))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+fn marker(m: &Model, j: &J, w: &crate::model::World) -> R<(usize, V)> {
+    if let Ok(n) = j.s() {
+        return Ok((m.id(n)?, V::default()));
+    }
+    let i = m.id(j["bone"].s()?)?;
+    if let Ok(n) = j["mesh_tip"].s() {
+        let mesh = m.id(n)?;
+        let far = m
+            .meshes
+            .iter()
+            .filter(|s| s.node == mesh)
+            .flat_map(|s| s.skin(w))
+            .max_by(|a, b| (*a - w[i].1).len().total_cmp(&(*b - w[i].1).len()))
+            .ok_or("mesh_tip mesh not found")?;
+        return Ok((i, w[i].inv_dir(far - w[i].1)));
+    }
+    Ok((i, j["offset"].numbers::<3>()?.into()))
+}
+fn mark(w: &crate::model::World, m: (usize, V)) -> V {
+    w[m.0].pt(m.1)
+}
+fn local(m: &Model, w: &crate::model::World, i: usize) -> Q {
+    m.parent[i].map_or(Q::default(), |p| w[p].decomp().q.inv()) * w[i].decomp().q
+}
+fn capsule(p: V, a: V, b: V, r: f64) -> f64 {
+    let d = b - a;
+    let u = ((p - a).dot(d) / d.dot(d).max(1e-12)).clamp(0., 1.);
+    (r - (p - a - d * u).len()).max(0.)
+}
+pub(crate) fn params(j: &J) -> R<J> {
+    if let Ok(p) = j["config"].s() {
+        crate::read_config(Path::new(p))
+    } else {
+        Ok(j["config"].clone())
+    }
+}
+pub type Capsules = Vec<(Vec<usize>, usize, usize, f64)>;
+pub type Bodies = Vec<(Vec<usize>, Vec<usize>)>;
+pub fn apparel(m: &Model, cfg: &J) -> R<(Capsules, Bodies)> {
+    let mut collisions = vec![];
+    let mut surfaces = vec![];
+    for c in cfg["apparel"].list()? {
+        let target = if let Ok(node) = c["mesh"].s() {
+            let idx = m.id(node)?;
+            m.meshes
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.node == idx)
+                .map(|(k, _)| k)
+                .collect::<Vec<_>>()
+        } else {
+            vec![c["primitive"].u()?]
+        };
+        if target.is_empty() || target.iter().any(|k| *k >= m.meshes.len()) {
+            return fail("apparel primitive missing");
+        }
+        if let Ok(name) = c["body_mesh"].s() {
+            let node = m.id(name)?;
+            let ids = m
+                .meshes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| (p.node == node).then_some(i))
+                .collect::<Vec<_>>();
+            if ids.iter().any(|i| target.contains(i)) {
+                return fail("body and apparel must be distinct surfaces");
+            }
+            crate::surface::closed(m, &ids)?;
+            surfaces.push((target, ids))
+        } else {
+            let a = m.id(c["body_from"].s()?)?;
+            let b = m.id(c["body_to"].s()?)?;
+            let r = c["radius"].f()?;
+            if r <= 0. {
+                return fail("body radius must be positive");
+            }
+            collisions.push((target, a, b, r))
+        }
+    }
+    Ok((collisions, surfaces))
+}
+pub(crate) struct Fidelity {
+    pub source_rate: f64,
+    pub units: Option<f64>,
+    pub tracks: crate::tracks::Tracks,
+    pub views: Vec<(crate::math::Projection, crate::tracks::Tracks, f64)>,
+    links: Vec<(usize, usize, String, String)>,
+    pub joints: BTreeSet<(usize, String)>,
+    pub frames: Vec<f64>,
+}
+pub(crate) fn reference_frames(
+    j: &J,
+    n: usize,
+    source_rate: f64,
+    fps: f64,
+    reference_len: usize,
+) -> R<Vec<f64>> {
+    let frames =
+        if j["op"].s().ok() == Some("trails") && (j["keys"] != J::Null || j["retime"] != J::Null) {
+            if j["source_frames"] != J::Null || (j["keys"] != J::Null && j["retime"] != J::Null) {
+                return fail("choose one source time mapping");
+            }
+            crate::video::anchor_map(j, reference_len, |a, b, t| a as f64 + (b - a) as f64 * t)?
+        } else if j["source_frames"] == J::Null {
+            (0..n).map(|i| i as f64 * source_rate / fps).collect()
+        } else {
+            j["source_frames"]
+                .items()?
+                .iter()
+                .map(J::f)
+                .collect::<R<Vec<_>>>()?
+        };
+    if frames.len() != n || frames.iter().any(|&f| f < 0.) {
+        return fail("source_frames must cover each clip frame");
+    }
+    Ok(frames)
+}
+impl Fidelity {
+    pub fn read(m: &Model, j: &J, n: usize, fps: f64) -> R<Option<Self>> {
+        use crate::{
+            stages::{doc, named_views, panel, points, projection},
+            tracks::{Tracks, axes, point},
+        };
+        let trails = j["op"].s().ok() == Some("trails");
+        let has_views = j["views2d"] != J::Null && (!trails || j["cameras"] != J::Null);
+        if has_views && j["cameras"] == J::Null
+            || !has_views && j["cameras"] != J::Null && (trails || j["video"] == J::Null)
+        {
+            return fail("score needs views2d and cameras together");
+        }
+        if !has_views && j["tracks"] == J::Null {
+            return Ok(None);
+        }
+        let meta = doc(j, "tracks")?;
+        let mut tracks = Tracks::new();
+        if meta != J::Null {
+            for (k, v) in meta["joints"].obj()? {
+                tracks.insert(k.clone(), v.items()?.iter().map(point).collect::<R<_>>()?);
+            }
+        }
+        let mut views = vec![];
+        let mut units = meta["meters_per_unit"].f().ok();
+        let mut source_rate = meta["fps"].f().ok();
+        if has_views {
+            let cams = doc(j, "cameras")?;
+            units = units.or(cams["meters_per_unit"].f().ok());
+            let single_npz = j["views2d"].s().ok().is_some_and(|s| {
+                Path::new(s)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("npz"))
+            });
+            let mut sources = if single_npz {
+                j["views2d"].clone()
+            } else {
+                named_views(j, "views2d")?
+            };
+            if single_npz || sources["joints"].obj().is_ok() {
+                let [single] = cams["panels"].items()? else {
+                    return fail(
+                        "name the panel in a views2d map when cameras contains multiple panels",
+                    );
+                };
+                sources = obj([(single["name"].s()?, sources)]);
+            }
+            let J::Obj(entries) = sources else {
+                return fail("views2d must name camera panels");
+            };
+            for (name, source) in entries {
+                let data = if let Ok(path) = source.s() {
+                    crate::landmarks::read(Path::new(path), j)?
+                } else {
+                    source
+                };
+                let mut t = Tracks::new();
+                for (k, line) in data["joints"].obj()? {
+                    t.insert(
+                        k.clone(),
+                        line.items()?
+                            .iter()
+                            .map(|v| {
+                                Ok(points(v)?.map_or(V(f64::NAN, 0., 0.), |(x, y, _)| V(x, y, 0.)))
+                            })
+                            .collect::<R<_>>()?,
+                    );
+                }
+                if let Ok(rate) = data["fps"].f() {
+                    if source_rate.is_some_and(|v| (v - rate).abs() > 1e-4) {
+                        return fail("reference frame rates disagree");
+                    }
+                    source_rate = Some(rate);
+                }
+                let panel = panel(&cams, &name)?;
+                let h = cams["H"].f()?;
+                views.push((
+                    projection(panel, h)?,
+                    t,
+                    panel["w"].opt_f(h)?.max(h).max(1.),
+                ));
+            }
+            if views.is_empty() {
+                return fail("empty views2d");
+            }
+        }
+        let anatomy = if tracks.is_empty() {
+            &views.first().ok_or("empty reference tracks")?.1
+        } else {
+            &tracks
+        };
+        let mapping = if j["mapping"] == J::Null {
+            crate::rig::infer(m, anatomy, &meta["space"])?.0
+        } else {
+            doc(j, "mapping")?
+        };
+        let reference_len = anatomy.values().map(Vec::len).min().unwrap_or(0);
+        if meta["space"].s().ok() != Some("gltf_y_up") {
+            for p in tracks.values_mut().flatten() {
+                *p = axes(&mapping, *p)?
+            }
+        }
+        let source_rate = rate(&J::Num(source_rate.unwrap_or(fps)), fps)?;
+        let frames = reference_frames(j, n, source_rate, fps, reference_len)?;
+        let last = frames.iter().copied().fold(0., f64::max);
+        for line in tracks
+            .values()
+            .chain(views.iter().flat_map(|v| v.1.values()))
+        {
+            if line.is_empty() || last > (line.len() - 1) as f64 + 1e-6 {
+                return fail("score source frame outside reference");
+            }
+        }
+        let mut links = vec![];
+        let mut joints = BTreeSet::new();
+        for b in mapping["bones"].items()? {
+            let (a, z) = (b["from"].s()?, b["to"].s()?);
+            if b["optional"] == J::Bool(true)
+                && !tracks.is_empty()
+                && [a, z]
+                    .iter()
+                    .flat_map(|k| k.split('+'))
+                    .any(|k| !tracks.contains_key(k))
+            {
+                continue;
+            }
+            let (i, k) = (m.id(b["bone"].s()?)?, m.id(b["tip"].s()?)?);
+            links.push((i, k, a.into(), z.into()));
+            joints.insert((i, a.into()));
+            joints.insert((k, z.into()));
+        }
+        Ok(Some(Self {
+            units,
+            source_rate,
+            tracks,
+            views,
+            links,
+            joints,
+            frames,
+        }))
+    }
+    pub fn measure(
+        &self,
+        f: usize,
+        w: &World,
+        see: impl FnMut(&'static str, &str, usize, usize, f64),
+    ) -> R<()> {
+        self.errors(f, w, false, see)
+    }
+    pub fn normalized_error(&self, f: usize, w: &World) -> R<f64> {
+        let (mut sum, mut count) = (0., 0);
+        self.errors(f, w, true, |_, _, _, _, v| {
+            if v.is_finite() {
+                sum += v;
+                count += 1
+            }
+        })?;
+        Ok(sum / count.max(1) as f64)
+    }
+    fn errors(
+        &self,
+        f: usize,
+        w: &World,
+        normalized: bool,
+        mut see: impl FnMut(&'static str, &str, usize, usize, f64),
+    ) -> R<()> {
+        use crate::tracks::track;
+        let t = self.frames[f];
+        if !self.tracks.is_empty() {
+            for (a, b, from, to) in &self.links {
+                let v = track(&self.tracks, to, t)? - track(&self.tracks, from, t)?;
+                let d = w[*b].1 - w[*a].1;
+                if v.len() > 1e-9 && d.len() > 1e-9 {
+                    let radians = v.unit().dot(d.unit()).clamp(-1., 1.).acos();
+                    see(
+                        "bone_dir_error_deg",
+                        from,
+                        *a,
+                        *b,
+                        if normalized {
+                            radians
+                        } else {
+                            radians.to_degrees()
+                        },
+                    )
+                }
+            }
+        }
+        for (p, view, dimension) in &self.views {
+            for (i, key) in &self.joints {
+                if key.split('+').any(|k| !view.contains_key(k)) {
+                    continue;
+                }
+                let v = track(view, key, t)?;
+                if let Some((x, y, _)) = crate::math::projected(p, w[*i].1) {
+                    let pixels = (v.0 - x).hypot(v.1 - y);
+                    see(
+                        "reproj_error_px",
+                        key,
+                        *i,
+                        *i,
+                        if normalized {
+                            pixels / dimension
+                        } else {
+                            pixels
+                        },
+                    )
+                }
+            }
+        }
+        Ok(())
+    }
+}
+pub fn score(m: &Model, j: &J) -> R<J> {
+    let clip = m.clip(j["clip"].s()?)?;
+    let mut cfg = clip.qa.clone();
+    if cfg == J::Null {
+        cfg = obj([])
+    }
+    if let J::Obj(overrides) = params(j)? {
+        for (k, v) in overrides {
+            cfg[k.as_str()] = v
+        }
+    }
+    let fps = rate(&j["fps"], 30.)?;
+    let n = (clip.duration * fps).round() as usize + 1;
+    if n > 36001 {
+        return fail("clip exceeds QA frame limit");
+    }
+    let units = cfg["meters_per_unit"].opt_f(1.)?;
+    if units <= 0. {
+        return fail("positive meters_per_unit required");
+    }
+    let rest = m.world(&m.rest);
+    let base = clip.world(m, 0.);
+    let ids = joints(m);
+    if ids.is_empty() {
+        return fail("no skin joints");
+    }
+    let mut peaks = BTreeMap::new();
+    let mut known = BTreeSet::new();
+    let fidelity = Fidelity::read(m, j, n, fps)?;
+    let silhouette = if j["video"] != J::Null {
+        Some(crate::silhouette::Reference::read(j, n, fps, false)?)
+    } else {
+        None
+    };
+    let mut silhouette_frames = vec![];
+    let frame_parts = j["silhouette_parts"] != J::Bool(false);
+    let labels = if silhouette.is_some() {
+        crate::silhouette::Anatomy::new(
+            m,
+            j,
+            fidelity
+                .iter()
+                .flat_map(|g| g.joints.iter().map(|(i, r)| (*i, r.as_str()))),
+        )?
+        .labels(&m.meshes)
+    } else {
+        vec![]
+    };
+    let mut report = crate::silhouette::Report::default();
+    let mut part_frames = vec![];
+    let mut measurements = vec![];
+    let mut sums = BTreeMap::new();
+    let mut peak_bones = BTreeMap::new();
+    let mut worst = vec![];
+    let mut detail = obj([]);
+    let mut feet = vec![];
+    let mut warnings = vec![];
+    for foot in cfg["feet"].list()? {
+        let id = m.id(foot["bone"].s()?)?;
+        let mut mask = vec![];
+        let embedded = clip.qa["feet"]
+            .list()?
+            .iter()
+            .find(|v| v["bone"].s().ok().and_then(|v| m.id(v).ok()) == Some(id));
+        let mut spans = Vec::new();
+        if foot["contacts"] != J::Null && !embedded.is_some_and(|v| v == foot) {
+            mask = foot["contacts"]
+                .items()?
+                .iter()
+                .map(J::flag)
+                .collect::<R<Vec<_>>>()?;
+            if mask.len() != n {
+                warnings.push(st(&format!("{} contact mask has {} frames, clip has {n}; using automatic contact detection",foot["bone"].s()?,mask.len())));
+                mask.clear();
+            }
+        } else if let Some(src) = embedded {
+            let flags = src["contacts"].list()?;
+            let ids = src["contact_ids"].list()?;
+            if !flags.is_empty() {
+                let rate = clip.qa["fps"].f()?;
+                for f in 0..n {
+                    let k = ((f as f64 * rate / fps).round() as usize).min(flags.len() - 1);
+                    mask.push(flags[k].flag()?);
+                    spans.push(ids.get(k).map(J::u).transpose()?.unwrap_or(0));
+                }
+            }
+        }
+        feet.push((id, mask, spans, None::<V>, Peak::default(), 0usize))
+    }
+    let mut limits = vec![];
+    for l in cfg["limits"].list()? {
+        let lo = l["min_deg"].opt_f(0.)?;
+        let hi = l["max_deg"].f()?;
+        if lo > hi {
+            return fail("invalid joint angle range");
+        }
+        limits.push((m.id(l["bone"].s()?)?, lo, hi))
+    }
+    let (collisions, surfaces) = apparel(m, &cfg)?;
+    let event = if cfg["event_marker"] == J::Null {
+        None
+    } else {
+        Some(marker(m, &cfg["event_marker"], &base)?)
+    };
+    let floor = cfg["floor_y"].opt_f(0.)?;
+    let expected = cfg["hit_frame"].u().ok();
+    let game = cfg["game_duration_s"].f().ok();
+    let mut prev = base.clone();
+    let mut lastvel = vec![V::default(); m.names.len()];
+    let mut event_speed = vec![];
+    let mut event_peak = Peak::default();
+    let event_window = if cfg["event_range"] == J::Null {
+        [0., (n - 1) as f64]
+    } else {
+        cfg["event_range"].numbers()?
+    };
+    let mut lim_count = 0;
+    let mut worst_length = (0., 0usize, V::default());
+    let mut worst_limit = (0., 0usize);
+    let mut maxbone = obj([]);
+    let mut mesh_peak = Peak::default();
+    for f in 0..n {
+        let pose = clip.pose(m, f as f64 / fps);
+        let w = clip.world_pose(m, f as f64 / fps, &pose);
+        if let Some(r) = &silhouette {
+            let (row, parts) = report.observe(r, m, &w, f, &labels, true, frame_parts);
+            measurements.push(row);
+            part_frames.push(parts);
+        }
+        let mut see = |key: &'static str, val: f64| {
+            known.insert(key);
+            peaks.entry(key).or_insert_with(Peak::default).see(val, f);
+        };
+        if let Some(reference) = &fidelity {
+            measure_fidelity(
+                reference,
+                &w,
+                f,
+                &mut sums,
+                &mut peak_bones,
+                &mut worst,
+                &mut see,
+            )?;
+        }
+        for &i in &ids {
+            let vel = (w[i].1 - prev[i].1) * (fps * units);
+            if f >= 2 {
+                see("jitter_m_s2", (vel - lastvel[i]).len() * fps)
+            }
+            lastvel[i] = vel;
+            if let Some(p) = m.parent[i] {
+                let len = (rest[i].1 - rest[p].1).len();
+                if len > 1e-6 {
+                    let d = w[i].1 - w[p].1;
+                    let change = (d.len() / len - 1.).abs() * 100.;
+                    if change > worst_length.0 {
+                        let dir = if d.len() > 1e-10 {
+                            d.unit()
+                        } else {
+                            (rest[i].1 - rest[p].1).unit()
+                        };
+                        worst_length = (change, i, w[p].inv_dir(dir * len - d));
+                    }
+                    see("bone_length_change_pct", change)
+                }
+            }
+        }
+        for (i, mask, spans, anchor, peak, count) in &mut feet {
+            let p = w[*i].1;
+            let contact = if mask.is_empty() {
+                (p.1 - base[*i].1.1) * units <= cfg["contact_height_m"].opt_f(0.035)?
+                    && (p.1 - prev[*i].1.1).abs() * fps * units
+                        <= cfg["contact_vertical_speed_m_s"].opt_f(0.25)?
+            } else {
+                mask[f]
+            };
+            if f > 0 && !spans.is_empty() && spans[f] != spans[f - 1] {
+                *anchor = None;
+            }
+            if contact {
+                *count += 1;
+                let initial = *anchor.get_or_insert(p);
+                let delta = p - initial;
+                let cm = V(delta.0, 0., delta.2).len() * 100. * units;
+                peak.see(cm, f);
+                see("foot_slide_cm", cm)
+            } else {
+                *anchor = None
+            }
+        }
+        for &(i, lo, hi) in &limits {
+            let d = angle(pose[i].q, m.rest[i].q);
+            let excess = (lo - d).max(d - hi).max(0.);
+            if excess > worst_limit.0 {
+                worst_limit = (excess, i)
+            }
+            if excess > 1e-4 {
+                lim_count += 1;
+                maxbone[&format!("#{i}")[..]] = num(f)
+            }
+            see("joint_limit_excess_deg", excess)
+        }
+        measure_geometry(
+            m,
+            &w,
+            &collisions,
+            &surfaces,
+            units,
+            floor,
+            f,
+            &mut mesh_peak,
+            &mut see,
+        );
+        if let Some(mk) = event {
+            let speed = (mark(&w, mk) - mark(&prev, mk)).len() * fps * units;
+            event_speed.push(speed);
+            if (f as f64) >= event_window[0] && (f as f64) <= event_window[1] {
+                event_peak.see(speed, f)
+            }
+        }
+        prev = w;
+        crate::tick()?
+    }
+    known.insert("floor_penetration_cm");
+    peaks.insert("floor_penetration_cm", mesh_peak);
+    detail["feet"] = arr(feet.iter().map(|(i, _, _, _, p, n)| {
+        obj([
+            ("node", num(*i)),
+            ("contact_frames", num(*n)),
+            ("slide", p.report()),
+        ])
+    }));
+    detail["joint_limit_violations"] = num(lim_count);
+    detail["joint_limit_last_frame_by_node"] = maxbone;
+    if event.is_some() && event_peak.value > 0. {
+        detail["observed_peak_frame"] = num(event_peak.frame);
+        if let Some(target) = expected {
+            known.insert("hit_error_f");
+            peaks.insert(
+                "hit_error_f",
+                Peak {
+                    value: target.abs_diff(event_peak.frame) as f64,
+                    frame: event_peak.frame,
+                },
+            );
+        }
+    }
+    if let (Some(until), Some(_)) = (expected, event) {
+        let threshold = cfg["hold_speed_m_s"].opt_f(0.035)?;
+        let (mut longest, mut current, mut end) = (0, 0, 0);
+        for (f, &speed) in event_speed.iter().enumerate().take(until.min(n)).skip(1) {
+            if speed <= threshold {
+                current += 1;
+                if current > longest {
+                    longest = current;
+                    end = f
+                }
+            } else {
+                current = 0
+            }
+        }
+        detail["tell_hold_frames"] = num(longest);
+        known.insert("tell_hold_frames");
+        peaks.insert(
+            "tell_hold_frames",
+            Peak {
+                value: longest as f64,
+                frame: end,
+            },
+        );
+    }
+    if let Some(d) = game {
+        if d <= 0. {
+            return fail("game_duration_s must be positive");
+        }
+        detail["game_duration_ratio"] = J::Num(clip.duration / d);
+        known.insert("duration_error_pct");
+        peaks.insert(
+            "duration_error_pct",
+            Peak {
+                value: (clip.duration / d - 1.).abs() * 100.,
+                frame: n - 1,
+            },
+        );
+    }
+    if fidelity.is_some() {
+        detail["worst_frames"] = arr(worst.into_iter().map(|(_, v)| v));
+        for (&k, &(sum, count)) in &sums {
+            detail[k] = obj([
+                ("peak", J::Num(peaks[k].value)),
+                ("mean", J::Num(sum / count as f64)),
+                ("samples", num(count)),
+            ]);
+        }
+    }
+    if let Some(r) = silhouette {
+        let mut panel_summary = obj([]);
+        let mut legacy = obj([]);
+        let mut frame_summary = vec![];
+        let mut max_shift = Peak::default();
+        let mut shift_sum = 0.;
+        let mut first_shift: f64 = 0.;
+        for (k, name) in r.names().enumerate() {
+            let mut sum = 0.;
+            let mut min = 100_f64;
+            let mut shifts = 0.;
+            let mut peak = 0_f64;
+            for (f, row) in measurements.iter().enumerate() {
+                let (iou, [dx, dy]) = row[k];
+                let shift = dx.hypot(dy);
+                sum += iou;
+                min = min.min(iou);
+                shifts += shift;
+                peak = peak.max(shift);
+                max_shift.see(shift, f);
+            }
+            let [x, y] = measurements[0][k].1;
+            first_shift = first_shift.max(x.hypot(y));
+            legacy[name] = J::Num(sum / n as f64);
+            panel_summary[name] = obj([
+                ("mean_iou_pct", legacy[name].clone()),
+                ("min_iou_pct", J::Num(min)),
+                ("mean_shift_px", J::Num(shifts / n as f64)),
+                ("max_shift_px", J::Num(peak)),
+                ("f0_shift_px", J::Num(x.hypot(y))),
+            ]);
+        }
+        for (f, row) in measurements.iter().enumerate() {
+            let mut panels = obj([]);
+            let mut sum = 0.;
+            let mut shifts = 0.;
+            for (name, &(iou, [dx, dy])) in r.names().zip(row) {
+                let d = dx.hypot(dy);
+                sum += iou;
+                shifts += d;
+                panels[name] = obj([
+                    ("iou_pct", J::Num(iou)),
+                    ("shift_xy_px", nums([dx, dy])),
+                    ("shift_px", J::Num(d)),
+                ]);
+            }
+            let avg = sum / row.len() as f64;
+            let drift = shifts / row.len() as f64;
+            shift_sum += drift;
+            silhouette_frames.push((avg, f));
+            frame_summary.push(obj([
+                ("frame", num(f)),
+                ("source_frame", num(r.source_frame(f))),
+                ("mean_iou_pct", J::Num(avg)),
+                ("mean_shift_px", J::Num(drift)),
+                ("panels", panels),
+            ]));
+            if frame_parts {
+                frame_summary.last_mut().unwrap()["parts"] =
+                    std::mem::replace(&mut part_frames[f], J::Null);
+            }
+        }
+        let mean = silhouette_frames.iter().map(|x| x.0).sum::<f64>() / n as f64;
+        silhouette_frames.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (min, frame) = silhouette_frames[0];
+        detail["silhouette"] = obj([
+            ("mean_iou_pct", J::Num(mean)),
+            ("min_iou_pct", J::Num(min)),
+            ("min_iou_frame", num(frame)),
+            ("mean_shift_px", J::Num(shift_sum / n as f64)),
+            ("max_shift_px", J::Num(max_shift.value)),
+            ("max_shift_frame", num(max_shift.frame)),
+            ("f0_shift_px", J::Num(first_shift)),
+            ("per_panel_mean_pct", legacy),
+            ("per_panel", panel_summary),
+            ("per_frame", arr(frame_summary)),
+        ]);
+        detail["silhouette"]["parts"] = report.parts(false);
+        detail["silhouette"]["panel_reliability"] = report.reliability();
+        known.insert("silhouette_shift_px");
+        peaks.insert("silhouette_shift_px", max_shift);
+        let mut frames = detail["worst_frames"].list()?.to_vec();
+        frames.extend(silhouette_frames.iter().take(8).map(|&(v, f)| {
+            obj([
+                ("frame", num(f)),
+                ("metric", st("silhouette_iou_pct")),
+                ("value", J::Num(v)),
+            ])
+        }));
+        detail["worst_frames"] = arr(frames);
+        known.insert("silhouette_iou_pct");
+        peaks.insert("silhouette_iou_pct", Peak { value: mean, frame });
+    }
+    let (overall, results, mut patches) = rate_metrics(
+        j,
+        &cfg,
+        fps,
+        clip.duration,
+        &known,
+        &peaks,
+        &peak_bones,
+        worst_limit,
+        worst_length,
+        floor,
+        expected,
+        game,
+    )?;
+    if let J::Obj(parts) = &detail["silhouette"]["parts"] {
+        let torso = ["lower_torso", "upper_torso"]
+            .iter()
+            .filter_map(|k| parts.get(*k))
+            .filter_map(|v| v["mean_local_iou_pct"].f().ok())
+            .reduce(f64::min);
+        if let Some(good) = torso
+            && good >= 75.
+            && let Some((part, row, _)) = parts
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "lower_torso" | "upper_torso" | "other"))
+                .filter_map(|(k, v)| {
+                    Some((
+                        k,
+                        v,
+                        v["mean_local_iou_pct"]
+                            .f()
+                            .ok()?
+                            .min(v["mean_coverage_pct"].f().ok()?),
+                    ))
+                })
+                .filter(|(_, _, x)| *x < good - 15.)
+                .min_by(|a, b| a.2.total_cmp(&b.2))
+        {
+            patches.push(obj([
+                ("op", st("silhouette-fit")),
+                (
+                    "patch",
+                    obj([("part_weights", obj([(part.as_str(), J::Num(2.))]))]),
+                ),
+                ("frame", row["min_frame"].clone()),
+                (
+                    "reason",
+                    st(&format!("Low local silhouette agreement on {part}")),
+                ),
+            ]));
+        }
+    }
+    if let Ok(drift) = detail["silhouette"]["f0_shift_px"].f()
+        && drift > 6.
+    {
+        let mut patch = obj([
+            ("output", st("calibrated.cameras.json")),
+            (
+                "video_frame",
+                detail["silhouette"]["per_frame"].items()?[0]["source_frame"].clone(),
+            ),
+        ]);
+        for key in [
+            "model",
+            "clip",
+            "video",
+            "cameras",
+            "fps",
+            "bg_color",
+            "bg_threshold",
+            "mask_video",
+        ] {
+            if j[key] != J::Null {
+                patch[key] = j[key].clone()
+            }
+        }
+        if j["silhouette_panels"] != J::Null {
+            patch["panels"] = j["silhouette_panels"].clone()
+        }
+        patches.insert(0,obj([("op",st("calibrate-camera")),("patch",patch),("reason",st(&format!("f0 silhouette centroid shifted by {drift:.2} px; calibrate cameras before pose fitting")))]));
+    }
+    Ok(obj([
+        ("status", st(overall)),
+        ("suggested_patches", arr(patches)),
+        ("warnings", arr(warnings)),
+        ("measured_metrics", num(known.len())),
+        ("score_measured_100", {
+            let ratings: Vec<_> = results
+                .obj()?
+                .values()
+                .filter_map(|x| match x["status"].s().ok()? {
+                    "pass" => Some(1.),
+                    "warn" => Some(0.5),
+                    "fail" => Some(0.),
+                    _ => None,
+                })
+                .collect();
+            if ratings.is_empty() {
+                J::Null
+            } else {
+                J::Num(100. * ratings.iter().sum::<f64>() / ratings.len() as f64)
+            }
+        }),
+        ("clip", j["clip"].clone()),
+        ("frames", num(n)),
+        ("duration_s", J::Num(clip.duration)),
+        ("metrics", results),
+        ("detail", detail),
+        (
+            "apparel_method",
+            st(if surfaces.is_empty() {
+                "animated body capsules"
+            } else if collisions.is_empty() {
+                "closed animated triangle mesh, ray parity and nearest surface"
+            } else {
+                "closed triangle surfaces and body capsules"
+            }),
+        ),
+    ]))
+}
+pub fn diff(m: &Model, j: &J) -> R<J> {
+    let cs = j["clips"].items()?;
+    if !(2..=16).contains(&cs.len()) {
+        return fail("diff needs a reference and 1..15 comparison clips");
+    }
+    let takes = Take::many(m, cs, Path::new(j["model"].s()?))?;
+    if cs.len() == 2 {
+        return diff_pair(m, j, &takes[0], &takes[1]);
+    }
+    let mut comparisons = vec![];
+    for (i, t) in takes.iter().enumerate().skip(1) {
+        let mut row = diff_pair(m, j, &takes[0], t)?;
+        row["candidate"] = cs[i].clone();
+        comparisons.push(row)
+    }
+    Ok(obj([
+        ("reference", cs[0].clone()),
+        ("comparisons", arr(comparisons)),
+    ]))
+}
+fn diff_pair(m: &Model, j: &J, a: &Take, b: &Take) -> R<J> {
+    let fps = rate(&j["fps"], 30.)?;
+    let end = (a.clip.duration.max(b.clip.duration) * fps).round() as usize;
+    if end > 36000 {
+        return fail("diff exceeds frame budget");
+    }
+    let ids = joints(m);
+    let rest = m.world(&m.rest);
+    let marks = j["markers"]
+        .list()?
+        .iter()
+        .map(|k| marker(m, k, &rest))
+        .collect::<R<Vec<_>>>()?;
+    let mut bones = vec![(0., Peak::default()); ids.len()];
+    let mut paths = vec![(0., Peak::default()); marks.len()];
+    let mut highest = [Peak::default(), Peak::default()];
+    let mut prev = [None, None];
+    let unit = j["meters_per_unit"].opt_f(1.)?;
+    for i in 0..=end {
+        let t = i as f64 / fps;
+        let x = a.world(m, t);
+        let y = b.world(m, t);
+        for (k, &id) in ids.iter().enumerate() {
+            let angle = angle(local(m, &x, id), local(m, &y, id));
+            bones[k].0 += angle;
+            bones[k].1.see(angle, i)
+        }
+        for (k, &mk) in marks.iter().enumerate() {
+            let d = (mark(&x, mk) - mark(&y, mk)).len() * 100. * unit;
+            paths[k].0 += d * d;
+            paths[k].1.see(d, i)
+        }
+        if let Some(&mk) = marks.first() {
+            for (k, w) in [&x, &y].into_iter().enumerate() {
+                let p = mark(w, mk);
+                if let Some(last) = prev[k] {
+                    highest[k].see((p - last).len() * fps, i)
+                }
+                prev[k] = Some(p)
+            }
+        }
+        crate::tick()?
+    }
+    Ok(obj([
+        (
+            "duration_delta_s",
+            J::Num(b.clip.duration - a.clip.duration),
+        ),
+        (
+            "peak_speed_frame_delta",
+            if highest.iter().all(|x| x.value > 0.) {
+                J::Num(highest[1].frame as f64 - highest[0].frame as f64)
+            } else {
+                J::Null
+            },
+        ),
+        (
+            "bones",
+            arr(ids.iter().zip(bones).map(|(&i, (sum, pk))| {
+                obj([
+                    ("id", num(i)),
+                    ("name", st(&m.names[i])),
+                    ("mean_deg", J::Num(sum / (end + 1) as f64)),
+                    ("peak_deg", pk.report()),
+                ])
+            })),
+        ),
+        (
+            "markers",
+            arr(j["markers"]
+                .list()?
+                .iter()
+                .zip(paths)
+                .map(|(mk, (sum, p))| {
+                    obj([
+                        ("marker", mk.clone()),
+                        ("rms_cm", J::Num((sum / (end + 1) as f64).sqrt())),
+                        ("peak_cm", p.report()),
+                    ])
+                })),
+        ),
+    ]))
+}
+
+fn measure_geometry(
+    m: &Model,
+    w: &World,
+    collisions: &Capsules,
+    surfaces: &Bodies,
+    units: f64,
+    floor: f64,
+    f: usize,
+    mesh_peak: &mut Peak,
+    mut see: impl FnMut(&'static str, f64),
+) {
+    let geometry = m.meshes.iter().map(|mesh| mesh.skin(w)).collect::<Vec<_>>();
+    for (k, verts) in geometry.iter().enumerate() {
+        for v in verts {
+            mesh_peak.see((floor - v.1).max(0.) * 100. * units, f)
+        }
+        for (targets, a, b, r) in collisions {
+            if targets.contains(&k) {
+                for &v in verts {
+                    see(
+                        "apparel_penetration_cm",
+                        capsule(v, w[*a].1, w[*b].1, *r) * 100. * units,
+                    )
+                }
+            }
+        }
+    }
+    for (target, body) in surfaces {
+        let mut triangles = vec![];
+        for &id in body {
+            triangles.extend(
+                m.meshes[id]
+                    .triangles
+                    .iter()
+                    .map(|indices| indices.map(|i| geometry[id][i])),
+            )
+        }
+        let bvh = crate::surface::Surface::build(triangles);
+        for &id in target {
+            for &v in &geometry[id] {
+                see("apparel_penetration_cm", bvh.penetration(v) * 100. * units)
+            }
+        }
+    }
+}
+
+fn measure_fidelity(
+    reference: &Fidelity,
+    w: &World,
+    f: usize,
+    sums: &mut BTreeMap<&'static str, (f64, usize)>,
+    peak_bones: &mut BTreeMap<&'static str, (f64, usize)>,
+    worst: &mut Vec<(f64, J)>,
+    mut see: impl FnMut(&'static str, f64),
+) -> R<()> {
+    let mut frame_peak = None;
+    reference.measure(f, w, |name, joint, bone, _, error| {
+        if !error.is_finite() {
+            return;
+        }
+        if peak_bones.get(name).is_none_or(|(e, _)| error > *e) {
+            peak_bones.insert(name, (error, bone));
+        }
+        see(name, error);
+        let (sum, count) = sums.entry(name).or_insert((0., 0usize));
+        *sum += error;
+        *count += 1;
+        let relative = error / if name == "reproj_error_px" { 4. } else { 10. };
+        if frame_peak.as_ref().is_none_or(|(r, _)| relative > *r) {
+            frame_peak = Some((
+                relative,
+                obj([
+                    ("frame", num(f)),
+                    ("source_frame", J::Num(reference.frames[f])),
+                    ("metric", st(name)),
+                    ("joint", st(joint)),
+                    ("bone", st(&format!("#{bone}"))),
+                    ("error", J::Num(error)),
+                ]),
+            ));
+        }
+    })?;
+    if let Some(p) = frame_peak {
+        worst.push(p);
+        worst.sort_by(|a, b| b.0.total_cmp(&a.0));
+        worst.truncate(5)
+    }
+    Ok(())
+}
+
+fn rate_metrics(
+    j: &J,
+    cfg: &J,
+    fps: f64,
+    duration: f64,
+    known: &BTreeSet<&str>,
+    peaks: &BTreeMap<&str, Peak>,
+    peak_bones: &BTreeMap<&str, (f64, usize)>,
+    worst_limit: (f64, usize),
+    worst_length: (f64, usize, V),
+    floor: f64,
+    expected: Option<usize>,
+    game: Option<f64>,
+) -> R<(&'static str, J, Vec<J>)> {
+    let mut patches = vec![];
+    let mut results = obj([]);
+    let mut overall = "pass";
+    let thresholds = if let Ok(p) = j["thresholds"].s() {
+        crate::read_json(Path::new(p))?
+    } else if j["thresholds"] != J::Null {
+        j["thresholds"].clone()
+    } else {
+        parse(include_bytes!("../profiles/thresholds.json"))?
+    };
+    for name in [
+        "jitter_m_s2",
+        "foot_slide_cm",
+        "bone_length_change_pct",
+        "joint_limit_excess_deg",
+        "floor_penetration_cm",
+        "apparel_penetration_cm",
+        "hit_error_f",
+        "tell_hold_frames",
+        "duration_error_pct",
+        "reproj_error_px",
+        "bone_dir_error_deg",
+        "silhouette_iou_pct",
+        "silhouette_shift_px",
+    ] {
+        if name.starts_with("silhouette_") && !known.contains(name)
+            || name == "bone_dir_error_deg" && j["tracks"] == J::Null
+            || name == "reproj_error_px" && j["views2d"] == J::Null
+        {
+            continue;
+        }
+        let rule = &thresholds[name];
+        let mut entry = if known.contains(name) {
+            peaks[name].report()
+        } else {
+            obj([("value", J::Null)])
+        };
+        let status = if name == "tell_hold_frames" && cfg["tell_frames"].u().ok() == Some(0) {
+            entry["reason"] = st("the authored game timing has zero anticipation frames");
+            "not_applicable"
+        } else if !known.contains(name) {
+            "unmeasured"
+        } else if *rule == J::Null {
+            "unrated"
+        } else {
+            let x = peaks[name].value;
+            let warn = rule["warn"].f()?;
+            let fail = rule["fail"].f()?;
+            let min = rule["direction"].s().unwrap_or("max") == "min";
+            if (min && fail > warn) || (!min && fail < warn) {
+                return crate::fail("inverted threshold bounds");
+            }
+            if if min { x < fail } else { x > fail } {
+                "fail"
+            } else if if min { x < warn } else { x > warn } {
+                "warn"
+            } else {
+                "pass"
+            }
+        };
+        if name == "silhouette_shift_px" {
+            entry["unit"] = st("px");
+            entry["direction"] = st("max")
+        }
+        entry["status"] = st(status);
+        entry["threshold"] = rule.clone();
+        if status == "fail" {
+            overall = "fail"
+        } else if status != "pass" && status != "not_applicable" && overall == "pass" {
+            overall = "warn"
+        }
+        if matches!(status, "fail" | "warn") {
+            let frame = peaks[name].frame;
+            if name == "silhouette_iou_pct" {
+                let mut patch = obj([
+                    ("model", j["model"].clone()),
+                    ("source_clip", j["clip"].clone()),
+                    ("clip", st("SilhouetteFit")),
+                    ("output", st("silhouette_fit.glb")),
+                    ("video", j["video"].clone()),
+                    ("cameras", j["cameras"].clone()),
+                    ("fps", J::Num(fps)),
+                ]);
+                for (a, b) in [
+                    ("mask_video", "mask_video"),
+                    ("source_frames", "source_frames"),
+                    ("bg_color", "bg_color"),
+                    ("bg_threshold", "bg_threshold"),
+                    ("silhouette_panels", "panels"),
+                    ("silhouette_size", "work_size"),
+                    ("config", "config"),
+                ] {
+                    if j[a] != J::Null {
+                        patch[b] = j[a].clone();
+                    }
+                }
+                patches.push(obj([
+                    ("op", st("silhouette-fit")),
+                    ("patch", patch),
+                    (
+                        "reason",
+                        st(&format!(
+                            "Projected mesh disagrees with foreground; lowest IoU at frame {frame}."
+                        )),
+                    ),
+                ]));
+            }
+            if matches!(name, "bone_dir_error_deg" | "reproj_error_px") {
+                let action = if name == "bone_dir_error_deg" {
+                    "Check the mapped bone and tip against the reference direction; correct the joint mapping or pose."
+                } else {
+                    "Check the source frame, panel crop and root position against the projected landmarks."
+                };
+                patches.push(obj([
+                    ("op", st("sample")),
+                    (
+                        "patch",
+                        obj([
+                            ("clip", j["clip"].clone()),
+                            ("fps", J::Num(fps)),
+                            ("frames", arr([num(frame)])),
+                            ("bones", arr([st(&format!("#{}", peak_bones[name].1))])),
+                        ]),
+                    ),
+                    ("metric", st(name)),
+                    ("frame", num(frame)),
+                    ("reason", st(action)),
+                ]));
+            }
+            let hint = match name {
+                "joint_limit_excess_deg" => Some((
+                    "retarget",
+                    "clamp_limits",
+                    J::Bool(true),
+                    format!(
+                        "Clamp rest-relative angle on #{} at frame {frame}",
+                        worst_limit.1
+                    ),
+                )),
+                "apparel_penetration_cm" => Some((
+                    "retarget",
+                    "resolve_apparel",
+                    J::Bool(true),
+                    format!("Push apparel outside the configured body at frame {frame}"),
+                )),
+                "jitter_m_s2" => Some((
+                    "retarget",
+                    "rotation_sigma",
+                    J::Num(1.5),
+                    format!("Smooth rotation around acceleration peak at frame {frame}"),
+                )),
+                "foot_slide_cm" => Some((
+                    "contact-detect",
+                    "mode",
+                    st("plant_all"),
+                    format!("Rebuild plant windows for slide at frame {frame}"),
+                )),
+                "floor_penetration_cm" => Some((
+                    "retarget",
+                    "config",
+                    obj([("floor_y", J::Num(floor))]),
+                    format!("Apply the measured floor height during retarget at frame {frame}"),
+                )),
+                "bone_length_change_pct" => Some((
+                    "clip-edit",
+                    "deltas",
+                    arr([obj([
+                        ("bone", st(&format!("#{}", worst_length.1))),
+                        ("from_frame", num(frame)),
+                        ("to_frame", num(frame)),
+                        ("trans", nums(worst_length.2.a())),
+                    ])]),
+                    format!("Restore rest length at peak frame {frame}"),
+                )),
+                "duration_error_pct" | "hit_error_f" | "tell_hold_frames" => {
+                    let end = game.unwrap_or(duration).max(3. / fps);
+                    let hit = expected
+                        .map_or(end / 2., |f| f as f64 / fps)
+                        .clamp(1. / fps, end - 1. / fps);
+                    let tell = if name == "tell_hold_frames" {
+                        rule["warn"].f()?
+                    } else {
+                        cfg["tell_frames"].opt_f(0.)?
+                    };
+                    Some((
+                        "retarget",
+                        "timing",
+                        obj([
+                            ("tell_s", J::Num((tell / fps).clamp(0., hit))),
+                            ("hit_s", J::Num(hit)),
+                            ("recovery_s", J::Num(end - hit)),
+                        ]),
+                        format!(
+                            "Rebuild output timing for {name} at frame {frame}; replace explicit retime anchors"
+                        ),
+                    ))
+                }
+                _ => None,
+            };
+            if let Some((op, key, value, why)) = hint {
+                patches.push(obj([
+                    ("op", st(op)),
+                    ("patch", obj([(key, value)])),
+                    ("reason", st(&why)),
+                ]))
+            }
+        }
+        results[name] = entry
+    }
+    Ok((overall, results, patches))
+}

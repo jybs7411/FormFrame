@@ -1,0 +1,15 @@
+[package]
+name = "formframe"
+version = "0.1.0"
+edition = "2024"
+description = "Headless pure-Rust (zero external crates, 0% GPU) 3D modeling, retopology, silhouette mocap, secondary physics, HDR/AgX CPU rendering, universal game VFX, and cutscene CLI for AI agents and game pipelines"
+license = "MIT"
+repository = "https://github.com/sungkue/FormFrame"
+readme = "README.md"
+keywords = ["3d", "gltf", "animation", "rendering", "vfx"]
+categories = ["command-line-utilities", "graphics", "multimedia::video"]
+
+[profile.release]
+strip = true
+opt-level = 2
+codegen-units = 1

@@ -1,0 +1,567 @@
+use crate::{
+    R, fail,
+    image::{Image, Png},
+    json::*,
+    material::{Materials, display},
+    math::V,
+    model::Model,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+pub fn maps(j: &J) -> R<Vec<&str>> {
+    let maps = if j["maps"] == J::Null {
+        vec!["base_color", "normal", "ao"]
+    } else {
+        j["maps"].items()?.iter().map(J::s).collect::<R<_>>()?
+    };
+    if maps.is_empty()
+        || maps
+            .iter()
+            .enumerate()
+            .any(|(i, s)| !matches!(*s, "base_color" | "normal" | "ao") || maps[..i].contains(s))
+    {
+        return fail("invalid or duplicate bake maps");
+    }
+    Ok(maps)
+}
+pub fn png_path(dst: &Path, map: &str) -> PathBuf {
+    dst.with_file_name(format!(
+        "{}_{map}.png",
+        dst.file_stem().unwrap_or_default().to_string_lossy()
+    ))
+}
+struct Triangle {
+    mesh: usize,
+    idx: [usize; 3],
+    p: [V; 3],
+}
+struct Node {
+    lo: [f64; 3],
+    hi: [f64; 3],
+    start: usize,
+    end: usize,
+    children: Option<[usize; 2]>,
+}
+struct Bvh {
+    faces: Vec<Triangle>,
+    nodes: Vec<Node>,
+}
+struct Hit {
+    distance: f64,
+    face: usize,
+    u: f64,
+    v: f64,
+}
+impl Bvh {
+    fn build(&mut self, start: usize, end: usize) -> usize {
+        let id = self.nodes.len();
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for t in &self.faces[start..end] {
+            for v in t.p {
+                for (k, x) in v.a().into_iter().enumerate() {
+                    lo[k] = lo[k].min(x);
+                    hi[k] = hi[k].max(x)
+                }
+            }
+        }
+        self.nodes.push(Node {
+            lo,
+            hi,
+            start,
+            end,
+            children: None,
+        });
+        if end - start > 8 {
+            let axis = (0..3)
+                .max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b])))
+                .unwrap();
+            let mid = (end - start) / 2;
+            self.faces[start..end].select_nth_unstable_by(mid, |a, b| {
+                let center = |t: &Triangle| (t.p[0] + t.p[1] + t.p[2]).a()[axis];
+                center(a).total_cmp(&center(b))
+            });
+            let l = self.build(start, start + mid);
+            let r = self.build(start + mid, end);
+            self.nodes[id].children = Some([l, r]);
+        }
+        id
+    }
+    fn query(&self, id: usize, p: V, ray: Option<V>, hit: &mut Hit, any: bool) -> bool {
+        let node = &self.nodes[id];
+        let mut near = 0_f64;
+        let mut far = hit.distance;
+        if let Some(d) = ray {
+            for k in 0..3 {
+                let (o, v) = (p.a()[k], d.a()[k]);
+                if v.abs() < 1e-15 {
+                    if o < node.lo[k] || o > node.hi[k] {
+                        return false;
+                    }
+                } else {
+                    let (a, b) = ((node.lo[k] - o) / v, (node.hi[k] - o) / v);
+                    near = near.max(a.min(b));
+                    far = far.min(a.max(b));
+                    if near > far {
+                        return false;
+                    }
+                }
+            }
+        } else {
+            let dist: f64 = (0..3)
+                .map(|k| {
+                    (node.lo[k] - p.a()[k])
+                        .max(p.a()[k] - node.hi[k])
+                        .max(0.)
+                        .powi(2)
+                })
+                .sum();
+            if dist > far * far {
+                return false;
+            }
+        }
+        if let Some([l, r]) = node.children {
+            let left = self.query(l, p, ray, hit, any);
+            return (any && left) || self.query(r, p, ray, hit, any) || left;
+        }
+        let mut found = false;
+        for i in node.start..node.end {
+            let t = self.faces[i].p;
+            let [a, b, c] = t;
+            let e = b - a;
+            let f = c - a;
+            let (distance, u, v) = if let Some(d) = ray {
+                let h = d.cross(f);
+                let det = e.dot(h);
+                if det.abs() < 1e-14 {
+                    continue;
+                }
+                let s = p - a;
+                let q = s.cross(e);
+                let (u, v, dist) = (s.dot(h) / det, d.dot(q) / det, f.dot(q) / det);
+                if u < -1e-9
+                    || v < -1e-9
+                    || u + v > 1. + 1e-9
+                    || dist < -1e-10
+                    || dist > hit.distance
+                {
+                    continue;
+                }
+                (dist.max(0.), u, v)
+            } else {
+                let offset = crate::surface::closest_offset(p, t);
+                let dist = offset.len();
+                if dist > hit.distance {
+                    continue;
+                }
+                let n = e.cross(f);
+                let den = n.dot(n);
+                if den < 1e-25 {
+                    continue;
+                }
+                let s = p + offset - a;
+                (dist, s.cross(f).dot(n) / den, e.cross(s).dot(n) / den)
+            };
+            *hit = Hit {
+                distance,
+                face: i,
+                u,
+                v,
+            };
+            found = true;
+            if any {
+                return true;
+            }
+        }
+        found
+    }
+}
+fn mix(p: [V; 3], u: f64, v: f64) -> V {
+    p[0] + (p[1] - p[0]) * u + (p[2] - p[0]) * v
+}
+fn basis(n: V, t: V, b: V) -> (V, V) {
+    let t = (t - n * n.dot(t)).unit();
+    let t = if t.len() < 0.5 { n.perp() } else { t };
+    let bit = n.cross(t);
+    (t, if bit.dot(b) < 0. { -bit } else { bit })
+}
+pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
+    let maps = maps(j)?;
+    let size = j["size"].opt_u(512)?;
+    let samples = j["ao_samples"].opt_u(12)?;
+    let pad = j["pad_px"].opt_u(4)?;
+    if !(64..=2048).contains(&size) || !(4..=64).contains(&samples) || pad > 16 {
+        return fail("invalid bake size, ao_samples or pad_px");
+    }
+    let high = load(Path::new(j["high"].s()?))?;
+    let low = load(Path::new(j["low"].s()?))?;
+    let mat = Materials::load(
+        &high,
+        &obj([("quality", st("balanced")), ("texture_max", num(size))]),
+    )?;
+    let hw = high.world(&high.rest);
+    let mut bvh = Bvh {
+        nodes: vec![],
+        faces: vec![],
+    };
+    let mut normals = vec![];
+    for (id, m) in high.meshes.iter().enumerate() {
+        let pos = m.skin(&hw);
+        normals.push(m.skin_normals(&hw));
+        bvh.faces.extend(m.triangles.iter().map(|&idx| Triangle {
+            mesh: id,
+            idx,
+            p: idx.map(|i| pos[i]),
+        }))
+    }
+    if bvh.faces.is_empty() {
+        return fail("empty high mesh");
+    }
+    bvh.build(0, bvh.faces.len());
+    let lw = low.world(&low.rest);
+    let positions: Vec<_> = low.meshes.iter().map(|m| m.skin(&lw)).collect();
+    let (lo, hi) = crate::model::bounds(&positions)?;
+    let diagonal = (hi - lo).len();
+    let cage = j["cage_distance"].opt_f(diagonal * 0.05)?;
+    if cage < 0. {
+        return fail("negative cage distance");
+    }
+    let bias = (diagonal * 1e-6).max(1e-8);
+    let fresh = |distance| Hit {
+        distance,
+        face: usize::MAX,
+        u: 0.,
+        v: 0.,
+    };
+    let mut images: Vec<_> = maps
+        .iter()
+        .map(|&s| Image {
+            w: size,
+            h: size,
+            rgb: match s {
+                "normal" => [128, 128, 255],
+                "ao" => [255; 3],
+                _ => [0; 3],
+            }
+            .repeat(size * size),
+        })
+        .collect();
+    let mut mask = vec![0u8; size * size];
+    let hemisphere: Vec<_> = (0..samples)
+        .map(|k| {
+            let r = ((k as f64 + 0.5) / samples as f64).sqrt();
+            let (s, c) = (k as f64 * 2.39996322972865).sin_cos();
+            V(r * c, r * s, (1. - r * r).sqrt())
+        })
+        .collect();
+    for (m, p) in low.meshes.iter().zip(&positions) {
+        let ns = m.skin_normals(&lw);
+        let uv = low.uv(
+            m.uv.iter()
+                .find(|x| x.0 == 0)
+                .ok_or("low mesh needs TEXCOORD_0")?
+                .1,
+            m.verts.len(),
+        )?;
+        let paint_band = |first: usize, mask: &mut [u8], mut images: Vec<&mut [u8]>| -> R<()> {
+            let last = first + mask.len() / size;
+            for &tri in &m.triangles {
+                let [a, b, c] = tri.map(|i| uv[i]);
+                let [u, v] = [b[0] - a[0], b[1] - a[1]];
+                let [s, t] = [c[0] - a[0], c[1] - a[1]];
+                let det = u * t - v * s;
+                if det.abs() < 1e-14 {
+                    continue;
+                }
+                let xyz = tri.map(|i| p[i]);
+                let (e, f) = (xyz[1] - xyz[0], xyz[2] - xyz[0]);
+                let lt = (e * t - f * v) * (1. / det);
+                let lb = (f * u - e * s) * (1. / det);
+                let range = |k: usize| {
+                    let lo = a[k].min(b[k]).min(c[k]);
+                    let hi = a[k].max(b[k]).max(c[k]);
+                    ((lo * size as f64 - 0.5).ceil().clamp(0., size as f64) as usize)
+                        ..((hi * size as f64 + 0.5).floor().clamp(0., size as f64) as usize)
+                };
+                let yr = range(1);
+                for y in yr.start.max(first)..yr.end.min(last) {
+                    crate::system::check_canceled()?;
+                    for x in range(0) {
+                        let pixel = (y - first) * size + x;
+                        if mask[pixel] > 0 {
+                            continue;
+                        }
+                        let dx = (x as f64 + 0.5) / size as f64 - a[0];
+                        let dy = (y as f64 + 0.5) / size as f64 - a[1];
+                        let (u, v) = ((dx * t - dy * s) / det, (dy * u - dx * v) / det);
+                        if u < -1e-10 || v < -1e-10 || u + v > 1. + 1e-10 {
+                            continue;
+                        }
+                        let pos = mix(xyz, u, v);
+                        let n = mix(tri.map(|i| ns[i]), u, v).unit();
+                        let mut hit = fresh(cage);
+                        bvh.query(0, pos, Some(n), &mut hit, false);
+                        bvh.query(0, pos, Some(-n), &mut hit, false);
+                        if hit.face == usize::MAX && !bvh.query(0, pos, None, &mut hit, false) {
+                            continue;
+                        }
+                        let h = &bvh.faces[hit.face];
+                        let Some(paint) = mat.surface(h.mesh, h.idx, hit.u, hit.v) else {
+                            continue;
+                        };
+                        let hn = mix(h.idx.map(|i| normals[h.mesh][i]), hit.u, hit.v).unit();
+                        let detail = if let Some((t, b)) = mat.basis(h.mesh, h.idx, h.p) {
+                            let (t, b) = basis(hn, t, b);
+                            (t * paint.n.0 + b * paint.n.1 + hn * paint.n.2).unit()
+                        } else {
+                            hn
+                        };
+                        for (map, img) in maps.iter().zip(images.iter_mut()) {
+                            let rgb = match *map {
+                                "base_color" => paint.base.map(|x| display(x, false)),
+                                "normal" => {
+                                    let (t, b) = basis(n, lt, lb);
+                                    [detail.dot(t), detail.dot(b), detail.dot(n)]
+                                        .map(|x| ((x * 0.5 + 0.5) * 255.).round() as u8)
+                                }
+                                _ => {
+                                    let start = mix(h.p, hit.u, hit.v) + hn * bias;
+                                    let t = hn.perp();
+                                    let b = hn.cross(t);
+                                    let visible = hemisphere
+                                        .iter()
+                                        .filter(|d| {
+                                            !bvh.query(
+                                                0,
+                                                start,
+                                                Some(t * d.0 + b * d.1 + hn * d.2),
+                                                &mut fresh(f64::INFINITY),
+                                                true,
+                                            )
+                                        })
+                                        .count();
+                                    [(255. * visible as f64 / samples as f64).round() as u8; 3]
+                                }
+                            };
+                            img[pixel * 3..pixel * 3 + 3].copy_from_slice(&rgb)
+                        }
+                        mask[pixel] = 1
+                    }
+                }
+                crate::tick()?
+            }
+            Ok(())
+        };
+        let permits = crate::parallel::take_extra_permits(size.saturating_sub(1));
+        let lanes = (permits.len() + 1).min(size).max(1);
+        let band = size.div_ceil(lanes) * size;
+        let mut slices = images
+            .iter_mut()
+            .map(|img| img.rgb.chunks_mut(3 * band))
+            .collect::<Vec<_>>();
+        let mut chunks = mask.chunks_mut(band).enumerate();
+        if let Some((i0, rows0)) = chunks.next() {
+            let imgs0 = slices
+                .iter_mut()
+                .map(|parts| parts.next().unwrap())
+                .collect();
+            std::thread::scope(|scope| -> R<()> {
+                let mut workers = vec![];
+                let mut permit_iter = permits.into_iter();
+                for (i, rows) in chunks {
+                    let images = slices
+                        .iter_mut()
+                        .map(|parts| parts.next().unwrap())
+                        .collect();
+                    if let Some(permit) = permit_iter.next() {
+                        let ctx = crate::system::worker_context();
+                        let paint = &paint_band;
+                        workers.push(scope.spawn(move || {
+                            let _permit = permit;
+                            ctx.run(|| paint(i * band / size, rows, images))
+                        }));
+                    } else {
+                        paint_band(i * band / size, rows, images)?;
+                    }
+                }
+                let first_res = paint_band(i0 * band / size, rows0, imgs0);
+                for w in workers {
+                    w.join().map_err(|_| "bake worker stopped")??;
+                }
+                first_res?;
+                Ok(())
+            })?;
+        }
+    }
+    let covered = mask.iter().filter(|&&x| x == 1).count();
+    if covered == 0 {
+        return fail("no bake hits: check UVs, world alignment and cage_distance");
+    }
+    for pass in 1..=pad as u8 {
+        for i in 0..mask.len() {
+            if mask[i] != 0 {
+                continue;
+            }
+            let x = i % size;
+            let donor = [
+                (x > 0).then(|| i - 1),
+                (x + 1 < size).then_some(i + 1),
+                i.checked_sub(size),
+                (i + size < mask.len()).then_some(i + size),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|&k| mask[k] != 0 && mask[k] <= pass);
+            if let Some(k) = donor {
+                for img in &mut images {
+                    img.rgb.copy_within(k * 3..k * 3 + 3, i * 3)
+                }
+                mask[i] = pass + 1
+            }
+        }
+    }
+    let mut doc = low.doc.clone();
+    let mut bin = low.bin.clone();
+    let dst = Path::new(j["output"].s()?);
+    let mut staged = vec![];
+    let mut sidecars = vec![];
+    let mut bytes = 0;
+    let sampler = doc["samplers"].push(obj([
+        ("magFilter", num(9729)),
+        ("minFilter", num(9987)),
+        ("wrapS", num(33071)),
+        ("wrapT", num(33071)),
+    ]))?;
+    let mut bindings = vec![];
+    for (map, img) in maps.iter().zip(images) {
+        let path = png_path(dst, map);
+        let export = j["export_pngs"] == J::Bool(true);
+        let scratch = dst.with_extension(format!("{map}.bake"));
+        let mut png = Png::new(if export { &path } else { &scratch }, size, size)?;
+        png.rows(&img)?;
+        let file = png.staged()?;
+        let data = std::fs::read(&file.tmp)?;
+        bytes += data.len();
+        let off = crate::buffers::append(&mut bin, &data)?;
+        let view = doc["bufferViews"].push(obj([
+            ("buffer", num(0)),
+            ("byteOffset", num(off)),
+            ("byteLength", num(data.len())),
+        ]))?;
+        let source = doc["images"].push(obj([
+            ("bufferView", num(view)),
+            ("mimeType", st("image/png")),
+            ("name", st(map)),
+        ]))?;
+        let texture =
+            doc["textures"].push(obj([("source", num(source)), ("sampler", num(sampler))]))?;
+        bindings.push((*map, obj([("index", num(texture))])));
+        if export {
+            sidecars.push(st(&path.to_string_lossy()));
+            staged.push(file)
+        }
+    }
+    let default = doc["materials"].list()?.len();
+    let mut need = false;
+    if let J::Arr(ms) = &mut doc["meshes"] {
+        for m in ms {
+            if let J::Arr(ps) = &mut m["primitives"] {
+                for p in ps {
+                    if p["material"] == J::Null {
+                        p["material"] = num(default);
+                        need = true
+                    }
+                }
+            }
+        }
+    }
+    if need {
+        doc["materials"].push(obj([]))?;
+    }
+    if let J::Arr(ms) = &mut doc["materials"] {
+        for mat in ms {
+            for (map, info) in &bindings {
+                match *map {
+                    "base_color" => {
+                        if mat["pbrMetallicRoughness"] == J::Null {
+                            mat["pbrMetallicRoughness"] = obj([])
+                        }
+                        let p = &mut mat["pbrMetallicRoughness"];
+                        let alpha = p["baseColorFactor"].numbers::<4>().unwrap_or([1.; 4])[3];
+                        p["baseColorFactor"] = nums([1., 1., 1., alpha]);
+                        p["baseColorTexture"] = info.clone()
+                    }
+                    "normal" => mat["normalTexture"] = info.clone(),
+                    _ => mat["occlusionTexture"] = info.clone(),
+                }
+            }
+        }
+    }
+    let glb = crate::model::write_glb(doc, &bin, &[], dst)?;
+    Model::load(&glb.tmp)?;
+    let mut published = vec![];
+    for f in staged.into_iter().chain([glb]) {
+        let path = f.path.clone();
+        if let Err(e) = f.finish() {
+            for p in published {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(e);
+        }
+        published.push(path)
+    }
+    Ok(obj([
+        ("size", num(size)),
+        (
+            "coverage_pct",
+            J::Num(100. * covered as f64 / (size * size) as f64),
+        ),
+        ("maps_baked", arr(maps.into_iter().map(st))),
+        ("bytes_embedded", num(bytes)),
+        ("png_outputs", arr(sidecars)),
+    ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cage_projection_and_occluders() {
+        let mut bvh = Bvh {
+            faces: (0..12)
+                .map(|i| {
+                    let z = i as f64;
+                    Triangle {
+                        mesh: i,
+                        idx: [0, 1, 2],
+                        p: [V(0., 0., z), V(1., 0., z), V(0., 1., z)],
+                    }
+                })
+                .collect(),
+            nodes: vec![],
+        };
+        bvh.build(0, 12);
+        let hit = |p, ray, distance, any| {
+            let mut h = Hit {
+                face: usize::MAX,
+                distance,
+                u: 0.,
+                v: 0.,
+            };
+            bvh.query(0, p, ray, &mut h, any).then_some(h)
+        };
+        let p = V(0.25, 0.25, 5.2);
+        let d = V(0., 0., 1.);
+        assert!(hit(p, Some(d), 0.3, false).is_none());
+        let h = hit(p, Some(-d), 0.3, false).unwrap();
+        assert_eq!(bvh.faces[h.face].mesh, 5);
+        assert!((h.u - 0.25).abs() < 1e-12 && (h.v - 0.25).abs() < 1e-12);
+        let h = hit(V(1.1, 0., 5.), None, 0.11, false).unwrap();
+        assert_eq!(bvh.faces[h.face].mesh, 5);
+        assert!((h.u - 1.).abs() < 1e-12);
+        assert!(hit(p, Some(d), f64::INFINITY, true).is_some());
+        assert!(hit(V(0.25, 0.25, 11.00001), Some(d), f64::INFINITY, true).is_none());
+    }
+}

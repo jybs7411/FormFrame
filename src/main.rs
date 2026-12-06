@@ -1,0 +1,456 @@
+mod assemble;
+mod audio;
+mod autostart;
+mod bake;
+mod batch;
+mod buffers;
+mod clip_edit;
+mod constraints;
+mod edit;
+mod film;
+mod forma;
+mod image;
+mod jobs;
+mod json;
+mod kinematics;
+mod landmarks;
+mod material;
+mod math;
+mod model;
+mod motion;
+mod multiview;
+mod observation;
+mod ops;
+mod parallel;
+mod physics;
+mod quality;
+mod reference;
+mod render;
+mod render_types;
+mod replay;
+mod retopo;
+mod rig;
+mod server;
+mod shadow;
+mod shot;
+mod shot_beats;
+mod silhouette;
+mod stages;
+mod surface;
+mod system;
+mod take;
+mod text;
+mod timeline;
+mod tracks;
+mod trails;
+mod validate;
+mod vfx;
+mod video;
+use json::*;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use validate::request as validate;
+type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+fn fail<T>(s: &str) -> R<T> {
+    Err(s.to_string().into())
+}
+fn read_config(p: &Path) -> R<J> {
+    parse(&buffers::read_file(p, 48 << 20)?)
+}
+fn read_json(p: &Path) -> R<J> {
+    parse(&buffers::read_file(p, 4 << 20)?)
+}
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+struct Output {
+    path: PathBuf,
+    tmp: PathBuf,
+    file: File,
+}
+impl Output {
+    fn new(p: &Path) -> R<Self> {
+        Self::staged(p, "part")
+    }
+    fn staged(p: &Path, extension: &str) -> R<Self> {
+        if p.exists() {
+            return fail(&format!("output already exists: {}", p.display()));
+        }
+        let name = p.file_name().ok_or("missing filename")?.to_string_lossy();
+        let tmp = p.with_file_name(format!(
+            ".{name}.{}.{}.{extension}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        Ok(Self {
+            path: p.into(),
+            tmp,
+            file,
+        })
+    }
+    fn finish(self) -> R<()> {
+        self.seal()?.publish()
+    }
+    fn seal(mut self) -> R<Sealed> {
+        self.file.flush()?;
+        self.file.sync_all()?;
+        Ok(self.into_sealed())
+    }
+    fn seal_buffered(mut self) -> R<Sealed> {
+        if std::env::var_os("FORMFRAME_FSYNC").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            return self.seal();
+        }
+        self.file.flush()?;
+        Ok(self.into_sealed())
+    }
+    fn into_sealed(mut self) -> Sealed {
+        Sealed {
+            path: std::mem::take(&mut self.path),
+            tmp: std::mem::take(&mut self.tmp),
+        }
+    }
+}
+struct Sealed {
+    path: PathBuf,
+    tmp: PathBuf,
+}
+impl Sealed {
+    fn publish(self) -> R<()> {
+        system::publish(&self.tmp, &self.path)
+    }
+}
+impl Drop for Sealed {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
+impl Drop for Output {
+    fn drop(&mut self) {
+        if !self.tmp.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+fn tick() -> R<()> {
+    system::tick()
+}
+fn run(j: &J, m: &model::Model) -> R<J> {
+    match j["op"].s()? {
+        "retopo" => retopo::execute(m, j),
+        "align" => reference::align(m, j),
+        "score" => quality::score(m, j),
+        "diff" => quality::diff(m, j),
+        "root-motion" => stages::root(m, j),
+        "inspect" if j["compact"] == J::Bool(true) => m.compact(),
+        "inspect" => m.inspect(),
+        "calibrate-camera" => silhouette::calibrate(m, j),
+        "silhouette-fit" => silhouette::fit(m, j),
+        "clip-edit" => clip_edit::edit(m, j),
+        "retarget" => motion::retarget(m, j),
+        "start" | "compare" | "sheet" | "trails" => render::render(m, j),
+        "sample" => {
+            let clip = m.clip(j["clip"].s()?)?;
+            let fps = tracks::rate(&j["fps"], 30.)?;
+            let mut rows = vec![];
+            let bones = j["bones"]
+                .items()?
+                .iter()
+                .map(|b| m.id(b.s()?))
+                .collect::<R<Vec<_>>>()?;
+            for t in j["frames"].items()? {
+                let w = m.world(&clip.pose(m, t.f()? / fps));
+                let mut row = obj([]);
+                for (k, &id) in j["bones"].items()?.iter().zip(&bones) {
+                    row[k.s()?] = nums(w[id].1.a())
+                }
+                rows.push(row);
+                tick()?
+            }
+            Ok(arr(rows))
+        }
+        _ => fail("unknown op"),
+    }
+}
+fn read_job(path: &Path, operation: Option<&str>, dry: bool) -> R<J> {
+    let (dir, mut j) = if path == Path::new("-") {
+        let mut b = vec![];
+        std::io::stdin().take((4 << 20) + 1).read_to_end(&mut b)?;
+        if b.len() > 4 << 20 {
+            return fail("job exceeds 4 MiB");
+        }
+        (std::env::current_dir()?, parse(&b)?)
+    } else {
+        let path = std::path::absolute(path)?;
+        (
+            path.parent().ok_or("invalid job path")?.to_owned(),
+            read_json(&path)?,
+        )
+    };
+    if !matches!(j, J::Obj(_)) {
+        return fail("job must be a JSON object");
+    }
+    if let Some(op) = operation {
+        if j["op"] != J::Null && j["op"].s()? != op {
+            return fail("operation and input op disagree");
+        }
+        j["op"] = st(op)
+    }
+    if operation == Some("inspect") && std::env::args().any(|a| a == "--compact") {
+        j["compact"] = J::Bool(true)
+    }
+    if dry {
+        j["dry_run"] = J::Bool(true)
+    }
+    ops::resolve(&mut j, &dir)?;
+    Ok(j)
+}
+fn option(args: &mut Vec<String>, flag: &str) -> R<Option<String>> {
+    let Some(i) = args.iter().position(|s| s == flag) else {
+        return Ok(None);
+    };
+    if i + 1 == args.len() {
+        return Err(format!("missing {flag} value").into());
+    }
+    Ok(args.drain(i..=i + 1).nth(1))
+}
+fn setting(cli: Option<String>, env: &str) -> R<Option<String>> {
+    match cli {
+        Some(value) => Ok(Some(value)),
+        None => std::env::var_os(env)
+            .map(|s| s.into_string().map_err(|_| format!("invalid {env}").into()))
+            .transpose(),
+    }
+}
+fn limit_auto(
+    args: &mut Vec<String>,
+    flag: &str,
+    env: &str,
+    min: usize,
+    max: usize,
+    auto_val: usize,
+) -> R<Option<usize>> {
+    setting(option(args, flag)?, env)?
+        .map(|s| {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("auto") {
+                return Ok(auto_val.clamp(min, max));
+            }
+            trimmed
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (min..=max).contains(n))
+                .ok_or_else(|| format!("{flag} / {env} must be {min}..={max} or auto").into())
+        })
+        .transpose()
+}
+fn limit(
+    args: &mut Vec<String>,
+    flag: &str,
+    env: &str,
+    min: usize,
+    max: usize,
+) -> R<Option<usize>> {
+    setting(option(args, flag)?, env)?
+        .map(|s| {
+            s.parse::<usize>()
+                .ok()
+                .filter(|n| (min..=max).contains(n))
+                .ok_or_else(|| format!("{flag} / {env} must be {min}..={max}").into())
+        })
+        .transpose()
+}
+fn entry() -> R<()> {
+    const MAX_WORKERS: usize = 256;
+    let mut args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.first().map(String::as_str) == Some("forma")
+        && !matches!(
+            args.get(1).map(String::as_str),
+            Some(
+                "--json"
+                    | "--auto-start"
+                    | "--dry-run"
+                    | "--pipe"
+                    | "--standalone"
+                    | "--threads"
+                    | "--renders"
+                    | "--cpu-pct"
+                    | "--pin"
+                    | "--no-pin"
+                    | "--mem-mb"
+            )
+        )
+    {
+        return forma::cli(&args[1..]);
+    }
+    let ready_event = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--ready-event="))
+        .map(str::parse::<u32>)
+        .transpose()?
+        .map(autostart::prepare)
+        .transpose()?;
+    args.retain(|a| !a.starts_with("--ready-event="));
+    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
+        let schema = parse(include_bytes!(concat!(env!("OUT_DIR"), "/job.schema.json")))?;
+        if let Some(op) = args.first().filter(|s| !s.starts_with('-')) {
+            let op = &schema["$defs"][format!("op_{op}").as_str()];
+            if *op != J::Null {
+                println!("{}", op.dump());
+                return Ok(());
+            }
+        }
+        if args.iter().any(|s| s == "--json") {
+            println!("{}", schema["x-cli"].dump())
+        } else {
+            println!(
+                "FormFrame — Windows headless motion and modeling CLI\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] JOB.json|-\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1\n  formframe <command> --help  |  formframe tool describe --json"
+            );
+            println!(
+                "Commands: {}",
+                schema["$defs"]
+                    .obj()?
+                    .keys()
+                    .filter_map(|k| k.strip_prefix("op_"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        return Ok(());
+    }
+    let standalone = args.iter().any(|s| s == "--standalone");
+    let pin = if args.iter().any(|s| s == "--no-pin") {
+        false
+    } else {
+        args.iter().any(|s| s == "--pin")
+            || (std::env::var("FORMFRAME_PIN").as_deref() == Ok("1")
+                && std::env::var("FORMFRAME_NO_PIN").as_deref() != Ok("1"))
+    };
+    let pipe = setting(option(&mut args, "--pipe")?, "FORMFRAME_PIPE")?;
+    args.retain(|s| s != "--standalone");
+    let local = standalone || args.first().is_some_and(|s| s == "serve");
+    let auto_start = args.iter().any(|s| s == "--auto-start");
+    let cpu_pct = if local || auto_start {
+        limit(&mut args, "--cpu-pct", "FORMFRAME_CPU_PCT", 10, 100)?
+    } else {
+        None
+    };
+    let mem_mb = if local || auto_start {
+        limit(&mut args, "--mem-mb", "FORMFRAME_MEM_MB", 256, 65536)?
+    } else {
+        None
+    };
+    if local || auto_start {
+        args.retain(|s| s != "--pin" && s != "--no-pin");
+    }
+    let mut launch_opts = autostart::LaunchOptions {
+        pipe: pipe.as_deref(),
+        cpu_pct,
+        pin: Some(pin),
+        threads: None,
+        renders: None,
+        mem_mb,
+    };
+    let limits = if local || auto_start {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let auto_threads = cores.clamp(1, MAX_WORKERS);
+        let default_threads = cpu_pct.map_or_else(
+            || (cores * 3 / 4).clamp(2, 32),
+            |pct| (cores.saturating_mul(pct) / 100).clamp(1, 128),
+        );
+        let explicit_threads = limit_auto(
+            &mut args,
+            "--threads",
+            "FORMFRAME_THREADS",
+            1,
+            MAX_WORKERS,
+            auto_threads,
+        )?;
+        let threads = explicit_threads.unwrap_or(default_threads);
+        let explicit_renders = limit_auto(
+            &mut args,
+            "--renders",
+            "FORMFRAME_RENDERS",
+            1,
+            MAX_WORKERS,
+            threads,
+        )?;
+        let renders = explicit_renders.unwrap_or(threads);
+        launch_opts.threads = explicit_threads;
+        launch_opts.renders = explicit_renders;
+        Some((threads, renders))
+    } else {
+        None
+    };
+    if args.first().is_some_and(|s| s == "inspect") {
+        args.retain(|s| s != "--compact")
+    }
+    let dry = args.iter().any(|a| a == "--dry-run");
+    args.retain(|a| {
+        a != "--dry-run"
+            && a != "--json"
+            && a != "--human"
+            && a != "--auto-start"
+            && a != "--notify-ready"
+    });
+    if args == ["tool", "describe"] {
+        args = vec!["schema".into()]
+    }
+    match args.first().map(String::as_str) {
+        Some("schema") if args.len() == 1 => {
+            println!(
+                "{}",
+                include_str!(concat!(env!("OUT_DIR"), "/job.schema.json"))
+            );
+            Ok(())
+        }
+        Some("serve") if args.len() == 1 && !standalone => {
+            let (threads, renders) = limits.unwrap();
+            system::init(threads, pin, cpu_pct, standalone, mem_mb)?;
+            server::serve(threads, renders, ready_event, pipe.as_deref())
+        }
+        Some(_) if args.len() == 2 || (standalone && args.len() == 1) => {
+            let operation = (args.len() == 2 && args[0] != "submit").then(|| args[0].as_str());
+            let job = read_job(Path::new(args.last().unwrap()), operation, dry)?;
+            let response = if standalone {
+                if pipe.is_some() {
+                    server::pipe_name(pipe.as_deref())?;
+                }
+                let (threads, renders) = limits.unwrap();
+                system::init(threads, pin, cpu_pct, standalone, mem_mb)?;
+                let rt = server::Runtime::new(threads, renders);
+                let response = server::response(&job, &rt, 0.0);
+                rt.jobs.wait_until_idle();
+                response
+            } else {
+                server::request(&job, auto_start, launch_opts)?
+            };
+            server::print_response(&job, response)
+        }
+        _ => fail(
+            "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--pin|--no-pin] [--pipe NAME] | submit JOB.json|- | schema",
+        ),
+    }
+}
+fn main() {
+    if let Err(e) = entry() {
+        let msg = obj([
+            ("error", st(&e.to_string())),
+            (
+                "hint",
+                st("Check the input path, JSON and command syntax with tool describe."),
+            ),
+        ])
+        .dump();
+        if std::env::args().any(|a| a == "--json") {
+            println!("{msg}");
+        } else {
+            eprintln!("{msg}");
+        }
+        std::process::exit(1)
+    }
+}

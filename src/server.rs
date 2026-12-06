@@ -1,0 +1,595 @@
+use super::*;
+use std::{
+    ffi::c_void,
+    os::windows::io::{AsRawHandle, FromRawHandle},
+    sync::{Arc, Condvar, Mutex},
+    time::SystemTime,
+};
+const PIPE: &str = r"\\.\pipe\formframe-v1";
+#[repr(C)]
+struct Security {
+    length: u32,
+    descriptor: *mut c_void,
+    inherit: i32,
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateNamedPipeW(
+        name: *const u16,
+        open: u32,
+        mode: u32,
+        count: u32,
+        out: u32,
+        input: u32,
+        timeout: u32,
+        sec: *mut Security,
+    ) -> *mut c_void;
+    fn ConnectNamedPipe(pipe: *mut c_void, ov: *mut c_void) -> i32;
+    fn WaitNamedPipeW(name: *const u16, ms: u32) -> i32;
+    fn LocalFree(p: *mut c_void) -> *mut c_void;
+}
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        s: *const u16,
+        version: u32,
+        out: *mut *mut c_void,
+        len: *mut u32,
+    ) -> i32;
+}
+pub fn pipe_name(name: Option<&str>) -> R<String> {
+    if let Some(name) = name
+        && (name.is_empty()
+            || name.len() > 48
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
+    {
+        return fail("pipe name must be 1..=48 ASCII letters, digits, - or _");
+    }
+    if let Ok(id) = std::env::var("FORMFRAME_TEST_NAMESPACE")
+        && id.len() == 32
+        && id.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return Ok(format!("{PIPE}-test-{id}"));
+    }
+    Ok(name.map_or_else(|| PIPE.to_owned(), |id| format!("{PIPE}-{id}")))
+}
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn pipe(name: &str, first: bool) -> R<File> {
+    unsafe {
+        let mut descriptor = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide("D:P(A;;GA;;;OW)").as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut sec = Security {
+            length: std::mem::size_of::<Security>() as u32,
+            descriptor,
+            inherit: 0,
+        };
+        let h = CreateNamedPipeW(
+            wide(name).as_ptr(),
+            3 | if first { 0x80000 } else { 0 },
+            8,
+            255,
+            65536,
+            65536,
+            10000,
+            &mut sec,
+        );
+        let err = std::io::Error::last_os_error();
+        LocalFree(descriptor);
+        if h as isize == -1 {
+            return Err(format!("local motion pipe: {err}").into());
+        }
+        Ok(File::from_raw_handle(h))
+    }
+}
+fn read_frame(f: &mut File) -> R<J> {
+    let mut header = [0; 4];
+    f.read_exact(&mut header)?;
+    let n = u32::from_le_bytes(header) as usize;
+    if n > 8 << 20 {
+        return fail("IPC frame exceeds 8 MiB");
+    }
+    let mut b = vec![0; n];
+    f.read_exact(&mut b)?;
+    parse(&b)
+}
+fn write_frame(f: &mut File, j: &J) -> R<()> {
+    let s = j.dump();
+    if s.len() > 8 << 20 {
+        return fail("IPC response exceeds 8 MiB");
+    }
+    f.write_all(&(s.len() as u32).to_le_bytes())?;
+    f.write_all(s.as_bytes())?;
+    Ok(())
+}
+pub fn request(j: &J, mut can_start: bool, opts: crate::autostart::LaunchOptions<'_>) -> R<J> {
+    let name = pipe_name(opts.pipe)?;
+    let mut conn = None;
+    for _ in 0..=64 {
+        match OpenOptions::new().read(true).write(true).open(&name) {
+            Ok(f) => {
+                conn = Some(f);
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(231) => {
+                if unsafe { WaitNamedPipeW(wide(&name).as_ptr(), 30000) } == 0 {
+                    return fail("worker pipe busy or offline");
+                }
+            }
+            Err(e) if e.raw_os_error() == Some(2) && can_start => {
+                can_start = false;
+                crate::autostart::launch(opts)?;
+            }
+            Err(e) => return Err(format!("start formframe serve or use --auto-start: {e}").into()),
+        }
+    }
+    let mut f = conn.ok_or("worker pipe busy")?;
+    write_frame(&mut f, j)?;
+    read_frame(&mut f)
+}
+pub fn print_response(j: &J, res: J) -> R<()> {
+    if std::env::args().any(|a| a == "--human") {
+        eprintln!(
+            "{} · {} · {:.3} s · {:.1} MB",
+            j["op"].s().unwrap_or("request"),
+            if res["error"] == J::Null {
+                "완료"
+            } else {
+                "실패"
+            },
+            res["metrics"]["wall_s"].f().unwrap_or(0.),
+            res["metrics"]["process_lifetime_peak_bytes"]
+                .f()
+                .unwrap_or(0.)
+                / 1e6
+        );
+    }
+    println!("{}", res.dump());
+    if let Ok(code) = res["result"]["exit_code"].u() {
+        if j["op"].s().ok() == Some("forma") && code != 0 {
+            std::process::exit(code as i32);
+        }
+    }
+    if res["error"] != J::Null {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+struct Cache {
+    entries:
+        Mutex<std::collections::VecDeque<(PathBuf, SystemTime, u64, usize, Arc<model::Model>)>>,
+    capacity: usize,
+    budget: usize,
+}
+impl Cache {
+    fn new(threads: usize) -> Self {
+        Self {
+            entries: Default::default(),
+            capacity: threads.clamp(6, 128),
+            budget: if threads <= 2 {
+                256 << 20
+            } else {
+                (system::mem_budget_bytes() / 2).clamp(256 << 20, 4usize << 30)
+            },
+        }
+    }
+
+    fn get(&self, p: &Path) -> R<Arc<model::Model>> {
+        self.get_with(p, model::Model::load)
+    }
+
+    fn get_with(
+        &self,
+        p: &Path,
+        load: impl FnOnce(&Path) -> R<model::Model>,
+    ) -> R<Arc<model::Model>> {
+        let p = p.canonicalize()?;
+        let meta = p.metadata()?;
+        let time = meta.modified()?;
+        let hit = {
+            let mut entries = self.entries.lock().unwrap();
+            entries
+                .iter()
+                .position(|e| e.0 == p && e.1 == time && e.2 == meta.len())
+                .map(|i| {
+                    let entry = entries.remove(i).unwrap();
+                    let model = entry.4.clone();
+                    entries.push_back(entry);
+                    model
+                })
+        };
+        if let Some(model) = hit
+            && model.deps.iter().all(|(p, t, n)| {
+                p.metadata()
+                    .is_ok_and(|s| s.len() == *n && s.modified().ok() == Some(*t))
+            })
+        {
+            return Ok(model);
+        }
+        let model = Arc::new(load(&p)?);
+        let size = model.footprint();
+        if size <= self.budget {
+            let mut entries = self.entries.lock().unwrap();
+            entries.retain(|e| e.0 != p);
+            while entries.len() >= self.capacity
+                || size + entries.iter().map(|e| e.3).sum::<usize>() > self.budget
+            {
+                entries.pop_front();
+            }
+            entries.push_back((p, time, meta.len(), size, model.clone()));
+        }
+        Ok(model)
+    }
+}
+struct Slots {
+    used: Mutex<usize>,
+    available: Condvar,
+    max: usize,
+}
+struct Permit(Arc<Slots>);
+impl Slots {
+    fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            used: Mutex::new(0),
+            available: Condvar::new(),
+            max,
+        })
+    }
+    fn wake(&self) {
+        let _guard = self.used.lock().unwrap();
+        self.available.notify_all();
+    }
+    fn take(self: &Arc<Self>) -> R<Permit> {
+        let mut n = self
+            .available
+            .wait_while(self.used.lock().unwrap(), |v| {
+                *v >= self.max && system::check_canceled().is_ok()
+            })
+            .unwrap();
+        system::check_canceled()?;
+        *n += 1;
+        Ok(Permit(self.clone()))
+    }
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        *self.0.used.lock().unwrap() -= 1;
+        self.0.available.notify_one()
+    }
+}
+#[derive(Clone)]
+pub(crate) struct Runtime {
+    cache: Arc<Cache>,
+    compute: Arc<Slots>,
+    batches: Arc<Slots>,
+    slots: Arc<Slots>,
+    pub jobs: Arc<crate::jobs::Registry>,
+}
+impl Runtime {
+    pub fn new(threads: usize, renders: usize) -> Self {
+        Self {
+            cache: Arc::new(Cache::new(threads)),
+            compute: Slots::new(threads),
+            batches: Slots::new(threads.max(renders).saturating_mul(2).clamp(8, 512)),
+            slots: Slots::new(renders),
+            jobs: crate::jobs::Registry::new(threads.max(renders)),
+        }
+    }
+    fn submit(&self, j: &J) -> R<J> {
+        crate::validate(j)?;
+        let op = j["op"].s()?;
+        if op.starts_with("job-") {
+            let result = self.jobs.control(j);
+            if op == "job-cancel" {
+                self.slots.wake();
+                self.compute.wake();
+                self.batches.wake();
+            }
+            return result;
+        }
+        if j["async"] == J::Bool(true) {
+            crate::validate::async_inputs(j, &Default::default())?;
+            if op == "batch" {
+                crate::batch::preflight(j)?;
+            }
+            let runtime = self.clone();
+            let job = j.clone();
+            let output = crate::jobs::planned(j)?;
+            if j["dry_run"] != J::Bool(true)
+                && output.s().is_ok_and(|p| Path::new(p).exists())
+                && !(op == "shot" && j["format"].s().ok() == Some("png_seq"))
+            {
+                return fail("output already exists");
+            }
+            return self
+                .jobs
+                .enqueue(op, output, job.footprint(), move || runtime.execute(&job));
+        }
+        self.execute(j)
+    }
+    fn execute(&self, j: &J) -> R<J> {
+        if j["op"].s()? == "batch" {
+            // Coordinators wait for leaf permits, so they need a separate limit.
+            let _batch = (j["dry_run"] != J::Bool(true))
+                .then(|| self.batches.take())
+                .transpose()?;
+            let result = crate::batch::execute(j, self)?;
+            if j["async"] == J::Bool(true)
+                && let Ok(p) = j["output_json"].s()
+            {
+                crate::batch::save(Path::new(p), &result)?;
+            }
+            Ok(result)
+        } else {
+            self.evaluate(j, false)
+        }
+    }
+    pub fn evaluate(&self, job: &J, in_batch: bool) -> R<J> {
+        system::check_canceled()?;
+        crate::validate(job)?;
+        let kind = job["op"].s()?;
+        let uses_render_slot = (crate::ops::meta(kind).is_some_and(|m| m.uses_render_slot)
+            || (kind == "score" && job["video"] != J::Null))
+            && !(kind == "shot" && crate::shot::tracks_only(job));
+        let fast = job["dry_run"] == J::Bool(true)
+            || matches!(kind, "inspect" | "sample" | "game-timing" | "sync-check");
+        let _permit = if fast {
+            None
+        } else if uses_render_slot {
+            Some(self.slots.take()?)
+        } else {
+            Some(self.compute.take()?)
+        };
+        if kind == "forma" {
+            if !in_batch && job["async"] == J::Bool(true) && job["dry_run"] != J::Bool(true) {
+                return crate::forma::async_execute(job);
+            }
+            return crate::forma::execute(job);
+        }
+        if job["dry_run"] == J::Bool(true) {
+            crate::validate::inputs(job, &Default::default())?;
+            let mut plan = obj([("status", st("planned")), ("op", st(kind))]);
+            let data = match kind {
+                "edit" => Some(crate::edit::execute(job)?),
+                "game-timing" => Some(crate::stages::timing(job)?),
+                "sync-check" => Some(crate::stages::sync(job)?),
+                "triangulate" => Some(crate::multiview::triangulate(job)?),
+                "contact-detect" | "mirror-fix" => Some(crate::stages::clean(job)?),
+                "inspect" | "sample" | "score" | "diff" | "root-motion"
+                    if kind != "root-motion" || job["mode"].s().ok() == Some("extract") =>
+                {
+                    let m = self.cache.get(Path::new(job["model"].s()?))?;
+                    Some(run(job, &m)?)
+                }
+                _ => None,
+            };
+            if let Some(data) = data {
+                plan["preview"] = data
+            }
+
+            return Ok(plan);
+        }
+        let standalone_score = !in_batch && crate::ops::metrics_sidecar(kind, job, &J::Null);
+        let score_path = if standalone_score {
+            let p = Path::new(job["output"].s()?).with_extension("metrics.json");
+            if p.exists() {
+                return fail("quality file already exists; choose a new output stem");
+            }
+            Some(p)
+        } else {
+            None
+        };
+        let load = |p: &Path| self.cache.get(p);
+        let mut result = match kind {
+            "bake-maps" => crate::bake::execute(job, load)?,
+            "assemble" => crate::assemble::execute(job, load)?,
+            "beat-detect" => crate::audio::execute(job)?,
+            "edit" => crate::edit::execute(job)?,
+            "shot" => crate::shot::execute(job, load)?,
+            "reference" | "overlay" => crate::reference::review(job)?,
+            "sync-check" => crate::stages::sync(job)?,
+            "triangulate" => crate::multiview::triangulate(job)?,
+            "contact-detect" | "mirror-fix" => crate::stages::clean(job)?,
+            "game-timing" => crate::stages::timing(job)?,
+            _ => {
+                let m = self.cache.get(Path::new(job["model"].s()?))?;
+                run(job, &m)?
+            }
+        };
+        if let Some(p) = score_path {
+            let output = Path::new(job["output"].s()?);
+            let scored = (|| -> R<()> {
+                let saved = self.cache.get(output)?;
+                let mut spec = obj([
+                    ("clip", job["clip"].clone()),
+                    ("config", job["config"].clone()),
+                    ("thresholds", job["thresholds"].clone()),
+                    ("fps", result["fps"].clone()),
+                ]);
+                if spec["fps"] == J::Null {
+                    spec["fps"] = job["fps"].clone()
+                }
+                let quality = crate::quality::score(&saved, &spec)?;
+                crate::batch::save(&p, &quality)?;
+                result["quality_file"] = st(&p.to_string_lossy());
+                Ok(())
+            })();
+            if let Err(e) = scored {
+                let _ = std::fs::remove_file(output);
+                return Err(e);
+            }
+        }
+        if let Ok(path) = job["output_json"].s() {
+            crate::batch::save(Path::new(path), &result)?;
+        }
+        Ok(result)
+    }
+}
+pub fn response(j: &J, runtime: &Runtime, sync_warn_s: f64) -> J {
+    let op = j["op"].s().unwrap_or("?");
+    let synchronous = !op.starts_with("job-") && j["async"] != J::Bool(true);
+    system::begin(synchronous);
+    let result = runtime.submit(j);
+    let mut metrics = system::end();
+    let mut response = obj([]);
+    match result {
+        Ok(v) => {
+            if op == "forma" && v["exit_code"].u().is_ok_and(|c| c != 0) {
+                response["error"] = st(&format!(
+                    "Forma exited with code {}; see result.stderr or result.stdout",
+                    v["exit_code"].u().unwrap()
+                ));
+            }
+            response["result"] = v;
+        }
+        Err(e) => {
+            response["error"] = st(&e.to_string());
+            response["hint"] = st(
+                "Check the named field, file or index against tool describe and inspect; use a new version for changed outputs.",
+            );
+        }
+    }
+    let mut log = obj([("op", st(op)), ("error", response["error"].clone())]);
+    if synchronous
+        && sync_warn_s > 0.0
+        && let Ok(wall) = metrics["wall_s"].f()
+        && wall >= sync_warn_s
+    {
+        let warning = st(&format!(
+            "long synchronous request held pipe for {wall:.2}s; consider async: true or batch"
+        ));
+        metrics["warnings"]
+            .push(warning.clone())
+            .expect("metrics warnings array");
+        log["warning"] = warning;
+    }
+    log["metrics"] = metrics.clone();
+    eprintln!("{}", log.dump());
+    response["metrics"] = metrics;
+    response
+}
+pub fn serve(
+    threads: usize,
+    renders: usize,
+    ready_event: Option<u32>,
+    suffix: Option<&str>,
+) -> R<()> {
+    let name = pipe_name(suffix)?;
+    let mut next = pipe(&name, true)?;
+    let sync_warn_s = std::env::var("FORMFRAME_SYNC_WARN_S")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|s| s.is_finite())
+        .unwrap_or(10.0);
+    let connections = Slots::new(threads.saturating_mul(4).clamp(255, 512));
+    let runtime = Runtime::new(threads, renders);
+    if let Some(pid) = ready_event {
+        crate::autostart::ready(pid)?
+    }
+    if std::env::args().any(|a| a == "--notify-ready") {
+        println!("ready")
+    }
+    eprintln!(
+        "ready {} workers={threads} render_limit={renders} cpu_cap_pct={:?}",
+        name,
+        crate::system::job_cpu_cap()
+    );
+    loop {
+        let ok = unsafe { ConnectNamedPipe(next.as_raw_handle(), std::ptr::null_mut()) };
+        let error = std::io::Error::last_os_error();
+        let fresh = pipe(&name, false)?;
+        let client = std::mem::replace(&mut next, fresh);
+        if ok == 0 && error.raw_os_error() != Some(535) {
+            if error.raw_os_error() == Some(232) {
+                continue;
+            }
+            return Err(error.into());
+        }
+        let permit = connections.take()?;
+        let runtime = runtime.clone();
+        std::thread::Builder::new().spawn(move || {
+            let _permit = permit;
+            let mut f = client;
+            let res = match read_frame(&mut f) {
+                Ok(job) => response(&job, &runtime, sync_warn_s),
+                Err(e) => obj([("error", st(&e.to_string()))]),
+            };
+            if let Err(e) = write_frame(&mut f, &res) {
+                let _ = write_frame(&mut f, &obj([("error", st(&e.to_string()))]));
+            }
+        })?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pipe_suffix_validation() {
+        for name in ["", "a/b", "a.b", "é", &"x".repeat(49)] {
+            assert!(pipe_name(Some(name)).is_err());
+        }
+        for name in ["alpha-1_B", &"x".repeat(48)] {
+            assert!(pipe_name(Some(name)).is_ok());
+        }
+    }
+    #[test]
+    fn cache_promotes_hits_and_invalidates_external_buffers() -> R<()> {
+        let folder = std::env::temp_dir().join(format!("formframe-cache-{}", std::process::id()));
+        fs::create_dir(&folder)?;
+        let outcome = (|| -> R<()> {
+            let cache = Cache::new(2);
+            let path = |i: usize| folder.join(format!("{i}.gltf"));
+            let buffer = folder.join("source.bin");
+            fs::write(&buffer, [1])?;
+            for i in 0..7 {
+                fs::write(
+                    path(i),
+                    r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":1,"uri":"source.bin"}],"nodes":[{}]}"#,
+                )?;
+            }
+            let first = cache.get_with(&path(0), |path| {
+                assert!(
+                    cache.entries.try_lock().is_ok(),
+                    "model loading held the LRU mutex"
+                );
+                model::Model::load(path)
+            })?;
+            for i in 1..6 {
+                cache.get(&path(i))?;
+            }
+            assert!(Arc::ptr_eq(&first, &cache.get(&path(0))?));
+            cache.get(&path(6))?;
+            assert_eq!(cache.entries.lock().unwrap().len(), 6);
+            assert!(
+                !cache
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.0.ends_with("1.gltf"))
+            );
+            fs::write(buffer, [2, 3])?;
+            let fresh = cache.get(&path(0))?;
+            assert!(!Arc::ptr_eq(&first, &fresh));
+            assert_eq!(fresh.bin[0], 2);
+            Ok(())
+        })();
+        for item in fs::read_dir(&folder)? {
+            fs::remove_file(item?.path())?;
+        }
+        fs::remove_dir(folder)?;
+        outcome
+    }
+}

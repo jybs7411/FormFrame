@@ -1,0 +1,88 @@
+{
+  "op": "batch",
+  "root_dir": "../results/cutscene_demo",
+  "actions": [
+    {
+      "name": "vfx_cutscene_demo",
+      "version": "v1",
+      "steps": [
+        {
+          "id": "beacon",
+          "op": "forma",
+          "args": ["eval", "--strict", "-"],
+          "stdin": "base = cyl(0.45, 0.18) | align_z0(0)\npillar = cyl(0.16, 1.2) | align_z0(0.18)\ncore = sphere(0.22) | move(0, 0, 1.55)\nscene = (base | add(pillar) | mat(\"obsidian\", color=(0.14, 0.16, 0.2), metallic=0.35, roughness=0.45)) | add(core | mat(\"crystal\", color=(0.3, 0.75, 1.0), metallic=0.1, roughness=0.15))"
+        },
+        {
+          "id": "shot_a",
+          "op": "shot",
+          "model": "@beacon",
+          "width": 640,
+          "height": 360,
+          "fps": 30,
+          "start_frame": 0,
+          "end_frame": 29,
+          "quality": "balanced",
+          "lighting": "dramatic",
+          "tonemap_mode": "agx",
+          "floor": true,
+          "background": { "top": [12, 16, 26], "bottom": [32, 34, 44] },
+          "material_overrides": [
+            { "match": "crystal", "emissive": [0.6, 2.2, 4.0] }
+          ],
+          "point_lights": [
+            { "id": "core_glow", "pos": [0, 1.55, 0], "color": [0.3, 0.75, 1.0], "intensity": 2.2, "range": 4.0 }
+          ],
+          "bloom": { "threshold": 1.0, "intensity": 0.5 },
+          "camera_keys": [
+            { "frame": 0, "pos": [2.4, 1.4, 2.6], "target": [0, 1.0, 0], "fov_deg": 40, "curve": "ease_in_out" },
+            { "frame": 29, "pos": [1.4, 1.6, 1.8], "target": [0, 1.2, 0], "fov_deg": 34 }
+          ],
+          "vfx_particles": [
+            { "kind": "sparks", "pos": [0, 1.55, 0], "t0": 0.25, "count": 28, "seed": 11, "color": [[0.4, 0.85, 1.0], [0.15, 0.4, 0.95]], "intensity": 3.5 },
+            { "kind": "bolt", "pos": [0, 1.55, 0], "target": [0.55, 0.1, 0.4], "t0": 0.25, "life_s": 0.55, "jitter": 0.15, "branches": 3, "flicker_hz": 24, "seed": 17, "edge_color": [0.02, 0.02, 0.04], "color": [[0.35, 0.78, 1.0], [0.15, 0.45, 0.95]], "intensity": 4.0 },
+            { "kind": "ring", "pos": [0, 0.04, 0], "normal": [0, 1, 0], "t0": 0.25, "size": [0.2, 1.4], "life_s": 0.65, "color": [[0.4, 0.85, 1.0], [0.1, 0.35, 0.9]], "intensity": 3.0 }
+          ],
+          "chapters": [
+            { "t0": 0.05, "t1": 0.9, "text": "Shot 1 — Charge", "subtitle": "AgX + HDR Bloom + VFX" }
+          ],
+          "codec": "h264"
+        },
+        {
+          "id": "shot_b",
+          "op": "shot",
+          "model": "@beacon",
+          "width": 640,
+          "height": 360,
+          "fps": 30,
+          "start_frame": 0,
+          "end_frame": 29,
+          "quality": "balanced",
+          "lighting": "studio",
+          "tonemap_mode": "agx",
+          "floor": true,
+          "background": { "top": [16, 20, 30], "bottom": [40, 42, 52] },
+          "camera_keys": [
+            { "frame": 0, "pos": [-2.2, 1.2, 2.2], "target": [0, 1.0, 0], "curve": "step" },
+            { "frame": 15, "pos": [0.0, 2.0, 2.8], "target": [0, 1.0, 0] }
+          ],
+          "vfx_particles": [
+            { "kind": "decal", "pos": [0, 0.02, 0], "normal": [0, 1, 0], "t0": 0.0, "life_s": 1.0, "size": [0.4, 1.2], "noise": 0.35, "rotation_deg": 0, "spin_deg_s": 60, "color": [[0.3, 0.75, 1.0], [0.1, 0.3, 0.8]], "intensity": 2.2, "blend": "add" }
+          ],
+          "chapters": [
+            { "t0": 0.05, "t1": 0.9, "text": "Shot 2 — Hard Cut", "subtitle": "Step Camera + Rotating Decal" }
+          ],
+          "codec": "h264"
+        },
+        {
+          "id": "final_cut",
+          "op": "edit",
+          "clips": [
+            { "video": "@shot_a" },
+            { "video": "@shot_b", "transition": { "type": "fadeblack", "duration_s": 0.25 } }
+          ],
+          "codec": "h264"
+        }
+      ]
+    }
+  ]
+}

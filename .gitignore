@@ -1,0 +1,10 @@
+/target/
+/results/
+/local/
+/out/
+/tests/tmp*/
+*.jsonl
+*.part
+__pycache__/
+.pytest_cache/
+.DS_Store

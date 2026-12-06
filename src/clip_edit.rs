@@ -1,0 +1,410 @@
+use crate::kinematics::{axis, range, vec3, weight};
+use crate::{R, fail, json::*, math::*, model::*, timeline::smoothstep, tracks::rate};
+use std::path::Path;
+
+fn blend(a: Tr, b: Tr, w: f64) -> Tr {
+    Tr {
+        q: a.q.slerp(b.q, w),
+        t: a.t.lerp(b.t, w),
+        s: a.s.lerp(b.s, w),
+    }
+}
+fn opposite(name: &str) -> Option<String> {
+    for (l, r) in [(".L", ".R"), ("_L", "_R"), (".l", ".r"), ("_l", "_r")] {
+        for (a, b) in [(l, r), (r, l)] {
+            if let Some(base) = name.strip_suffix(a) {
+                return Some(format!("{base}{b}"));
+            }
+        }
+    }
+    for (a, b) in [
+        ("Left", "Right"),
+        ("Right", "Left"),
+        ("left", "right"),
+        ("right", "left"),
+    ] {
+        if name.contains(a) {
+            return Some(name.replacen(a, b, 1));
+        }
+    }
+    None
+}
+
+pub(crate) fn metadata(src: &J, clip: &Clip, n: usize, fps: f64) -> R<(J, J)> {
+    let mut events = src["extras"]["formframe_events"].clone();
+    let mut qa = clip.qa.clone();
+    if let J::Obj(_) = &events {
+        let old = rate(&events["fps"], fps)?;
+        let frame = |i: usize| num(((i as f64 * fps / old).round() as usize).min(n - 1));
+        for k in ["tell_end_frame", "hit_frame"] {
+            if let Ok(i) = events[k].u() {
+                events[k] = frame(i);
+            }
+        }
+        if let Ok(i) = events["hit_frame"].u() {
+            events["hit_s"] = J::Num(i as f64 / fps);
+        }
+        if let J::Obj(feet) = &mut events["foot_contacts"] {
+            for spans in feet.values_mut() {
+                let mut remapped = vec![];
+                for span in spans.items()? {
+                    let [a, b] = crate::timeline::pair(span)?;
+                    // Match the nearest source frame used by contact-mask resampling.
+                    let boundary =
+                        |f: usize| (((f as f64 - 0.5) * fps / old).ceil() as usize).min(n);
+                    let lo = boundary(a);
+                    let hi = boundary(b.saturating_add(1));
+                    if lo < hi {
+                        remapped.push(arr([num(lo), num(hi - 1)]));
+                    }
+                }
+                *spans = arr(remapped);
+            }
+        }
+        events["fps"] = J::Num(fps);
+        events["duration_s"] = J::Num((n - 1) as f64 / fps);
+    }
+    if let Ok(old) = qa["fps"].f() {
+        if old != fps {
+            for k in ["hit_frame", "tell_frames"] {
+                if let Ok(i) = qa[k].u() {
+                    qa[k] = num(((i as f64 * fps / old).round() as usize).min(n - 1));
+                }
+            }
+            if let J::Arr(feet) = &mut qa["feet"] {
+                for foot in feet {
+                    for k in ["contacts", "contact_ids"] {
+                        if let J::Arr(values) = &foot[k] {
+                            if !values.is_empty() {
+                                foot[k] = arr((0..n).map(|i| {
+                                    values[((i as f64 * old / fps).round() as usize)
+                                        .min(values.len() - 1)]
+                                    .clone()
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            qa["fps"] = J::Num(fps);
+        }
+    }
+    Ok((events, qa))
+}
+
+pub fn edit(m: &Model, j: &J) -> R<J> {
+    let source = j["source_clip"].s()?;
+    let clip = m.clip(source)?;
+    if m.rest.is_empty() {
+        return fail("clip-edit needs at least one node");
+    }
+    let fps = rate(&j["fps"], 30.)?;
+    let mut last = (clip.duration * fps).round();
+    for entry in j["morph_keys"].list()? {
+        for key in entry["keys"].items()? {
+            last = last.max(key.items()?.first().ok_or("empty morph key")?.u()? as f64);
+        }
+    }
+    if last > 36000. || ((last as usize) + 1).saturating_mul(m.rest.len()) > 1_000_000 {
+        return fail("clip exceeds pose budget");
+    }
+    let n = (last as usize).max(usize::from(clip.duration > 0.)) + 1;
+    let mut poses: Vec<_> = (0..n)
+        .map(|i| {
+            clip.pose(
+                m,
+                if i + 1 == n {
+                    clip.duration
+                } else {
+                    i as f64 / fps
+                },
+            )
+        })
+        .collect();
+    let mut applied = vec![];
+    let mut warnings = vec![];
+    let layer = &j["layer"];
+    if *layer != J::Null {
+        let external = layer["model"]
+            .s()
+            .ok()
+            .map(|p| Model::rig(Path::new(p)))
+            .transpose()?;
+        let other = external.as_ref().unwrap_or(m);
+        let overlay = other.clip(layer["clip"].s()?)?;
+        let same_layout =
+            external.is_none() || (other.names == m.names && other.parent == m.parent);
+        let mut mapped = vec![None; m.rest.len()];
+        for k in layer["bones"].items()? {
+            let name = k.s()?;
+            mapped[m.id(name)?] = Some(other.id(name)?);
+        }
+        if layer["include_children"] == J::Bool(true) {
+            for &i in &m.order {
+                if mapped[i].is_none() && m.parent[i].is_some_and(|p| mapped[p].is_some()) {
+                    mapped[i] = Some(if same_layout {
+                        i
+                    } else {
+                        other.id(&m.names[i])?
+                    });
+                }
+            }
+        }
+        let w = weight(&layer["weight"])?;
+        for (f, pose) in poses.iter_mut().enumerate() {
+            let p = overlay.pose(other, f as f64 / fps);
+            for (i, k) in mapped.iter().enumerate() {
+                if let Some(k) = k {
+                    pose[i] = blend(pose[i], p[*k], w)
+                }
+            }
+        }
+        applied.push(st("layer"));
+    }
+    for d in j["deltas"].list()? {
+        let i = m.id(d["bone"].s()?)?;
+        let (a, b) = range(d, n)?;
+        if d["rot_deg"] == J::Null && d["trans"] == J::Null {
+            return fail("delta needs rot_deg or trans");
+        }
+        let r = vec3(&d["rot_deg"])?;
+        let q = axis(V(0., 0., 1.), r.2) * axis(V::Y, r.1) * axis(V(1., 0., 0.), r.0);
+        let t = vec3(&d["trans"])?;
+        let ease = |f: usize, k: usize| {
+            if k == 0 {
+                1.
+            } else {
+                smoothstep(f as f64 / k as f64)
+            }
+        };
+        let (ein, eout) = (d["ease_in_f"].opt_u(0)?, d["ease_out_f"].opt_u(0)?);
+        for (f, p) in poses[a..=b].iter_mut().enumerate() {
+            let w = ease(f, ein).min(ease(b - a - f, eout));
+            p[i].q = (p[i].q * Q::default().slerp(q, w)).unit();
+            p[i].t = p[i].t + t * w;
+        }
+        applied.push(st("delta"));
+    }
+    for hand in j["hand_poses"].list()? {
+        let left = hand["side"].s()? == "L";
+        let preset = hand["preset"].s()?;
+        let w = weight(&hand["strength"])?;
+        let (a, b) = range(hand, n)?;
+        let mut found = false;
+        for (i, name) in m.names.iter().enumerate() {
+            let s = name.to_lowercase();
+            if crate::model::side(name) != Some(left)
+                || ![
+                    "index", "middle", "ring", "pinky", "little", "thumb", "finger",
+                ]
+                .iter()
+                .any(|k| s.contains(k))
+            {
+                continue;
+            }
+            let deg = if preset == "open" || (preset == "point" && s.contains("index")) {
+                0.
+            } else if s.contains("thumb") {
+                30.
+            } else if preset == "grip" {
+                45.
+            } else {
+                70.
+            };
+            let curl = axis(
+                if s.contains("thumb") {
+                    V::Y
+                } else {
+                    V(1., 0., 0.)
+                },
+                deg,
+            );
+            for p in &mut poses[a..=b] {
+                p[i].q = p[i].q.slerp(m.rest[i].q * curl, w)
+            }
+            found = true;
+        }
+        if found {
+            applied.push(st("hand_pose"))
+        } else {
+            warnings.push(st(&format!(
+                "no finger bones for side {}",
+                hand["side"].s()?
+            )))
+        }
+    }
+    let src = m.animation(source)?;
+    let (mut events, mut qa) = metadata(src, &clip, n, fps)?;
+    if j["mirror"] == J::Bool(true) {
+        let mut ids = std::collections::BTreeMap::new();
+        for (i, name) in m.names.iter().enumerate() {
+            ids.entry(name.as_str())
+                .and_modify(|id| *id = None)
+                .or_insert(Some(i));
+        }
+        let pairs = m
+            .names
+            .iter()
+            .enumerate()
+            .map(
+                |(i, name)| match opposite(name).and_then(|key| ids.get(key.as_str()).copied()) {
+                    None => Ok(i),
+                    Some(Some(other)) => Ok(other),
+                    Some(None) => fail("ambiguous mirrored bone name"),
+                },
+            )
+            .collect::<R<Vec<_>>>()?;
+        let mirror_name = |name: &str| -> R<J> { Ok(st(&format!("#{}", pairs[m.id(name)?]))) };
+        if let J::Obj(feet) = &events["foot_contacts"] {
+            let mut swapped = obj([]);
+            for (name, v) in feet {
+                swapped[mirror_name(name)?.s()?] = v.clone();
+            }
+            events["foot_contacts"] = swapped;
+        }
+        if let J::Obj(_) = &qa {
+            if let J::Arr(feet) = &mut qa["feet"] {
+                for foot in feet {
+                    foot["bone"] = mirror_name(foot["bone"].s()?)?;
+                }
+            }
+            if let Ok(name) = qa["event_marker"].s() {
+                qa["event_marker"] = mirror_name(name)?;
+            }
+        }
+        for pose in &mut poses {
+            let src = pose.clone();
+            for (p, &k) in pose.iter_mut().zip(&pairs) {
+                *p = src[k];
+                p.t.0 = -p.t.0;
+                p.q.0.1 = -p.q.0.1;
+                p.q.0.2 = -p.q.0.2;
+            }
+        }
+        applied.push(st("mirror"));
+    }
+    if j["loop_blend_frames"] != J::Null {
+        let count = j["loop_blend_frames"].u()?.min(n.saturating_sub(1));
+        if j["loop_blend_frames"].u()? == 0 {
+            return fail("loop_blend_frames must be positive");
+        }
+        let first = poses[0].clone();
+        for (k, pose) in poses[n - count..].iter_mut().enumerate() {
+            let w = smoothstep((k + 1) as f64 / count as f64);
+            for (p, &start) in pose.iter_mut().zip(&first) {
+                *p = blend(*p, start, w)
+            }
+        }
+        applied.push(st("loop_blend"));
+    }
+    let tolerance = if j["compress_tol_deg"] != J::Null {
+        let deg = j["compress_tol_deg"].f()?;
+        let meters = j["compress_tol_m"].opt_f(0.001)?;
+        let units = crate::quality::params(j)?["meters_per_unit"]
+            .opt_f(qa["meters_per_unit"].opt_f(1.)?)?;
+        if deg < 0. || meters < 0. || units <= 0. {
+            return fail("invalid compression tolerance or units");
+        }
+        applied.push(st("compress"));
+        Some((deg, meters / units))
+    } else {
+        None
+    };
+    let mut morph = std::collections::BTreeMap::new();
+    let mut authored = std::collections::BTreeSet::new();
+    for entry in j["morph_keys"].list()? {
+        let node = m.id(entry["node"].s()?)?;
+        let target = entry["target"].u()?;
+        let defaults = m.morph_defaults(node)?;
+        let width = defaults.len();
+        if target >= width || !authored.insert((node, target)) {
+            return fail("duplicate or invalid morph target");
+        }
+        if width.saturating_mul(n) > 4000000 {
+            return fail("morph clip exceeds sample budget");
+        }
+        let values = morph.entry(node).or_insert_with(|| {
+            (0..n)
+                .flat_map(|f| {
+                    clip.weights(node, f as f64 / fps, &defaults)
+                        .into_iter()
+                        .map(|v| v as f32)
+                })
+                .collect::<Vec<_>>()
+        });
+        let keys = entry["keys"]
+            .items()?
+            .iter()
+            .map(|k| k.numbers::<2>())
+            .collect::<R<Vec<_>>>()?;
+        if keys.is_empty() || keys.windows(2).any(|s| s[0][0] >= s[1][0]) {
+            return fail("morph frames must increase");
+        }
+        for (f, row) in values.chunks_exact_mut(width).enumerate() {
+            let hi = keys
+                .partition_point(|k| k[0] < (f as f64))
+                .min(keys.len() - 1);
+            let a = keys[hi.saturating_sub(1)];
+            let b = keys[hi];
+            let u = if b[0] > a[0] {
+                ((f as f64 - a[0]) / (b[0] - a[0])).clamp(0., 1.)
+            } else {
+                0.
+            };
+            row[target] =
+                (a[1] + (b[1] - a[1]) * crate::timeline::ease(&entry["curve"], u)?) as f32;
+        }
+    }
+    if !morph.is_empty() {
+        applied.push(st("morph_keys"))
+    }
+    let (before, after) = export_animation(
+        m,
+        j["clip"].s()?,
+        fps,
+        &poses,
+        j["interpolation"].s().ok() == Some("bezier"),
+        Path::new(j["output"].s()?),
+        AnimationOptions {
+            keep_static_bones: j["keep_static_bones"] == J::Bool(true),
+            qa: Some(&qa),
+            events: Some(&events),
+            tolerance,
+            source: Some(src),
+            morph,
+        },
+    )?;
+    Ok(obj([
+        ("frames", num(n)),
+        ("fps", J::Num(fps)),
+        ("keyframes_before", num(before)),
+        ("keyframes_after", num(after)),
+        ("warnings", arr(warnings)),
+        ("applied_edits", arr(applied)),
+    ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn curve_reduction_and_loop_endpoints() {
+        let mut keys = [[0.; 4]; 5];
+        for (i, k) in keys.iter_mut().enumerate() {
+            k[0] = i as f64;
+        }
+        for cubic in [false, true] {
+            assert_eq!(reduce(&keys, "translation", cubic, 0.), [0, 4]);
+        }
+        keys[2][1] = 3.;
+        assert!(reduce(&keys, "translation", false, 0.01).contains(&2));
+        let a = Tr::default();
+        let b = Tr {
+            t: V(4., 0., 0.),
+            ..a
+        };
+        for (u, x) in [(-1., 0.), (0., 0.), (0.5, 2.), (1., 4.), (2., 4.)] {
+            assert_eq!(blend(a, b, smoothstep(u)).t.0, x);
+        }
+    }
+}

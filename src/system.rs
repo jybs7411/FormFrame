@@ -1,0 +1,625 @@
+use crate::{R, fail, json::*};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+#[derive(Default)]
+pub struct JobContext {
+    cancel: AtomicBool,
+    children: Mutex<Vec<OwnedHandle>>,
+    outputs: Mutex<Vec<PathBuf>>,
+    pub progress: Mutex<Option<(usize, usize)>>,
+}
+impl JobContext {
+    pub fn canceled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+        for h in self.children.lock().unwrap().iter() {
+            unsafe {
+                TerminateProcess(h.as_raw_handle(), 1);
+            }
+        }
+    }
+    pub fn finish(&self, canceled: bool) {
+        self.children.lock().unwrap().clear();
+        for p in self.outputs.lock().unwrap().drain(..).rev() {
+            if canceled {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+thread_local! {static CONTEXT:RefCell<Option<Arc<JobContext>>>=const{RefCell::new(None)};}
+pub fn context() -> Option<Arc<JobContext>> {
+    CONTEXT.with(|c| c.borrow().clone())
+}
+pub fn with_context<T>(ctx: Option<Arc<JobContext>>, run: impl FnOnce() -> T) -> T {
+    let old = CONTEXT.replace(ctx);
+    struct Restore(Option<Arc<JobContext>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONTEXT.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(old);
+    run()
+}
+pub fn check_canceled() -> R<()> {
+    if CONTEXT.with(|v| v.borrow().as_ref().is_some_and(|c| c.canceled())) {
+        return fail("job canceled");
+    }
+    Ok(())
+}
+pub fn publish(tmp: &Path, path: &Path) -> R<()> {
+    check_canceled()?;
+    std::fs::hard_link(tmp, path)?;
+    if let Some(c) = context() {
+        c.outputs.lock().unwrap().push(path.to_owned());
+    }
+    Ok(())
+}
+pub fn keep_receipt(files: &[PathBuf], receipt: &Path) {
+    if let Some(c) = context() {
+        let committed = files
+            .iter()
+            .map(|p| p.as_path())
+            .chain([receipt])
+            .collect::<std::collections::BTreeSet<_>>();
+        c.outputs
+            .lock()
+            .unwrap()
+            .retain(|p| !committed.contains(p.as_path()));
+    }
+}
+pub fn progress(done: usize, total: usize) {
+    if let Some(c) = context() {
+        *c.progress.lock().unwrap() = Some((done, total));
+    }
+}
+
+use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    mem::{size_of, zeroed},
+    ptr::{null, null_mut},
+    time::Instant,
+};
+type Handle = *mut c_void;
+#[repr(C)]
+struct Limits {
+    a: i64,
+    b: i64,
+    flags: u32,
+    min: usize,
+    max: usize,
+    active: u32,
+    aff: usize,
+    priority: u32,
+    sched: u32,
+}
+#[repr(C)]
+struct Extended {
+    basic: Limits,
+    io: [u64; 6],
+    proc_mem: usize,
+    job_mem: usize,
+    peak_p: usize,
+    peak_j: usize,
+}
+#[repr(C)]
+struct Memory {
+    size: u32,
+    faults: u32,
+    peak: usize,
+    current: usize,
+    other: [usize; 6],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcessorInfo {
+    mask: usize,
+    relationship: u32,
+    reserved: [u64; 2],
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn TerminateProcess(p: Handle, code: u32) -> i32;
+    fn CreateJobObjectW(sec: Handle, name: *const u16) -> Handle;
+    fn SetInformationJobObject(j: Handle, kind: u32, v: *const c_void, len: u32) -> i32;
+    fn QueryInformationJobObject(
+        j: Handle,
+        kind: u32,
+        v: *mut c_void,
+        len: u32,
+        written: *mut u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(j: Handle, p: Handle) -> i32;
+    fn GetCurrentProcess() -> Handle;
+    fn GetProcessTimes(p: Handle, c: *mut u64, e: *mut u64, k: *mut u64, u: *mut u64) -> i32;
+    fn GetCurrentProcessorNumber() -> u32;
+    fn GetLogicalProcessorInformation(buffer: *mut ProcessorInfo, size: *mut u32) -> i32;
+    fn GetProcessAffinityMask(p: Handle, a: *mut usize, b: *mut usize) -> i32;
+    fn SetProcessAffinityMask(p: Handle, mask: usize) -> i32;
+    fn K32GetProcessMemoryInfo(p: Handle, v: *mut Memory, size: u32) -> i32;
+}
+static CPU_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
+const DEFAULT_MEM_BUDGET: usize = 280_000_000;
+static MEM_BUDGET: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(DEFAULT_MEM_BUDGET);
+
+pub fn threads() -> usize {
+    CPU_LIMIT.load(std::sync::atomic::Ordering::Relaxed).max(1)
+}
+pub fn mem_budget_bytes() -> usize {
+    MEM_BUDGET
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .max(DEFAULT_MEM_BUDGET)
+}
+pub fn compute_mem_budget(threads: usize, mem_mb: Option<usize>) -> usize {
+    match mem_mb {
+        Some(mb) => mb.saturating_mul(1 << 20).max(DEFAULT_MEM_BUDGET),
+        None if threads <= 2 => DEFAULT_MEM_BUDGET,
+        None => threads
+            .saturating_mul(128 << 20)
+            .clamp(512 << 20, 8usize << 30),
+    }
+}
+pub fn job_cpu_cap() -> Option<u32> {
+    let mut rate = [0u32; 2];
+    let ok = unsafe {
+        QueryInformationJobObject(
+            null_mut(),
+            15,
+            rate.as_mut_ptr().cast(),
+            size_of_val(&rate) as u32,
+            null_mut(),
+        )
+    };
+    (ok != 0 && rate[0] & 5 == 5).then_some(rate[1] / 100)
+}
+pub fn init(
+    threads: usize,
+    pin: bool,
+    cpu_pct: Option<usize>,
+    standalone: bool,
+    mem_mb: Option<usize>,
+) -> R<()> {
+    MEM_BUDGET.store(compute_mem_budget(threads, mem_mb), Ordering::Relaxed);
+    unsafe {
+        let p = GetCurrentProcess();
+        if !pin || threads > 64 {
+            if threads == 0 {
+                return fail("invalid CPU affinity");
+            }
+            CPU_LIMIT.store(threads, Ordering::Relaxed);
+        } else {
+            let (mut allowed, mut all) = (0, 0);
+            if threads == 0 || GetProcessAffinityMask(p, &mut allowed, &mut all) == 0 {
+                return fail("invalid CPU affinity");
+            }
+            // Schedule on separate physical cores before sharing an SMT core.
+            let mut size = 0;
+            GetLogicalProcessorInformation(null_mut(), &mut size);
+            let mut topology =
+                vec![ProcessorInfo::default(); size as usize / size_of::<ProcessorInfo>()];
+            let mut preferred = 0usize;
+            if !topology.is_empty()
+                && GetLogicalProcessorInformation(topology.as_mut_ptr(), &mut size) != 0
+            {
+                for core in topology.iter().filter(|c| c.relationship == 0) {
+                    let available = core.mask & allowed;
+                    preferred |= available & available.wrapping_neg();
+                }
+            }
+            let mut mask = 0usize;
+            // Start near the CPU selected by Windows, so independent daemons can use different cores.
+            let start = GetCurrentProcessorNumber();
+            for candidates in [preferred, allowed & !preferred] {
+                let mut candidates = candidates.rotate_right(start);
+                while candidates != 0 && (mask.count_ones() as usize) < threads {
+                    let bit = candidates & candidates.wrapping_neg();
+                    mask |= bit.rotate_left(start);
+                    candidates ^= bit;
+                }
+            }
+            CPU_LIMIT.store(
+                mask.count_ones() as usize,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            if SetProcessAffinityMask(p, mask) == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        let cap = cpu_pct
+            .or(standalone.then_some(80))
+            .filter(|pct| *pct < 100);
+        if standalone && cap.is_none() {
+            return Ok(());
+        }
+        let name = cap.filter(|_| standalone).map(|pct| {
+            format!("Local\\FormFrameStandalonePool-{pct}\0")
+                .encode_utf16()
+                .collect::<Vec<_>>()
+        });
+        let j = CreateJobObjectW(null_mut(), name.as_ref().map_or(null(), |n| n.as_ptr()));
+        if j.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        use std::os::windows::io::FromRawHandle;
+        let handle = OwnedHandle::from_raw_handle(j);
+        if !standalone {
+            let mut info: Extended = zeroed();
+            info.basic.flags = 0x2000;
+            if SetInformationJobObject(j, 9, (&raw const info).cast(), size_of::<Extended>() as u32)
+                == 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        if let Some(pct) = cap {
+            // JobObjectCpuRateControlInformation: ENABLE | HARD_CAP, in hundredths of a percent.
+            let rate = [0x1u32 | 0x4, pct as u32 * 100];
+            if SetInformationJobObject(j, 15, rate.as_ptr().cast(), size_of_val(&rate) as u32) == 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        if AssignProcessToJobObject(j, p) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // Keep the job alive until process exit. Children inherit membership.
+        std::mem::forget(handle);
+    }
+    Ok(())
+}
+#[repr(C)]
+struct CounterValue {
+    status: u32,
+    value: i64,
+}
+#[repr(C)]
+struct Item {
+    name: *const u16,
+    value: CounterValue,
+}
+#[link(name = "pdh")]
+unsafe extern "system" {
+    fn PdhOpenQueryW(source: *const u16, user: usize, q: *mut Handle) -> u32;
+    fn PdhAddEnglishCounterW(q: Handle, path: *const u16, user: usize, c: *mut Handle) -> u32;
+    fn PdhCollectQueryData(q: Handle) -> u32;
+    fn PdhGetFormattedCounterArrayW(
+        c: Handle,
+        fmt: u32,
+        len: *mut u32,
+        items: *mut u32,
+        out: *mut Item,
+    ) -> u32;
+    fn PdhCloseQuery(q: Handle) -> u32;
+}
+struct Gpu {
+    query: Handle,
+    counter: Handle,
+    prefix: String,
+}
+// PDH query handles are process-wide. Serialize all use of the shared query.
+unsafe impl Send for Gpu {}
+fn gpu_sample(children: &[(OwnedHandle, String)]) -> Option<usize> {
+    static QUERY: std::sync::OnceLock<Mutex<Option<Gpu>>> = std::sync::OnceLock::new();
+    QUERY
+        .get_or_init(|| Mutex::new(Gpu::open()))
+        .lock()
+        .unwrap()
+        .as_ref()?
+        .read(children)
+}
+impl Gpu {
+    fn open() -> Option<Self> {
+        unsafe {
+            let (mut q, mut c) = (null_mut(), null_mut());
+            if PdhOpenQueryW(null(), 0, &mut q) != 0 {
+                return None;
+            }
+            let s: Vec<u16> = r"\GPU Process Memory(*)\Dedicated Usage"
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            if PdhAddEnglishCounterW(q, s.as_ptr(), 0, &mut c) != 0 {
+                PdhCloseQuery(q);
+                return None;
+            }
+            Some(Self {
+                query: q,
+                counter: c,
+                prefix: format!("pid_{}_", std::process::id()),
+            })
+        }
+    }
+    fn read(&self, children: &[(OwnedHandle, String)]) -> Option<usize> {
+        unsafe {
+            if PdhCollectQueryData(self.query) != 0 {
+                return None;
+            }
+            let (mut len, mut count) = (0, 0);
+            let rc =
+                PdhGetFormattedCounterArrayW(self.counter, 0x400, &mut len, &mut count, null_mut());
+            if rc != 0x800007d2 || len == 0 {
+                return None;
+            }
+            let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+            if PdhGetFormattedCounterArrayW(
+                self.counter,
+                0x400,
+                &mut len,
+                &mut count,
+                buf.as_mut_ptr().cast(),
+            ) != 0
+            {
+                return None;
+            }
+            let mut total = 0;
+            for i in std::slice::from_raw_parts(buf.as_ptr().cast::<Item>(), count as usize) {
+                if i.name.is_null() {
+                    continue;
+                }
+                let mut n = 0;
+                while *i.name.add(n) != 0 {
+                    n += 1
+                }
+                let name = String::from_utf16_lossy(std::slice::from_raw_parts(i.name, n));
+                if name.starts_with(&self.prefix)
+                    || children.iter().any(|(_, p)| name.starts_with(p))
+                {
+                    if i.value.status > 1 {
+                        return None;
+                    }
+                    total += i.value.value.max(0) as usize
+                }
+            }
+            Some(total)
+        }
+    }
+}
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe {
+            PdhCloseQuery(self.query);
+        }
+    }
+}
+fn process_cpu(h: Handle) -> f64 {
+    unsafe {
+        let (mut c, mut e, mut k, mut u) = (0, 0, 0, 0);
+        GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
+        (k + u) as f64 / 1e7
+    }
+}
+fn cpu() -> f64 {
+    process_cpu(unsafe { GetCurrentProcess() })
+}
+type ChildMeters = Arc<Mutex<Vec<(OwnedHandle, String)>>>;
+thread_local! {static INHERITED:RefCell<Option<ChildMeters>>=const{RefCell::new(None)};}
+pub struct WorkerContext(Option<Arc<JobContext>>, Option<ChildMeters>);
+pub fn worker_context() -> WorkerContext {
+    WorkerContext(
+        context(),
+        M.with(|m| m.borrow().as_ref().map(|m| m.children.clone()))
+            .or_else(|| INHERITED.with(|v| v.borrow().clone())),
+    )
+}
+impl WorkerContext {
+    pub fn run<T>(self, f: impl FnOnce() -> T) -> T {
+        INHERITED.replace(self.1);
+        with_context(self.0, f)
+    }
+}
+struct Meter {
+    png_times: Option<(f64, f64)>,
+    children: ChildMeters,
+    child_ram: usize,
+    start: Instant,
+    previous: Instant,
+    initial: f64,
+    last: f64,
+    peak: f64,
+    ram: usize,
+    os_peak: usize,
+    gpu: bool,
+    gpu_peak: Option<usize>,
+}
+thread_local! {static M:RefCell<Option<Meter>>=const{RefCell::new(None)};}
+pub fn png_times(write_worker_s: f64, publish_s: f64) {
+    M.with(|v| {
+        if let Some(meter) = v.borrow_mut().as_mut() {
+            meter.png_times = Some((write_worker_s, publish_s));
+        }
+    });
+}
+pub fn begin(full: bool) {
+    let t = Instant::now();
+    let c = cpu();
+    M.with(|v| {
+        *v.borrow_mut() = Some(Meter {
+            png_times: None,
+            children: Default::default(),
+            child_ram: 0,
+            start: t,
+            previous: t,
+            initial: c,
+            last: c,
+            peak: 0.,
+            ram: 0,
+            os_peak: 0,
+            gpu: full,
+            gpu_peak: None,
+        })
+    });
+    sample_meter()
+}
+pub fn encoder(child: &std::process::Child) -> R<()> {
+    if let Some(c) = context() {
+        let mut children = c.children.lock().unwrap();
+        check_canceled()?;
+        children.push(child.as_handle().try_clone_to_owned()?);
+    }
+    let parent = M
+        .with(|v| {
+            v.borrow_mut().as_mut().map(|m| {
+                sample(m, true);
+                m.children.clone()
+            })
+        })
+        .or_else(|| INHERITED.with(|v| v.borrow().clone()));
+    if let Some(m) = parent {
+        m.lock().unwrap().push((
+            child.as_handle().try_clone_to_owned()?,
+            format!("pid_{}_", child.id()),
+        ));
+    }
+    Ok(())
+}
+fn total_cpu(m: &Meter) -> f64 {
+    cpu()
+        + m.children
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(c, _)| process_cpu(c.as_raw_handle()))
+            .sum::<f64>()
+}
+fn sample(m: &mut Meter, last: bool) {
+    let dt = m.previous.elapsed().as_secs_f64();
+    if !last && dt < 0.1 {
+        return;
+    }
+    let c = total_cpu(m);
+    let t = Instant::now();
+    if dt > 0.01 {
+        m.peak = m.peak.max((c - m.last) * 100. / dt);
+        m.previous = t;
+        m.last = c
+    }
+    unsafe {
+        let mut mem: Memory = zeroed();
+        mem.size = size_of::<Memory>() as u32;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut mem, mem.size) != 0 {
+            m.ram = m.ram.max(mem.current);
+            m.os_peak = mem.peak;
+            for (c, _) in m.children.lock().unwrap().iter() {
+                if K32GetProcessMemoryInfo(c.as_raw_handle(), &mut mem, mem.size) != 0 {
+                    m.child_ram = m.child_ram.max(mem.peak)
+                }
+            }
+        }
+    }
+    if m.gpu
+        && let Some(n) = gpu_sample(&m.children.lock().unwrap())
+    {
+        m.gpu_peak = Some(n.max(m.gpu_peak.unwrap_or(0)))
+    }
+}
+pub fn tick() -> R<()> {
+    check_canceled()?;
+    sample_meter();
+    Ok(())
+}
+fn sample_meter() {
+    M.with(|v| {
+        if let Some(m) = v.borrow_mut().as_mut() {
+            sample(m, false)
+        }
+    })
+}
+pub fn stage<T>(run: impl FnOnce() -> R<T>) -> (R<T>, J) {
+    let previous = M.with(|v| v.borrow_mut().take());
+    begin(true);
+    let r = run();
+    let metrics = end();
+    M.with(|v| *v.borrow_mut() = previous);
+    (r, metrics)
+}
+pub fn end() -> J {
+    M.with(|v| {
+        let Some(mut m) = v.borrow_mut().take() else {
+            return J::Null;
+        };
+        sample(&mut m, true);
+        let dt = m.start.elapsed().as_secs_f64();
+        let avg = (total_cpu(&m) - m.initial) * 100. / dt.max(1e-6);
+        let mut warnings = vec![];
+        let limit = CPU_LIMIT.load(std::sync::atomic::Ordering::Relaxed) as f64 * 100.;
+        if avg > limit || m.peak > limit {
+            warnings.push(st("sampled CPU exceeds configured core budget"))
+        }
+        let mem_limit = mem_budget_bytes();
+        let ram_warn = if threads() <= 2 && mem_limit <= DEFAULT_MEM_BUDGET {
+            500_000_000
+        } else {
+            mem_limit.saturating_mul(2).max(500_000_000)
+        };
+        if m.os_peak.max(m.child_ram) > ram_warn {
+            warnings.push(st(&format!("RAM > {} MB", ram_warn / 1_000_000)))
+        }
+        if m.gpu_peak.is_some_and(|x| x >= 1_000_000_000) {
+            warnings.push(st("dedicated GPU >= 1 GB"))
+        }
+        if m.gpu_peak.is_none() {
+            warnings.push(st("GPU counter unavailable"))
+        }
+        let mut metrics = obj([
+            ("wall_s", J::Num(dt)),
+            ("server_pid", num(std::process::id() as usize)),
+            ("encoder_peak_bytes", num(m.child_ram)),
+            ("cpu_avg_core_pct", J::Num(avg)),
+            ("cpu_peak_sample_core_pct", J::Num(m.peak.max(avg))),
+            ("working_set_sample_peak_bytes", num(m.ram)),
+            ("process_lifetime_peak_bytes", num(m.os_peak)),
+            (
+                "gpu_dedicated_sample_peak_bytes",
+                m.gpu_peak.map_or(J::Null, num),
+            ),
+            ("warnings", arr(warnings)),
+        ]);
+        if let Some((write, publish)) = m.png_times {
+            metrics["png_encode_write_worker_s"] = J::Num(write);
+            metrics["png_publish_s"] = J::Num(publish);
+        }
+        metrics
+    })
+}
+
+pub fn child_output(cmd: &mut std::process::Command) -> R<std::process::Output> {
+    use std::process::Stdio;
+    check_canceled()?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Err(e) = encoder(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    Ok(child.wait_with_output()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_budget_scales_with_threads_and_override() {
+        assert_eq!(compute_mem_budget(1, None), DEFAULT_MEM_BUDGET);
+        assert_eq!(compute_mem_budget(2, None), DEFAULT_MEM_BUDGET);
+        assert_eq!(compute_mem_budget(24, None), 24 * (128 << 20));
+        assert_eq!(compute_mem_budget(48, None), 48 * (128 << 20));
+        assert_eq!(compute_mem_budget(2, Some(2048)), 2048 << 20);
+        assert_eq!(compute_mem_budget(8, Some(128)), DEFAULT_MEM_BUDGET);
+    }
+}

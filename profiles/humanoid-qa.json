@@ -1,0 +1,16 @@
+{
+  "meters_per_unit": 1,
+  "floor_y": 0.0,
+  "feet": [
+    { "bone": "foot.L" },
+    { "bone": "foot.R" }
+  ],
+  "limits": [
+    { "bone": "forearm.L", "max_deg": 150 },
+    { "bone": "forearm.R", "max_deg": 150 }
+  ],
+  "event_marker": "hand.R",
+  "hit_frame": 12,
+  "event_range": [5, 18],
+  "game_duration_s": 0.6333333333333333
+}

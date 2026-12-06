@@ -1,0 +1,215 @@
+use std::ops::{Add, Mul, Neg, Sub};
+#[derive(Clone, Copy, Debug, Default)]
+pub struct V(pub f64, pub f64, pub f64);
+impl From<[f64; 3]> for V {
+    fn from(a: [f64; 3]) -> Self {
+        V(a[0], a[1], a[2])
+    }
+}
+impl V {
+    pub const Y: V = V(0., 1., 0.);
+    pub fn a(self) -> [f64; 3] {
+        [self.0, self.1, self.2]
+    }
+    pub fn dot(self, b: V) -> f64 {
+        self.0 * b.0 + self.1 * b.1 + self.2 * b.2
+    }
+    pub fn cross(self, b: V) -> V {
+        V(
+            self.1 * b.2 - self.2 * b.1,
+            self.2 * b.0 - self.0 * b.2,
+            self.0 * b.1 - self.1 * b.0,
+        )
+    }
+    pub fn len(self) -> f64 {
+        self.dot(self).sqrt()
+    }
+    pub fn unit(self) -> V {
+        self * (1. / self.len().max(1e-15))
+    }
+    pub fn lerp(self, b: V, t: f64) -> V {
+        self + (b - self) * t
+    }
+    pub fn perp(self) -> V {
+        self.cross(if self.1.abs() < 0.8 {
+            V::Y
+        } else {
+            V(1., 0., 0.)
+        })
+        .unit()
+    }
+}
+impl Add for V {
+    type Output = V;
+    fn add(self, b: V) -> V {
+        V(self.0 + b.0, self.1 + b.1, self.2 + b.2)
+    }
+}
+impl Sub for V {
+    type Output = V;
+    fn sub(self, b: V) -> V {
+        self + -b
+    }
+}
+impl Neg for V {
+    type Output = V;
+    fn neg(self) -> V {
+        self * (-1.)
+    }
+}
+impl Mul<f64> for V {
+    type Output = V;
+    fn mul(self, k: f64) -> V {
+        V(self.0 * k, self.1 * k, self.2 * k)
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Q(pub V, pub f64);
+impl Default for Q {
+    fn default() -> Self {
+        Q(V::default(), 1.)
+    }
+}
+impl Q {
+    pub fn from(a: [f64; 4]) -> Q {
+        Q(V(a[0], a[1], a[2]), a[3]).unit()
+    }
+    pub fn a(self) -> [f64; 4] {
+        [self.0.0, self.0.1, self.0.2, self.1]
+    }
+    pub fn dot(self, b: Q) -> f64 {
+        self.0.dot(b.0) + self.1 * b.1
+    }
+    pub fn unit(self) -> Q {
+        let l = self.dot(self).sqrt();
+        if l < 1e-15 {
+            return Q::default();
+        }
+        Q(self.0 * (1. / l), self.1 / l)
+    }
+    pub fn inv(self) -> Q {
+        Q(-self.0, self.1)
+    }
+    pub fn rot(self, v: V) -> V {
+        let t = self.0.cross(v) * 2.;
+        v + t * self.1 + self.0.cross(t)
+    }
+    pub fn arc(a: V, b: V) -> Q {
+        let (a, b) = (a.unit(), b.unit());
+        if a.dot(b) < -0.9999999 {
+            Q(a.perp(), 0.)
+        } else {
+            Q(a.cross(b), 1. + a.dot(b)).unit()
+        }
+    }
+    pub fn slerp(self, mut b: Q, t: f64) -> Q {
+        let mut d = self.dot(b);
+        if d < 0. {
+            d = -d;
+            b = Q(-b.0, -b.1)
+        }
+        let (u, v) = if d > 0.9995 {
+            (1. - t, t)
+        } else {
+            let h = d.clamp(-1., 1.).acos();
+            (((1. - t) * h).sin() / h.sin(), (t * h).sin() / h.sin())
+        };
+        Q(self.0 * u + b.0 * v, self.1 * u + b.1 * v).unit()
+    }
+}
+impl Mul for Q {
+    type Output = Q;
+    fn mul(self, b: Q) -> Q {
+        Q(
+            self.0 * b.1 + b.0 * self.1 + self.0.cross(b.0),
+            self.1 * b.1 - self.0.dot(b.0),
+        )
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct M(pub [V; 3], pub V);
+#[derive(Clone, Copy, Debug)]
+pub struct Tr {
+    pub t: V,
+    pub q: Q,
+    pub s: V,
+}
+impl Default for Tr {
+    fn default() -> Self {
+        Self {
+            t: V::default(),
+            q: Q::default(),
+            s: V(1., 1., 1.),
+        }
+    }
+}
+impl Tr {
+    pub fn mat(self) -> M {
+        M(
+            [
+                self.q.rot(V(self.s.0, 0., 0.)),
+                self.q.rot(V(0., self.s.1, 0.)),
+                self.q.rot(V(0., 0., self.s.2)),
+            ],
+            self.t,
+        )
+    }
+}
+impl M {
+    pub fn winding(self) -> f64 {
+        let [x, y, z] = self.0;
+        if x.dot(y.cross(z)) < 0. { -1. } else { 1. }
+    }
+    pub fn normal(self, v: V) -> V {
+        let [x, y, z] = self.0;
+        ((y.cross(z) * v.0 + z.cross(x) * v.1 + x.cross(y) * v.2) * self.winding()).unit()
+    }
+    pub fn dir(self, v: V) -> V {
+        self.0[0] * v.0 + self.0[1] * v.1 + self.0[2] * v.2
+    }
+    pub fn pt(self, v: V) -> V {
+        self.dir(v) + self.1
+    }
+    pub fn mul(self, b: M) -> M {
+        M(b.0.map(|v| self.dir(v)), self.pt(b.1))
+    }
+    pub fn inv_dir(self, v: V) -> V {
+        let [x, y, z] = self.0;
+        let det = x.dot(y.cross(z));
+        V(v.dot(y.cross(z)), v.dot(z.cross(x)), v.dot(x.cross(y))) * (1. / det)
+    }
+    pub fn from(a: [f64; 16]) -> M {
+        let v = |i| V(a[i], a[i + 1], a[i + 2]);
+        M([v(0), v(4), v(8)], v(12))
+    }
+    pub fn decomp(self) -> Tr {
+        let [x, y, z] = self.0;
+        let sx = x.len() * if x.dot(y.cross(z)) < 0. { -1. } else { 1. };
+        let (u, v, w) = (x * (1. / sx), y.unit(), z.unit());
+        let trace = u.0 + v.1 + w.2;
+        let q = if trace > 0. {
+            let h = (trace + 1.).sqrt() * 2.;
+            Q(V((v.2 - w.1) / h, (w.0 - u.2) / h, (u.1 - v.0) / h), h / 4.)
+        } else if u.0 > v.1 && u.0 > w.2 {
+            let h = (1. + u.0 - v.1 - w.2).sqrt() * 2.;
+            Q(V(h / 4., (v.0 + u.1) / h, (w.0 + u.2) / h), (v.2 - w.1) / h)
+        } else if v.1 > w.2 {
+            let h = (1. + v.1 - u.0 - w.2).sqrt() * 2.;
+            Q(V((v.0 + u.1) / h, h / 4., (w.1 + v.2) / h), (w.0 - u.2) / h)
+        } else {
+            let h = (1. + w.2 - u.0 - v.1).sqrt() * 2.;
+            Q(V((w.0 + u.2) / h, (w.1 + v.2) / h, h / 4.), (u.1 - v.0) / h)
+        };
+        Tr {
+            t: self.1,
+            q: q.unit(),
+            s: V(sx, y.len(), z.len()),
+        }
+    }
+}
+
+pub(crate) type Projection = [[f64; 4]; 3];
+pub(crate) fn projected(p: &Projection, v: V) -> Option<(f64, f64, f64)> {
+    let [x, y, w] = p.map(|r| V(r[0], r[1], r[2]).dot(v) + r[3]);
+    (w > 1e-10).then(|| (x / w, y / w, w))
+}
