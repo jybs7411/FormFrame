@@ -1,6 +1,6 @@
 # FormFrame — AI Agent Quickstart & Operations Guide
 
-> **FormFrame** (`.\bin\formframe.exe`, `5.17 MiB`, 33개 명령)은 AI 에이전트가 무거운 Blender 대신 쓰는 **순수 Rust(외부 크레이트 0) · GPU 0% 헤드리스 3D 통합 CLI**다. 프로시저럴 모델링(**Forma v0.4.4** 내장, `tools/forma/forma.exe`), 리토폴로지·맵 베이크, 멀티뷰·실루엣 모션 캡처(`from_video`), 120Hz 2차 물리, 로컬 조명·절차적 재질·AgX/ACES CPU 렌더, **범용 게임 VFX(`vfx_trails`·`vfx_particles`·`hitstops`)**, **멀티샷 컷신 편집(`edit`)**, 오디오 비트 검출, 다중 파이프·병렬 배치를 단일 JSON 인터페이스로 제공한다.
+> **FormFrame** (`.\bin\formframe.exe` / macOS·Linux `cargo build --release --offline`, `5.18 MiB`, 33개 명령)은 AI 에이전트가 무거운 Blender 대신 쓰는 **순수 Rust(외부 크레이트 0) · GPU 0% 크로스플랫폼(Windows · macOS · Linux) 헤드리스 3D 통합 CLI**다. 프로시저럴 모델링(**Forma v0.4.4** 연동), 리토폴로지·맵 베이크, 멀티뷰·실루엣 모션 캡처(`from_video`), 120Hz 2차 물리, 로컬 조명·절차적 재질·AgX/ACES CPU 렌더, **범용 게임 VFX(`vfx_trails`·`vfx_particles`·`hitstops`)**, **멀티샷 컷신 편집(`edit`)**, 오디오 비트 검출, 다중 파이프·병렬 배치를 단일 JSON 인터페이스로 제공한다.
 
 ---
 
@@ -53,6 +53,7 @@ Set-Location <FORMFRAME_DIR>
 | `--cpu-pct N` | `FORMFRAME_CPU_PCT` | `10..=100` | 기본 `80`%(Windows Job Object CPU 상한으로 데스크톱 20% 여유 보장; `serve`/`--auto-start`/자식 인코더/`--standalone` 모두 적용). `--standalone`은 같은 세션에서 `Local\FormFrameStandalonePool-{pct}` 공유. `100`이면 한도 해제. |
 | `--mem-mb N` | `FORMFRAME_MEM_MB` | `256..=65536` | 내부 하한 280 MB. 생략 시 `threads<=2`는 280 MB, 그 이상은 `threads×128 MiB`(`512 MiB..=8 GiB`). 모델 캐시(`6..=128`개, `256 MiB..=4 GiB`)·비동기 큐(`64 MiB..=512 MiB`)가 이에 비례 확장. |
 | — | `FORMFRAME_CACHE_TTL_S` | 초 (`u64`, 기본 `300`) | 상주 데몬에서 지정 초(기본 5분) 동안 미사용된 모델 캐시를 자동 해제하고 OS 워킹셋 RAM을 반환(`0`이면 자동 정리 끔). |
+| — | `FORMFRAME_FORMA_BIN` | 실행 파일 경로 | macOS/Linux 또는 커스텀 위치의 `forma` 바이너리 경로 지정(생략 시 `tools/forma/forma[.exe]` → `PATH` 순 탐색). |
 | `--pin` / `--no-pin` | `FORMFRAME_PIN=1` / `FORMFRAME_NO_PIN=1` | 불리언 | 기본 OS 자동 스케줄링. `--pin` 시 물리 코어 우선 affinity(`>64`스레드는 64비트 마스크 한계로 자동 생략). |
 | `--pipe NAME` | `FORMFRAME_PIPE` | `[A-Za-z0-9_-]{1,48}` | 데몬과 작업 목록을 파이프별로 격리(`--auto-start`도 동일 파이프 사용). |
 | `--standalone` | — | 플래그 | 파이프 없이 현재 프로세스에서 직접 실행(내부 비동기 완료까지 대기 후 종료). |
@@ -102,7 +103,7 @@ Set-Location <FORMFRAME_DIR>
 | `op` | 역할 | 핵심 옵션 |
 |---|---|---|
 | `start` | AI 영상 생성기(I2V)용 정사영 3면(`side`/`q45`/`front`) 이미지 + `cameras.json` 생성 | `cameras`, `width`, `size`, `appearance`, `look_preset`, `lighting`, `quality`, `ssr`, `ssgi`, `ao_strength`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `chromatic_aberration`, `sharpen`, `contact_shadows` |
-| `shot` | 원근/**정사영(`ortho`)** + 멀티 액터 **`beats`** + **120Hz 2차 물리(`spring_chains`/`cloth_sway`/`wind`)** + **로컬 HDR 광원(`point_lights`/`spot_lights`, 그림자·산란·튜브 라이트)** + **12종 절차적 재질 & 프리셋(`material_overrides`)** + **SSR·SSGI·절차적 하늘·지수 안개·AgX/ACES** + **`look_preset`** + **범용 VFX** + **자막** + **6종 AOV** + **Unity 트랙 추출** | `look_preset`, `actors` 또는 최상위(`beats`, `spring_chains`, `cloth_sway`, `wind`), `camera`/`camera_keys` (`projection`, `ortho_scale`, `yaw_deg`, `pitch_deg`, `distance`, `curve: "step"`), `follow_actor`, `follow_bone`, `follow_damping_s`, `shake`, `point_lights`, `spot_lights` (`cast_shadows`, `shadow_size`, `scatter`, `axis`, `length`), `light_keys`, `material_overrides` (`preset`, `shader`, `wear`, `wetness`, `dado_height`, `secondary_color`), `vfx_trails`, `vfx_particles`, `hitstops`, `chapters`, `camera_out`, `light_track_out`, `track_space` (`gltf`/`unity`), `passes`, `format` (`mp4`/`png_seq`), `quality`, `shadows`, `contact_shadows`, `ssao`, `ao_strength`, `ssr`, `ssgi`, `ssaa`, `tonemap_mode` (`aces`/`agx`), `color_balance`, `vignette`, `grain`, `chromatic_aberration`, `sharpen`, `floor`, `floor_y`, `background` (`horizon`, `clouds`, `stars`), `bloom`, `dof` (`focus_actor`/`focus_bone`), `fog` (`density`), `audio`, `audio_offset_s`, `codec` (`h264`: `libx264`→`h264_mf`→`mpeg4`) |
+| `shot` | 원근/**정사영(`ortho`)** + 멀티 액터 **`beats`** + **120Hz 2차 물리(`spring_chains`/`cloth_sway`/`wind`)** + **로컬 HDR 광원(`point_lights`/`spot_lights`, 그림자·산란·튜브 라이트)** + **12종 절차적 재질 & 프리셋(`material_overrides`)** + **SSR·SSGI·절차적 하늘·지수 안개·AgX/ACES** + **`look_preset`** + **범용 VFX** + **자막** + **6종 AOV** + **Unity 트랙 추출** | `look_preset`, `actors` 또는 최상위(`beats`, `spring_chains`, `cloth_sway`, `wind`), `camera`/`camera_keys` (`projection`, `ortho_scale`, `yaw_deg`, `pitch_deg`, `distance`, `curve: "step"`), `follow_actor`, `follow_bone`, `follow_damping_s`, `shake`, `point_lights`, `spot_lights` (`cast_shadows`, `shadow_size`, `scatter`, `axis`, `length`), `light_keys`, `material_overrides` (`preset`, `shader`, `wear`, `wetness`, `dado_height`, `secondary_color`), `vfx_trails`, `vfx_particles`, `hitstops`, `chapters`, `camera_out`, `light_track_out`, `track_space` (`gltf`/`unity`), `passes`, `format` (`mp4`/`png_seq`), `quality`, `shadows`, `contact_shadows`, `ssao`, `ao_strength`, `ssr`, `ssgi`, `ssaa`, `tonemap_mode` (`aces`/`agx`), `color_balance`, `vignette`, `grain`, `chromatic_aberration`, `sharpen`, `floor`, `floor_y`, `background` (`horizon`, `clouds`, `stars`), `bloom`, `dof` (`focus_actor`/`focus_bone`), `fog` (`density`), `audio`, `audio_offset_s`, `codec` (`h264`: `libx264`→`h264_mf`→`h264_videotoolbox`→`mpeg4`) |
 | `edit` | **멀티샷 컷신 편집기**: 여러 MP4 샷을 `xfade` 전환 효과로 연결 + 다중 BGM/SFX 오디오 트랙 믹싱 | `clips` (`video`, `trim`, `fade_in_s`, `fade_out_s`, `transition: {type, duration_s}`), `audio_tracks` (`audio`, `start_s`, `trim`, `volume`, `fade_in_s`, `fade_out_s`, `loop`), `width`, `height`, `fps`, `codec` |
 | `compare` | 다중 클립/원본 영상 비교 MP4 + **3D 직접 재투영 오버레이** + **실루엣 차분 히트맵(초록=일치/빨강=부족/파랑=돌출)** | `clips` (`overlay: {video, cameras, panel, alpha, skeleton, diff_silhouette, bg_color, bg_mode, bg_threshold, shadow_suppress, shadow_chroma}`), `appearance`, `look_preset`, `lighting`, `quality`, `ssr`, `ssgi`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `chromatic_aberration`, `sharpen`, `contact_shadows`, `codec` |
 | `sheet` | 6fps + 구간별 키포즈 접촉 시트 PNG | `view`, `phases`, `columns`, `appearance`, `look_preset`, `quality`, `ssr`, `ssgi`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `contact_shadows` |
@@ -504,7 +505,7 @@ Set-Location <FORMFRAME_DIR>
 ```
 
 ### 레시피 11 — 비트 타임라인 + 120Hz 2차 물리 + 인게임 정사영 팔로우 + 챕터 자막 (`shot`)
-> 캐릭터에 맞게 클립·본·재질 이름을 바꾼다. 의상(`cloth_sway`)의 기본 기준 본은 `hips`, `forearm.L`, `hand.L`, `forearm.R`, `hand.R`이며 각각 재지정할 수 있다. `codec: "h264"`는 `libx264 → h264_mf → mpeg4` 순으로 자동 선택된다.
+> 캐릭터에 맞게 클립·본·재질 이름을 바꾼다. 의상(`cloth_sway`)의 기본 기준 본은 `hips`, `forearm.L`, `hand.L`, `forearm.R`, `hand.R`이며 각각 재지정할 수 있다. `codec: "h264"`는 `libx264 → h264_mf → h264_videotoolbox → mpeg4` 순으로 자동 선택된다.
 
 ```json
 {

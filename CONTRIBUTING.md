@@ -11,7 +11,7 @@ Thank you for your interest in contributing to FormFrame!
 
 ## Development & Verification
 
-Prerequisites on Windows x64:
+Prerequisites (Windows x64, macOS, or Linux):
 - Rust toolchain (Edition 2024)
 - Python 3 (for test fixtures in `tests/`)
 - `ffmpeg` and `ffprobe` on `PATH`

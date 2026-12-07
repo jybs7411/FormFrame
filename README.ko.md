@@ -45,7 +45,7 @@ FormFrame에서 모델링 엔진 Forma v0.4.4를 바로 호출한다. 전체 명
 
 Forma의 기본 출력은 `assets/<id>.glb`다. OBJ는 `eval`, PNG는 `render`, SVG는 `draw`와 해당 `out_format`을 쓴다. `assemble`은 부모 로컬 공간의 `offset`, XYZ 순서의 `rot_deg`, 축별 `scale`을 적용한다. 의상에는 `mode: "weight_transfer"`와 선택적 `source_mesh`를 지정한다. 가장 가까운 원본 정점에서 가중치를 가져오므로 얇게 겹친 부위는 원본 메시를 지정하는 편이 좋다. 여러 스킨을 가진 캐릭터는 `source_mesh`로 의상의 기준 스킨을 선택한다. 모프 타깃이 있는 파트는 rigid 모드를 사용한다.
 
-`formframe inspect --compact JOB.json` 또는 `{"op":"inspect","model":"hero.glb","compact":true}`로 크기, 본 ID, 메시와 클립 길이를 확인한다. `shot`에는 단일 모델과 추가 `actors`, 수직 화각 `fov_deg`, 프레임별 `camera_keys`, 첫 배우의 `follow_bone`과 `shake`를 쓸 수 있다. `frame`은 PNG 한 장을, `start_frame`과 `end_frame`은 양 끝을 포함하는 영상을 출력한다. 첫 패스는 `output`, 나머지는 같은 이름에 패스 접미사를 붙인다. `format: "png_seq"`에서는 `output`이 디렉터리이며 각 파일명은 `<pass>_<frame:04>.png`다. 깊이는 가까울수록 밝고 법선은 카메라 공간 RGB다. MP4는 기본 H.264이며 사용 가능한 인코더를 libx264, h264_mf, MPEG-4 순으로 자동 선택한다. 응답의 `encoder`로 실제 인코더를 확인한다. 첫 패스에 `audio`와 `audio_offset_s`를 적용할 수 있다. 비교 영상은 기존 MPEG-4가 기본이며 `codec: "h264"`로 바꿀 수 있다.
+`formframe inspect --compact JOB.json` 또는 `{"op":"inspect","model":"hero.glb","compact":true}`로 크기, 본 ID, 메시와 클립 길이를 확인한다. `shot`에는 단일 모델과 추가 `actors`, 수직 화각 `fov_deg`, 프레임별 `camera_keys`, 첫 배우의 `follow_bone`과 `shake`를 쓸 수 있다. `frame`은 PNG 한 장을, `start_frame`과 `end_frame`은 양 끝을 포함하는 영상을 출력한다. 첫 패스는 `output`, 나머지는 같은 이름에 패스 접미사를 붙인다. `format: "png_seq"`에서는 `output`이 디렉터리이며 각 파일명은 `<pass>_<frame:04>.png`다. 깊이는 가까울수록 밝고 법선은 카메라 공간 RGB다. MP4는 기본 H.264이며 사용 가능한 인코더를 `libx264`, `h264_mf`(Windows), `h264_videotoolbox`(macOS), `mpeg4` 순으로 자동 선택한다. 응답의 `encoder`로 실제 인코더를 확인한다. 첫 패스에 `audio`와 `audio_offset_s`를 적용할 수 있다. 비교 영상은 기존 MPEG-4가 기본이며 `codec: "h264"`로 바꿀 수 있다.
 
 ### CPU 렌더 품질
 
@@ -140,7 +140,7 @@ tool describe가 반환하는 JSON의 oneOf는 작업 입력, $defs의 result_<�
 '{"op":"inspect","model":"./assets/character.glb"}' | .\bin\formframe.exe submit --json -
 ~~~
 
-상주하는 AI 작업자는 CLI 클라이언트 실행도 생략할 수 있다. 로컬 파이프 \\.\pipe\formframe-v1 에 요청당 한 번 연결한다. UTF-8 JSON 앞에 4바이트 little-endian uint32 길이를 붙인다. 응답도 같은 형식이며 길이만큼 끝까지 읽는다. 직접 연결할 때는 절대 경로를 사용한다. 배치는 @단계ID로 앞선 산출물 파일, @단계ID.result.필드로 JSON 값, @단계ID.cameras로 카메라 파일을 참조한다. 단계별 영수증에는 입력 해시·산출물 해시·결과가 들어간다. 실행 시간·메모리는 실행 시점에 따라 달라진다.
+상주하는 AI 작업자는 CLI 클라이언트 실행도 생략할 수 있다. Windows에서는 로컬 파이프 `\\.\pipe\formframe-v1`, macOS·Linux에서는 Unix 도메인 소켓 `/tmp/formframe-v1.sock`에 요청당 한 번 연결한다. UTF-8 JSON 앞에 4바이트 little-endian uint32 길이를 붙인다. 응답도 같은 형식이며 길이만큼 끝까지 읽는다. 직접 연결할 때는 절대 경로를 사용한다. 배치는 @단계ID로 앞선 산출물 파일, @단계ID.result.필드로 JSON 값, @단계ID.cameras로 카메라 파일을 참조한다. 단계별 영수증에는 입력 해시·산출물 해시·결과가 들어간다. 실행 시간·메모리는 실행 시점에 따라 달라진다.
 
 ## 명시적 프로파일을 쓰는 경우
 
@@ -161,7 +161,7 @@ tool describe가 반환하는 JSON의 oneOf는 작업 입력, $defs의 result_<�
 
 - 입력은 glTF 2.0 GLB/glTF, 출력은 스킨·기존 클립을 포함한 GLB다. FBX 단독 파일은 앞 단계에서 glTF로 변환한다. 압축 지오메트리는 먼저 압축을 해제한다. 모프 타깃의 위치·노멀 변화량과 가중치 애니메이션은 아래 얼굴 애니메이션 예제처럼 사용할 수 있다. GPU 드라이버나 GPU 렌더링 라이브러리가 필요하지 않다.
 - 서버는 렌더 중에도 조회·작업 제어·드라이런·비동기 제출을 처리한다. 영상 프레임은 순서대로 CPU 인코더로 보내고, 같은 배치의 모델을 재사용한다. 서버 종료 시 Job Object가 ffmpeg 자식을 종료한다. 기본 QA 지표의 경고 기준은 RAM 500 MB와 GPU 1 GB이며, 대규모 병렬 작업 시 `--mem-mb`(256~65,536 MiB)로 작업 메모리 예산을 확장할 수 있다. 모델 파일 128 MiB, 정점 750,000개 등 입력 상한도 적용한다. 개별 모델이나 동시 작업 조합의 최대 RAM은 서버 로그로 확인한다.
-- 빌드와 테스트는 Windows의 Rust 2024 지원 도구 체인, Python 3 및 PATH의 ffmpeg/ffprobe로 실행한다. Python은 테스트 입력을 만드는 용도다.
+- 빌드와 테스트는 Windows · macOS(Apple Silicon/Intel) · Linux의 Rust 2024 지원 도구 체인, Python 3 및 PATH의 ffmpeg/ffprobe로 실행한다. macOS·Linux에서 `op: "forma"`를 쓰려면 Forma CLI를 `PATH`에 두거나 `FORMFRAME_FORMA_BIN` 환경변수로 지정한다. Python은 테스트 입력을 만드는 용도다.
 
 ~~~powershell
 cargo fmt --all -- --check
@@ -300,7 +300,7 @@ Unity Animator의 Write Defaults를 꺼 두었다면 `retarget`, `clip-edit`, `a
 }
 ```
 
-비트의 위치는 배우 기준 좌표이며 네 번째 값은 Y축 회전각(도)이다. 시간이 겹치면 두 포즈·배치·모프를 겹친 구간에서 섞는다. 직교 카메라의 `ortho_scale`은 화면에 보이는 세로 길이다. 자막 크기는 최종 출력 픽셀 기준이다. `codec: "h264"`는 사용 가능한 인코더를 libx264, h264_mf, MPEG-4 순으로 고르며 응답의 `encoder`에 실제 이름을 기록한다.
+비트의 위치는 배우 기준 좌표이며 네 번째 값은 Y축 회전각(도)이다. 시간이 겹치면 두 포즈·배치·모프를 겹친 구간에서 섞는다. 직교 카메라의 `ortho_scale`은 화면에 보이는 세로 길이다. 자막 크기는 최종 출력 픽셀 기준이다. `codec: "h264"`는 사용 가능한 인코더를 `libx264`, `h264_mf`, `h264_videotoolbox`, `mpeg4` 순으로 고르며 응답의 `encoder`에 실제 이름을 기록한다.
 
 ## 액션 이펙트(VFX)와 멀티샷 컷신(edit)
 

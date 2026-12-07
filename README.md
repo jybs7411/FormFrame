@@ -1,11 +1,12 @@
 # FormFrame
 
+[![CI](https://github.com/sungkue/FormFrame/actions/workflows/ci.yml/badge.svg)](https://github.com/sungkue/FormFrame/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6?style=flat-square)](#requirements)
 [![Rust](https://img.shields.io/badge/Rust-2024%20(0%20external%20crates)-DEA584?style=flat-square)](#build--test)
 [![GPU](https://img.shields.io/badge/GPU%20VRAM-0%20bytes-2EA44F?style=flat-square)](#why-formframe)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-**Zero-dependency pure-Rust (`5.17 MiB`), 0% GPU headless 3D CLI for AI agents and automated game/video pipelines.**
+**Zero-dependency pure-Rust (`5.18 MiB`), 0% GPU headless 3D CLI for AI agents and automated game/video pipelines — Windows, macOS (Apple Silicon & Intel), and Linux.**
 
 One JSON interface with **33 operations** covering procedural modeling (bundled **Forma v0.4.4**), skin-aware retopology & texture baking, multi-view & skeleton-free silhouette motion capture, 120 Hz secondary physics, local HDR/AgX CPU rendering, universal game VFX (`vfx_trails`, `vfx_particles`, `hitstops`), multi-shot cutscene editing (`edit`), audio beat detection, and parallel DAG batch execution with SHA-256 caching.
 
@@ -15,9 +16,9 @@ One JSON interface with **33 operations** covering procedural modeling (bundled 
 
 ## Why FormFrame?
 
-- **Pure Rust, zero external Cargo crates**: Instant offline builds (`cargo build --release --offline`), `5.17 MiB` executable, no Python runtime or Blender installation required.
+- **Pure Rust, zero external Cargo crates**: Instant offline builds (`cargo build --release --offline`), `5.18 MiB` executable, no Python runtime or Blender installation required.
 - **0% GPU VRAM**: Deterministic CPU software renderer with HDR PBR, 512²/1024² directional & local spot/cubemap shadow maps (`cast_shadows`), Poisson PCF, SSAO (`ao_strength`), screen-space contact shadows, `ssr`, `ssgi`, AgX/ACES tonemapping, procedural sky (`horizon`, `clouds`, `stars`), exponential `fog.density`, multi-res bloom, DoF, `chromatic_aberration`, `sharpen`, and 6 AOV passes (`rgb`, `alpha`, `depth`, `normal`, `mask`, `pose2d`).
-- **Built for AI agents & CI**: Machine-readable JSON schema (`formframe tool describe --json`), compact model/geometry outputs (`inspect` `compact: true`, `forma` `--compact` / `compact: true`), `#include` / `#include_once` modular `.forma` preprocessing, declarative `look_preset` & `material_overrides[].preset` shorthands, atomic non-overwriting outputs, persistent named-pipe daemon (`\\.\pipe\formframe-v1`), async job queue (`job-wait` `any: true`), and DAG-parallel `batch` pipelines with SHA-256 receipts.
+- **Built for AI agents & CI**: Machine-readable JSON schema (`formframe tool describe --json`), compact model/geometry outputs (`inspect` `compact: true`, `forma` `--compact` / `compact: true`), `#include` / `#include_once` modular `.forma` preprocessing, declarative `look_preset` & `material_overrides[].preset` shorthands, atomic non-overwriting outputs, persistent daemon (Windows Named Pipe `\\.\pipe\formframe-v1` / macOS & Linux Unix socket `/tmp/formframe-v1.sock`), async job queue (`job-wait` `any: true`), and DAG-parallel `batch` pipelines with SHA-256 receipts.
 
 ---
 
@@ -29,7 +30,15 @@ One JSON interface with **33 operations** covering procedural modeling (bundled 
 - *(Optional on macOS/Linux for `op: "forma"`)* Install [Forma CLI](THIRD_PARTY_NOTICES.md) on `PATH` or set `FORMFRAME_FORMA_BIN`
 - *(For building from source)* Rust Edition 2024 toolchain & Python 3 (for test fixtures)
 
-### Run the Self-Contained Demos (No External Assets Needed)
+### Run on macOS / Linux (Apple Silicon, Intel, Ubuntu)
+
+```bash
+cargo build --release --offline
+./target/release/formframe tool describe --json
+echo '{"op":"inspect","model":"character.glb","compact":true}' | ./target/release/formframe submit --auto-start --json -
+```
+
+### Run the Self-Contained Demos (Windows — No External Assets Needed)
 
 ```powershell
 # 1. Inspect the complete 33-op JSON schema
@@ -80,7 +89,7 @@ Outputs are saved with SHA-256 receipts under `results/quickstart/` and `results
 | `op` | Description | Key Options |
 |---|---|---|
 | `start` | Orthographic 3-view (`side`/`q45`/`front`) reference sheets + `cameras.json` for I2V video generators | `cameras`, `width`, `size`, `appearance`, `look_preset`, `lighting`, `quality`, `ssr`, `ssgi`, `ao_strength`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `chromatic_aberration`, `sharpen`, `contact_shadows` |
-| `shot` | Perspective & **ortho** cameras, multi-actor **`beats`**, **120 Hz secondary physics** (`spring_chains`/`cloth_sway`/`wind`), **local HDR lights** (`point_lights`/`spot_lights`, shadows, scatter, tube lights), **12 procedural shaders & presets** (`material_overrides`), **SSR·SSGI·procedural sky·exp fog·AgX/ACES**, **`look_preset`**, **universal VFX**, **chapters**, **6 AOVs**, and **Unity track export** | `look_preset`, `actors`, `beats`, `spring_chains`, `cloth_sway`, `wind`, `camera`/`camera_keys` (`projection`, `ortho_scale`, `curve: "step"`), `follow_actor`, `point_lights`, `spot_lights` (`cast_shadows`, `shadow_size`, `scatter`, `axis`, `length`), `light_keys`, `material_overrides` (`preset`, `shader`, `wear`, `wetness`, `dado_height`, `secondary_color`), `vfx_trails`, `vfx_particles`, `hitstops`, `chapters`, `passes`, `format` (`mp4`/`png_seq`), `quality`, `ssr`, `ssgi`, `ao_strength`, `chromatic_aberration`, `sharpen`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `background` (`horizon`, `clouds`, `stars`), `fog` (`density`), `bloom`, `dof` (`focus_actor`/`focus_bone`), `camera_out`, `light_track_out`, `track_space` (`gltf`/`unity`), `codec` (`libx264`→`h264_mf`→`mpeg4`) |
+| `shot` | Perspective & **ortho** cameras, multi-actor **`beats`**, **120 Hz secondary physics** (`spring_chains`/`cloth_sway`/`wind`), **local HDR lights** (`point_lights`/`spot_lights`, shadows, scatter, tube lights), **12 procedural shaders & presets** (`material_overrides`), **SSR·SSGI·procedural sky·exp fog·AgX/ACES**, **`look_preset`**, **universal VFX**, **chapters**, **6 AOVs**, and **Unity track export** | `look_preset`, `actors`, `beats`, `spring_chains`, `cloth_sway`, `wind`, `camera`/`camera_keys` (`projection`, `ortho_scale`, `curve: "step"`), `follow_actor`, `point_lights`, `spot_lights` (`cast_shadows`, `shadow_size`, `scatter`, `axis`, `length`), `light_keys`, `material_overrides` (`preset`, `shader`, `wear`, `wetness`, `dado_height`, `secondary_color`), `vfx_trails`, `vfx_particles`, `hitstops`, `chapters`, `passes`, `format` (`mp4`/`png_seq`), `quality`, `ssr`, `ssgi`, `ao_strength`, `chromatic_aberration`, `sharpen`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `background` (`horizon`, `clouds`, `stars`), `fog` (`density`), `bloom`, `dof` (`focus_actor`/`focus_bone`), `camera_out`, `light_track_out`, `track_space` (`gltf`/`unity`), `codec` (`libx264`→`h264_mf`→`h264_videotoolbox`→`mpeg4`) |
 | `edit` | **Multi-shot cutscene editor**: stitch MP4 clips with `xfade` transitions and mix multi-track BGM/SFX audio | `clips` (`video`, `trim`, `fade_in_s`, `fade_out_s`, `transition`), `audio_tracks` (`audio`, `start_s`, `trim`, `volume`, `fade_in_s`, `fade_out_s`, `loop`), `width`, `height`, `fps`, `codec` |
 | `compare` | Multi-clip & source-video comparison MP4 with 3D direct reprojection overlay and silhouette diff heatmap | `clips` (`overlay: {video, cameras, panel, alpha, skeleton, diff_silhouette, bg_mode, shadow_suppress}`), `look_preset`, `quality`, `tonemap_mode`, `ssr`, `ssgi`, `chromatic_aberration`, `sharpen`, `codec` |
 | `sheet` | 6 fps + phase key-pose contact sheet PNG | `view`, `phases`, `columns`, `appearance`, `look_preset`, `quality`, `tonemap_mode`, `ssr`, `ssgi` |
@@ -127,7 +136,7 @@ Outputs are saved with SHA-256 receipts under `results/quickstart/` and `results
 - `--mem-mb 256..=65536` (`FORMFRAME_MEM_MB`) scaling frame buffers, model cache (up to 4 GiB / 128 models), and async history (up to 512 MiB / 4,096 records)
 - `--cpu-pct 10..=100` (`FORMFRAME_CPU_PCT`, default `80`) Windows Job Object hard cap for both daemon (`serve`/`--auto-start`) and `--standalone` (reserves 20% CPU headroom for desktop responsiveness; pass `100` to disable cap). `--standalone` processes share `Local\FormFrameStandalonePool-{pct}`.
 - `FORMFRAME_CACHE_TTL_S` (default `300` seconds, `0` to disable): automatically evicts idle cached models and trims working-set RAM back to Windows.
-- `--pipe NAME` (`FORMFRAME_PIPE`) for isolated daemon instances, `--standalone` for zero-daemon single-process runs, parallel `png_seq` staging, and `255..=512` concurrent named-pipe connections.
+- `--pipe NAME` (`FORMFRAME_PIPE`) for isolated daemon instances (Windows named pipe or Unix domain socket), `--standalone` for zero-daemon single-process runs, parallel `png_seq` staging, and `255..=512` concurrent connections.
 
 ---
 
