@@ -1,6 +1,6 @@
 # FormFrame
 
-Windows x64용 순수 Rust(GPU 0%) 헤드리스 3D 통합 CLI다(33개 명령). 프로시저럴 모델링(Forma v0.4.4 내장)·리토폴로지·맵 베이킹, 멀티뷰·실루엣 모션 캡처·리타기팅, 120Hz 2차 물리, 로컬 HDR 조명·AgX/ACES CPU 렌더, 범용 게임 VFX, 멀티샷 컷신 편집을 단일 JSON 인터페이스로 처리한다. 동영상과 시작 이미지의 인코딩·디코딩에는 PATH에 설치된 ffmpeg와 ffprobe를 사용한다.
+Windows x64 · macOS(Apple Silicon/Intel) · Linux 지원 순수 Rust(외부 크레이트 0, GPU 0%) 헤드리스 3D 통합 CLI다(33개 명령). Windows는 즉시 실행 가능한 `bin/formframe.exe`가 포함되어 있으며, macOS·Linux에서는 `cargo build --release --offline`으로 바로 빌드해 Unix 도메인 소켓 데몬·macOS CoreText 한글 자막·`h264_videotoolbox`까지 그대로 사용할 수 있다. 프로시저럴 모델링(Forma v0.4.4 연동)·리토폴로지·맵 베이킹, 멀티뷰·실루엣 모션 캡처·리타기팅, 120Hz 2차 물리, 로컬 HDR 조명·AgX/ACES CPU 렌더, 범용 게임 VFX, 멀티샷 컷신 편집을 단일 JSON 인터페이스로 처리한다. 동영상과 시작 이미지의 인코딩·디코딩에는 PATH에 설치된 ffmpeg와 ffprobe를 사용한다.
 
 > **English**: [README.md](README.md) · **AI 에이전트 빠른 시작 · 라우팅 표 · 실전 JSON 레시피 (13종)**: [AGENTS.md](AGENTS.md)
 

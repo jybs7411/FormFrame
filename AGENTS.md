@@ -23,7 +23,7 @@ Set-Location <FORMFRAME_DIR>
 # 4) Forma DSL 문법 확인 (프로시저럴 모델링 전 1회)
 .\bin\formframe.exe forma spec
 ```
-- **상주 파이프 직접 호출**(대량 반복 시): `\\.\pipe\formframe-v1` (4-byte LE `uint32` 길이 + UTF-8 JSON 요청/응답, **절대 경로** 사용).
+- **상주 파이프/소켓 직접 호출**(대량 반복 시): Windows `\\.\pipe\formframe-v1` / macOS·Linux `/tmp/formframe-v1.sock` (4-byte LE `uint32` 길이 + UTF-8 JSON 요청/응답, **절대 경로** 사용).
 - **응답 형식**: 성공 `{ "result": ..., "metrics": ... }`, 실패 `{ "error": "...", "hint": "..." }` (종료 코드 `1`).
   - 주의: `score`의 `result.status == "fail"`은 분석 자체는 성공이므로 종료 코드 `0`이다. 반드시 `result.status`를 확인한다.
 

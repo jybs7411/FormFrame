@@ -6,6 +6,14 @@ use std::{
 };
 
 pub fn binary() -> R<PathBuf> {
+    if let Ok(explicit) = std::env::var("FORMFRAME_FORMA_BIN")
+        && !explicit.is_empty()
+    {
+        let p = PathBuf::from(&explicit);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
     let exe = std::env::current_exe()?;
     let bin = exe.parent().ok_or("missing FormFrame binary directory")?;
     let base = bin
@@ -16,11 +24,22 @@ pub fn binary() -> R<PathBuf> {
     } else {
         base
     };
-    let p = root.join("tools/forma/forma.exe");
-    if !p.is_file() {
-        return fail(&format!("Forma is missing; restore {}", p.display()));
+    let name = if cfg!(windows) { "forma.exe" } else { "forma" };
+    let p = root.join("tools/forma").join(name);
+    if p.is_file() {
+        return Ok(p);
     }
-    Ok(p)
+    if let Some(paths) = std::env::var_os("PATH")
+        && let Some(found) = std::env::split_paths(&paths)
+            .map(|d| d.join(name))
+            .find(|cand| cand.is_file())
+    {
+        return Ok(found);
+    }
+    fail(&format!(
+        "Forma is missing; install {name} on PATH, set FORMFRAME_FORMA_BIN, or restore {}",
+        p.display()
+    ))
 }
 
 pub fn batch_output(job: &mut J, folder: &Path, id: &str) -> R<PathBuf> {

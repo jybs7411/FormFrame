@@ -1,5 +1,6 @@
 fn run(suite: &str) {
-    let status = std::process::Command::new("python")
+    let py = if cfg!(windows) { "python" } else { "python3" };
+    let status = std::process::Command::new(py)
         .args([
             "tests/verify.py",
             env!("CARGO_BIN_EXE_formframe"),

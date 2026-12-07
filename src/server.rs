@@ -1,17 +1,23 @@
 use super::*;
+#[cfg(windows)]
 use std::{
     ffi::c_void,
     os::windows::io::{AsRawHandle, FromRawHandle},
+};
+use std::{
     sync::{Arc, Condvar, Mutex},
     time::SystemTime,
 };
+#[cfg(windows)]
 const PIPE: &str = r"\\.\pipe\formframe-v1";
+#[cfg(windows)]
 #[repr(C)]
 struct Security {
     length: u32,
     descriptor: *mut c_void,
     inherit: i32,
 }
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateNamedPipeW(
@@ -28,6 +34,7 @@ unsafe extern "system" {
     fn WaitNamedPipeW(name: *const u16, ms: u32) -> i32;
     fn LocalFree(p: *mut c_void) -> *mut c_void;
 }
+#[cfg(windows)]
 #[link(name = "advapi32")]
 unsafe extern "system" {
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -47,17 +54,46 @@ pub fn pipe_name(name: Option<&str>) -> R<String> {
     {
         return fail("pipe name must be 1..=48 ASCII letters, digits, - or _");
     }
-    if let Ok(id) = std::env::var("FORMFRAME_TEST_NAMESPACE")
-        && id.len() == 32
-        && id.bytes().all(|c| c.is_ascii_hexdigit())
+    #[cfg(windows)]
     {
-        return Ok(format!("{PIPE}-test-{id}"));
+        if let Ok(id) = std::env::var("FORMFRAME_TEST_NAMESPACE")
+            && id.len() == 32
+            && id.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Ok(format!("{PIPE}-test-{id}"));
+        }
+        Ok(name.map_or_else(|| PIPE.to_owned(), |id| format!("{PIPE}-{id}")))
     }
-    Ok(name.map_or_else(|| PIPE.to_owned(), |id| format!("{PIPE}-{id}")))
+    #[cfg(unix)]
+    {
+        // Keep Unix domain socket path well below macOS's 104-byte sun_path limit.
+        let base = {
+            let tmp = std::env::temp_dir();
+            if tmp.as_os_str().len() <= 32 {
+                tmp
+            } else {
+                PathBuf::from("/tmp")
+            }
+        };
+        let file = if let Ok(id) = std::env::var("FORMFRAME_TEST_NAMESPACE")
+            && id.len() == 32
+            && id.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            format!("ff-t-{id}.sock")
+        } else {
+            name.map_or_else(
+                || "formframe-v1.sock".to_owned(),
+                |id| format!("ff-{id}.sock"),
+            )
+        };
+        Ok(base.join(file).to_string_lossy().into_owned())
+    }
 }
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
+#[cfg(windows)]
 fn pipe(name: &str, first: bool) -> R<File> {
     unsafe {
         let mut descriptor = std::ptr::null_mut();
@@ -93,7 +129,7 @@ fn pipe(name: &str, first: bool) -> R<File> {
         Ok(File::from_raw_handle(h))
     }
 }
-fn read_frame(f: &mut File) -> R<J> {
+fn read_frame<T: Read>(f: &mut T) -> R<J> {
     let mut header = [0; 4];
     f.read_exact(&mut header)?;
     let n = u32::from_le_bytes(header) as usize;
@@ -104,7 +140,7 @@ fn read_frame(f: &mut File) -> R<J> {
     f.read_exact(&mut b)?;
     parse(&b)
 }
-fn write_frame(f: &mut File, j: &J) -> R<()> {
+fn write_frame<T: Write>(f: &mut T, j: &J) -> R<()> {
     let s = j.dump();
     if s.len() > 8 << 20 {
         return fail("IPC response exceeds 8 MiB");
@@ -113,6 +149,7 @@ fn write_frame(f: &mut File, j: &J) -> R<()> {
     f.write_all(s.as_bytes())?;
     Ok(())
 }
+#[cfg(windows)]
 pub fn request(j: &J, mut can_start: bool, opts: crate::autostart::LaunchOptions<'_>) -> R<J> {
     let name = pipe_name(opts.pipe)?;
     let mut conn = None;
@@ -137,6 +174,43 @@ pub fn request(j: &J, mut can_start: bool, opts: crate::autostart::LaunchOptions
     let mut f = conn.ok_or("worker pipe busy")?;
     write_frame(&mut f, j)?;
     read_frame(&mut f)
+}
+#[cfg(unix)]
+pub fn request(j: &J, mut can_start: bool, opts: crate::autostart::LaunchOptions<'_>) -> R<J> {
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixStream;
+    let name = pipe_name(opts.pipe)?;
+    let mut conn = None;
+    for _ in 0..=64 {
+        match UnixStream::connect(&name) {
+            Ok(s) => {
+                conn = Some(s);
+                break;
+            }
+            Err(e)
+                if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
+                    && can_start =>
+            {
+                can_start = false;
+                crate::autostart::launch(opts)?;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock
+                        | ErrorKind::Interrupted
+                        | ErrorKind::ConnectionRefused
+                        | ErrorKind::NotFound
+                ) && !can_start =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(format!("start formframe serve or use --auto-start: {e}").into()),
+        }
+    }
+    let mut s = conn.ok_or("worker pipe busy")?;
+    write_frame(&mut s, j)?;
+    read_frame(&mut s)
 }
 pub fn print_response(j: &J, res: J) -> R<()> {
     if std::env::args().any(|a| a == "--human") {
@@ -509,7 +583,22 @@ pub fn serve(
     suffix: Option<&str>,
 ) -> R<()> {
     let name = pipe_name(suffix)?;
+    #[cfg(windows)]
     let mut next = pipe(&name, true)?;
+    #[cfg(unix)]
+    let listener = {
+        use std::os::unix::{
+            fs::PermissionsExt,
+            net::{UnixListener, UnixStream},
+        };
+        if UnixStream::connect(&name).is_ok() {
+            return fail("local motion pipe: already in use");
+        }
+        let _ = fs::remove_file(&name);
+        let l = UnixListener::bind(&name).map_err(|e| format!("local motion pipe: {e}"))?;
+        let _ = fs::set_permissions(&name, fs::Permissions::from_mode(0o600));
+        l
+    };
     let sync_warn_s = std::env::var("FORMFRAME_SYNC_WARN_S")
         .ok()
         .and_then(|s| s.parse::<f64>().ok())
@@ -547,6 +636,7 @@ pub fn serve(
         name,
         crate::system::job_cpu_cap()
     );
+    #[cfg(windows)]
     loop {
         let ok = unsafe { ConnectNamedPipe(next.as_raw_handle(), std::ptr::null_mut()) };
         let error = std::io::Error::last_os_error();
@@ -571,6 +661,28 @@ pub fn serve(
                 let _ = write_frame(&mut f, &obj([("error", st(&e.to_string()))]));
             }
         })?;
+    }
+    #[cfg(unix)]
+    {
+        for incoming in listener.incoming() {
+            let mut client = match incoming {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let permit = connections.take()?;
+            let runtime = runtime.clone();
+            std::thread::Builder::new().spawn(move || {
+                let _permit = permit;
+                let res = match read_frame(&mut client) {
+                    Ok(job) => response(&job, &runtime, sync_warn_s),
+                    Err(e) => obj([("error", st(&e.to_string()))]),
+                };
+                if let Err(e) = write_frame(&mut client, &res) {
+                    let _ = write_frame(&mut client, &obj([("error", st(&e.to_string()))]));
+                }
+            })?;
+        }
+        Ok(())
     }
 }
 

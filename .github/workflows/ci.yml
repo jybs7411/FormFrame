@@ -40,7 +40,7 @@ jobs:
 
       - name: Run unit and integration test suites
         shell: pwsh
-        run: cargo test --offline --release
+        run: cargo test --offline --release -- --test-threads=4
 
       - name: Verify self-contained examples (dry-run & quickstart)
         shell: pwsh
@@ -48,3 +48,57 @@ jobs:
           .\target\release\formframe.exe batch --standalone --dry-run --json .\examples\quickstart-forma-shot.json
           .\target\release\formframe.exe batch --standalone --dry-run --json .\examples\cutscene-vfx-batch.json
           .\target\release\formframe.exe batch --standalone --json .\examples\quickstart-forma-shot.json
+
+  macos-build-and-test:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Install FFmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            brew install ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+          python3 --version
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Build release binary (Apple Silicon)
+        run: cargo build --release --offline
+
+      - name: Run all unit tests (including CoreText Korean glyphs & SHA-256)
+        run: cargo test --offline --release --bin formframe
+
+      - name: Run cross-platform integration suites (render, VFX, edit, mocap, daemon)
+        run: |
+          cargo test --offline --release --test pipeline core_pipeline -- --nocapture
+          cargo test --offline --release --test pipeline wave3_pbr_shadows_post -- --nocapture
+          cargo test --offline --release --test pipeline wave13_shot_pipeline -- --nocapture
+          cargo test --offline --release --test pipeline wave16_vfx_and_cutscene_edit -- --nocapture
+          cargo test --offline --release --test pipeline wave12_skeleton_free_silhouette -- --nocapture
+
+  linux-build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Build release binary & run all unit tests
+        run: |
+          cargo fmt --all -- --check
+          cargo build --release --offline
+          cargo test --offline --release --bin formframe

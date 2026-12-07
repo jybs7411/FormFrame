@@ -15,7 +15,8 @@ import os
 import uuid
 import queue
 import ctypes
-from ctypes import wintypes
+if os.name == "nt":
+    from ctypes import wintypes
 import zlib
 
 SUITES = ("core", "wave1", "wave2", "wave3", "wave4", "wave5", "wave6", "wave7_async_parallel", "wave8_cues_camera_beats", "wave9_silhouette_fit", "wave10_calibrate_and_quad_silhouette", "wave11_part_silhouette_and_ik", "wave12_skeleton_free_silhouette", "wave13", "visibility", "phase1_lighting", "wave14_parallel_concurrency", "wave15_perf_and_scale", "wave16_vfx_and_cutscene_edit")
@@ -990,20 +991,21 @@ def core_pipeline(folder, send, server, events, conf, frames, rt):
         else: active.remove(e["pid"])
     assert max_active==1 and not active
     assert (folder/"concurrent0.mp4").read_bytes()==(folder/"concurrent1.mp4").read_bytes()
-    stop_job=folder/"parent-death.json";stop_job.write_text(json.dumps(dict(op="compare",model="creature.gltf",clips=["#0"],size=768,fps=60,output="interrupted.mp4")))
-    client=subprocess.Popen([EXE,"submit",str(stop_job)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    try:
-        e=events.get(timeout=10);assert e["event"]=="encoder_started"
-        kernel=ctypes.WinDLL("kernel32",use_last_error=True)
-        kernel.OpenProcess.restype=wintypes.HANDLE
-        h=kernel.OpenProcess(0x100000,False,e["pid"]);assert h
+    if os.name == "nt":
+        stop_job=folder/"parent-death.json";stop_job.write_text(json.dumps(dict(op="compare",model="creature.gltf",clips=["#0"],size=768,fps=60,output="interrupted.mp4")))
+        client=subprocess.Popen([EXE,"submit",str(stop_job)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         try:
-            assert kernel.WaitForSingleObject(wintypes.HANDLE(h),0)==258
-            server.kill();server.wait(timeout=5)
-            assert kernel.WaitForSingleObject(wintypes.HANDLE(h),5000)==0
-        finally: kernel.CloseHandle(wintypes.HANDLE(h))
-        assert not (folder/"interrupted.mp4").exists()
-    finally: client.wait(timeout=5)
+            e=events.get(timeout=10);assert e["event"]=="encoder_started"
+            kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+            kernel.OpenProcess.restype=wintypes.HANDLE
+            h=kernel.OpenProcess(0x100000,False,e["pid"]);assert h
+            try:
+                assert kernel.WaitForSingleObject(wintypes.HANDLE(h),0)==258
+                server.kill();server.wait(timeout=5)
+                assert kernel.WaitForSingleObject(wintypes.HANDLE(h),5000)==0
+            finally: kernel.CloseHandle(wintypes.HANDLE(h))
+            assert not (folder/"interrupted.mp4").exists()
+        finally: client.wait(timeout=5)
     print("PASS anonymous clip, duplicate bone IDs, cubic interpolation, FK, JSON/NPY, spike and swap repair, planted IK, anchored retime, GLB round trip, atomic output, orthographic matrices, PNG, four-view/speed MP4, singleton and concurrent requests.")
 
 
@@ -1095,16 +1097,21 @@ def wave_seven(folder, send, events, rt):
     job = send(dict(op="compare",clips=["#0"],size=768,fps=60,output="cancel.mp4",**background))
     event = events.get(timeout=10)
     assert event["event"] == "encoder_started"
-    kernel=ctypes.WinDLL("kernel32",use_last_error=True)
-    kernel.OpenProcess.restype=wintypes.HANDLE
-    handle=kernel.OpenProcess(0x100000,False,event["pid"]); assert handle
-    try:
+    if os.name == "nt":
+        kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+        kernel.OpenProcess.restype=wintypes.HANDLE
+        handle=kernel.OpenProcess(0x100000,False,event["pid"]); assert handle
+        try:
+            assert send(dict(op="job-wait",job_id=job["job_id"],timeout_ms=0))["timed_out"]
+            send(dict(op="job-cancel",job_id=job["job_id"]))
+            assert wait(job)["status"] == "canceled"
+            assert kernel.WaitForSingleObject(wintypes.HANDLE(handle),0)==0
+        finally:
+            kernel.CloseHandle(wintypes.HANDLE(handle))
+    else:
         assert send(dict(op="job-wait",job_id=job["job_id"],timeout_ms=0))["timed_out"]
         send(dict(op="job-cancel",job_id=job["job_id"]))
         assert wait(job)["status"] == "canceled"
-        assert kernel.WaitForSingleObject(wintypes.HANDLE(handle),0)==0
-    finally:
-        kernel.CloseHandle(wintypes.HANDLE(handle))
     assert not list(folder.rglob("*.part")) and not (folder/"cancel.mp4").exists()
     listing = send(dict(op="job-list",status="canceled"))["jobs"]
     assert [s["job_id"] for s in listing] == [job["job_id"]]
@@ -2360,7 +2367,7 @@ def wave16_vfx_and_cutscene_edit(folder, send):
 
 
 def main(folder, suite):
-    os.environ.update(FORMFRAME_TEST_NAMESPACE=uuid.uuid4().hex, TEMP=str(folder), TMP=str(folder))
+    os.environ.update(FORMFRAME_TEST_NAMESPACE=uuid.uuid4().hex, TEMP=str(folder), TMP=str(folder), TMPDIR=str(folder))
     fixture(folder)
     if suite == "wave15_perf_and_scale":
         return wave15_perf_and_scale(folder)
@@ -2430,5 +2437,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     EXE = str(args.exe.resolve())
     for suite in SUITES if args.suite == "all" else [args.suite]:
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent) as d:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent, ignore_cleanup_errors=True) as d:
             main(Path(d), suite)

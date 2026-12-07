@@ -271,6 +271,8 @@ fn h264_encoder(encoders: &str) -> &'static [&'static str] {
         &["libx264", "-crf", "20"]
     } else if has("h264_mf") {
         &["h264_mf", "-rate_control", "quality", "-quality", "80"]
+    } else if has("h264_videotoolbox") {
+        &["h264_videotoolbox", "-q:v", "65"]
     } else {
         &["mpeg4", "-q:v", "3"]
     }

@@ -1,6 +1,6 @@
 # FormFrame
 
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square)](#requirements)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6?style=flat-square)](#requirements)
 [![Rust](https://img.shields.io/badge/Rust-2024%20(0%20external%20crates)-DEA584?style=flat-square)](#build--test)
 [![GPU](https://img.shields.io/badge/GPU%20VRAM-0%20bytes-2EA44F?style=flat-square)](#why-formframe)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
@@ -24,9 +24,10 @@ One JSON interface with **33 operations** covering procedural modeling (bundled 
 ## 30-Second Quickstart
 
 ### Requirements
-- Windows x64
+- **Windows x64** (pre-built `bin/formframe.exe` included), **macOS** (Apple Silicon & Intel — build with `cargo build --release --offline`, native CoreText Korean/CJK subtitles + `h264_videotoolbox` support), or **Linux**
 - `ffmpeg` and `ffprobe` on `PATH` (for MP4/audio encoding & decoding)
-- *(Optional, for building from source)* Rust Edition 2024 toolchain & Python 3 (for test fixtures)
+- *(Optional on macOS/Linux for `op: "forma"`)* Install [Forma CLI](THIRD_PARTY_NOTICES.md) on `PATH` or set `FORMFRAME_FORMA_BIN`
+- *(For building from source)* Rust Edition 2024 toolchain & Python 3 (for test fixtures)
 
 ### Run the Self-Contained Demos (No External Assets Needed)
 

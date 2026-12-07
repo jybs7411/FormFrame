@@ -676,7 +676,11 @@ pub fn tool_path(j: &J) -> R<PathBuf> {
             .parent()
             .and_then(Path::parent)
             .ok_or("missing tools directory")?
-            .join("instant_meshes/Instant Meshes.exe")
+            .join(if cfg!(windows) {
+                "instant_meshes/Instant Meshes.exe"
+            } else {
+                "instant_meshes/Instant Meshes"
+            })
     })
 }
 pub fn execute(m: &Model, j: &J) -> R<J> {
