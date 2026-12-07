@@ -230,10 +230,11 @@ pub fn print_response(j: &J, res: J) -> R<()> {
         );
     }
     println!("{}", res.dump());
-    if let Ok(code) = res["result"]["exit_code"].u() {
-        if j["op"].s().ok() == Some("forma") && code != 0 {
-            std::process::exit(code as i32);
-        }
+    if let Ok(code) = res["result"]["exit_code"].u()
+        && j["op"].s().ok() == Some("forma")
+        && code != 0
+    {
+        std::process::exit(code as i32);
     }
     if res["error"] != J::Null {
         std::process::exit(1);
@@ -328,6 +329,13 @@ impl Cache {
         entries.retain(|e| e.last_used.elapsed() < ttl);
         before - entries.len()
     }
+
+    fn invalidate(&self, p: &Path) {
+        if let Ok(canon) = p.canonicalize() {
+            let mut entries = self.entries.lock().unwrap();
+            entries.retain(|e| e.path != canon);
+        }
+    }
 }
 struct Slots {
     used: Mutex<usize>,
@@ -372,6 +380,7 @@ pub(crate) struct Runtime {
     batches: Arc<Slots>,
     slots: Arc<Slots>,
     pub jobs: Arc<crate::jobs::Registry>,
+    tx: Arc<Mutex<crate::tx::TxStore>>,
 }
 impl Runtime {
     pub fn new(threads: usize, renders: usize) -> Self {
@@ -381,6 +390,7 @@ impl Runtime {
             batches: Slots::new(threads.max(renders).saturating_mul(2).clamp(8, 512)),
             slots: Slots::new(renders),
             jobs: crate::jobs::Registry::new(threads.max(renders)),
+            tx: Arc::new(Mutex::new(crate::tx::TxStore::default())),
         }
     }
     fn submit(&self, j: &J) -> R<J> {
@@ -406,6 +416,7 @@ impl Runtime {
             if j["dry_run"] != J::Bool(true)
                 && output.s().is_ok_and(|p| Path::new(p).exists())
                 && !(op == "shot" && j["format"].s().ok() == Some("png_seq"))
+                && !(op == "undo" && j["in_place"] == J::Bool(true))
             {
                 return fail("output already exists");
             }
@@ -440,7 +451,10 @@ impl Runtime {
             || (kind == "score" && job["video"] != J::Null))
             && !(kind == "shot" && crate::shot::tracks_only(job));
         let fast = job["dry_run"] == J::Bool(true)
-            || matches!(kind, "inspect" | "sample" | "game-timing" | "sync-check");
+            || matches!(
+                kind,
+                "inspect" | "sample" | "game-timing" | "sync-check" | "undo"
+            );
         let _permit = if fast {
             None
         } else if uses_render_slot {
@@ -464,8 +478,9 @@ impl Runtime {
                 "sync-check" => Some(crate::stages::sync(job)?),
                 "triangulate" => Some(crate::multiview::triangulate(job)?),
                 "contact-detect" | "mirror-fix" => Some(crate::stages::clean(job)?),
-                "inspect" | "sample" | "score" | "diff" | "root-motion"
-                    if kind != "root-motion" || job["mode"].s().ok() == Some("extract") =>
+                "inspect" | "sample" | "score" | "diff" | "root-motion" | "rig"
+                    if (kind != "root-motion" || job["mode"].s().ok() == Some("extract"))
+                        && (kind != "rig" || job["mode"].s().ok() == Some("qa_only")) =>
                 {
                     let m = self.cache.get(Path::new(job["model"].s()?))?;
                     Some(run(job, &m)?)
@@ -495,14 +510,71 @@ impl Runtime {
             "beat-detect" => crate::audio::execute(job)?,
             "edit" => crate::edit::execute(job)?,
             "shot" => crate::shot::execute(job, load)?,
+            "framing-qa" => crate::framing::execute(job, load)?,
             "reference" | "overlay" => crate::reference::review(job)?,
             "sync-check" => crate::stages::sync(job)?,
             "triangulate" => crate::multiview::triangulate(job)?,
             "contact-detect" | "mirror-fix" => crate::stages::clean(job)?,
             "game-timing" => crate::stages::timing(job)?,
-            _ => {
+            "undo" => {
                 let m = self.cache.get(Path::new(job["model"].s()?))?;
-                run(job, &m)?
+                let (res, invalidated) = crate::tx::execute_undo(job, m, &self.tx)?;
+                if let Some(p) = invalidated {
+                    self.cache.invalidate(&p);
+                }
+                res
+            }
+            _ => {
+                let src_path = Path::new(job["model"].s()?);
+                let m = self.cache.get(src_path)?;
+                let is_motion_mut =
+                    matches!(kind, "clip-edit" | "retarget" | "align" | "silhouette-fit")
+                        || (kind == "root-motion" && job["mode"].s().ok() != Some("extract"));
+                let snap = if is_motion_mut && let Ok(out_s) = job["output"].s() {
+                    let out_p = Path::new(out_s);
+                    let mut store = self.tx.lock().unwrap();
+                    let parent_cp = store.latest_checkpoint_for(src_path);
+                    let seq = store.next_seq_for(out_p.parent());
+                    Some(crate::tx::DeltaSnapshot::capture(
+                        &m, src_path, out_p, kind, parent_cp, seq,
+                    )?)
+                } else {
+                    None
+                };
+
+                let mut res = run(job, &m)?;
+
+                if let Some(snap) = snap {
+                    let cp_id = self.tx.lock().unwrap().commit(snap, m.clone());
+                    res["checkpoint_id"] = st(&cp_id);
+                }
+                if is_motion_mut && let Ok(out_s) = job["output"].s() {
+                    let saved = self.cache.get(Path::new(out_s))?;
+                    let before_clip = if matches!(kind, "clip-edit" | "align" | "root-motion") {
+                        job["source_clip"].s().ok()
+                    } else {
+                        None
+                    };
+                    let after_clip = job["clip"]
+                        .s()
+                        .ok()
+                        .or_else(|| res["clip"].s().ok())
+                        .unwrap_or("#0");
+                    let fps = res["fps"]
+                        .f()
+                        .or_else(|_| job["fps"].opt_f(30.0))
+                        .unwrap_or(30.0);
+                    let analysis = crate::motion_diff::analyze_clip(
+                        Some(&m),
+                        before_clip,
+                        &saved,
+                        after_clip,
+                        fps,
+                        job,
+                    )?;
+                    res["motion_diff"] = analysis.diff_json;
+                }
+                res
             }
         };
         if let Some(p) = score_path {

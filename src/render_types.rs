@@ -199,16 +199,20 @@ impl Lights {
             return Ok(self);
         }
         let next = keys.partition_point(|k| k["frame"].u().unwrap() <= frame);
-        let (a, start, curve) = if next == 0 {
-            (self, 0, &J::Null)
+        let mut a = self;
+        for k in &keys[..next] {
+            a = a.keyed(k)?;
+        }
+        let (start, curve) = if next == 0 {
+            (0, &J::Null)
         } else {
             let key = &keys[next - 1];
-            (self.keyed(key)?, key["frame"].u()?, &key["curve"])
+            (key["frame"].u()?, &key["curve"])
         };
         let Some(key) = keys.get(next) else {
             return Ok(a);
         };
-        let b = self.keyed(key)?;
+        let b = a.keyed(key)?;
         let t = crate::timeline::ease(
             curve,
             (frame - start) as f64 / (key["frame"].u()? - start) as f64,
@@ -248,7 +252,10 @@ pub fn dimensions(w: usize, h: usize) -> R<()> {
     Ok(())
 }
 pub fn codec(name: &str) -> R<&'static [&'static str]> {
-    if name == "h264" {
+    codec_for(name, false, false)
+}
+pub fn codec_for(name: &str, prefer_hw: bool, is_nvidia: bool) -> R<&'static [&'static str]> {
+    let query_encoders = || -> R<String> {
         let info = crate::system::child_output(Command::new("ffmpeg").args([
             "-nostdin",
             "-hide_banner",
@@ -257,9 +264,56 @@ pub fn codec(name: &str) -> R<&'static [&'static str]> {
         if !info.status.success() {
             return fail("ffmpeg encoder query failed");
         }
-        return Ok(h264_encoder(&String::from_utf8_lossy(&info.stdout)));
+        Ok(String::from_utf8_lossy(&info.stdout).into_owned())
+    };
+    let has_encoder = |encoders: &str, enc: &str| {
+        encoders
+            .lines()
+            .any(|l| l.split_whitespace().nth(1) == Some(enc))
+    };
+    match name {
+        "h264" => {
+            let encoders = query_encoders()?;
+            Ok(if prefer_hw {
+                h264_encoder_hw(&encoders, is_nvidia)
+            } else {
+                h264_encoder(&encoders)
+            })
+        }
+        "h264_nvenc" => {
+            let encoders = query_encoders()?;
+            if has_encoder(&encoders, "h264_nvenc") {
+                Ok(&["h264_nvenc", "-preset", "p4", "-cq", "20"])
+            } else {
+                fail("requested encoder 'h264_nvenc' is unavailable in ffmpeg")
+            }
+        }
+        "h264_mf" => {
+            let encoders = query_encoders()?;
+            if has_encoder(&encoders, "h264_mf") {
+                Ok(&["h264_mf", "-rate_control", "quality", "-quality", "80"])
+            } else {
+                fail("requested encoder 'h264_mf' is unavailable in ffmpeg")
+            }
+        }
+        "h264_videotoolbox" => {
+            let encoders = query_encoders()?;
+            if has_encoder(&encoders, "h264_videotoolbox") {
+                Ok(&["h264_videotoolbox", "-q:v", "65"])
+            } else {
+                fail("requested encoder 'h264_videotoolbox' is unavailable in ffmpeg")
+            }
+        }
+        "libx264" => {
+            let encoders = query_encoders()?;
+            if has_encoder(&encoders, "libx264") {
+                Ok(&["libx264", "-crf", "20"])
+            } else {
+                fail("requested encoder 'libx264' is unavailable in ffmpeg")
+            }
+        }
+        _ => Ok(&["mpeg4", "-q:v", "3"]),
     }
-    Ok(&["mpeg4", "-q:v", "3"])
 }
 fn h264_encoder(encoders: &str) -> &'static [&'static str] {
     let has = |name| {
@@ -273,6 +327,24 @@ fn h264_encoder(encoders: &str) -> &'static [&'static str] {
         &["h264_mf", "-rate_control", "quality", "-quality", "80"]
     } else if has("h264_videotoolbox") {
         &["h264_videotoolbox", "-q:v", "65"]
+    } else {
+        &["mpeg4", "-q:v", "3"]
+    }
+}
+fn h264_encoder_hw(encoders: &str, is_nvidia: bool) -> &'static [&'static str] {
+    let has = |name| {
+        encoders
+            .lines()
+            .any(|l| l.split_whitespace().nth(1) == Some(name))
+    };
+    if is_nvidia && has("h264_nvenc") {
+        &["h264_nvenc", "-preset", "p4", "-cq", "20"]
+    } else if has("h264_mf") {
+        &["h264_mf", "-rate_control", "quality", "-quality", "80"]
+    } else if has("h264_videotoolbox") {
+        &["h264_videotoolbox", "-q:v", "65"]
+    } else if has("libx264") {
+        &["libx264", "-crf", "20"]
     } else {
         &["mpeg4", "-q:v", "3"]
     }
@@ -296,5 +368,37 @@ mod encoder_tests {
             h264_encoder(" V h264_mf description\n V libx264 description")[0],
             "libx264"
         );
+    }
+    #[test]
+    fn hw_encoder_priority() {
+        assert_eq!(
+            h264_encoder_hw(" V h264_nvenc desc\n V h264_mf desc\n V libx264 desc", true)[0],
+            "h264_nvenc"
+        );
+        assert_eq!(
+            h264_encoder_hw(
+                " V h264_nvenc desc\n V h264_mf desc\n V libx264 desc",
+                false
+            )[0],
+            "h264_mf"
+        );
+        assert_eq!(
+            h264_encoder_hw(" V h264_mf desc\n V libx264 desc", true)[0],
+            "h264_mf"
+        );
+        assert_eq!(h264_encoder_hw(" V libx264 desc", true)[0], "libx264");
+    }
+    #[test]
+    fn light_keys_carry_forward_omitted_directional_properties() {
+        let base = Lights::preset(Style::legacy(), 1., Tr::default().mat(), true);
+        let keys = vec![
+            parse(br#"{"frame":0,"key_intensity":4.0}"#).unwrap(),
+            parse(br#"{"frame":20,"ambient":[0.5,0.5,0.5]}"#).unwrap(),
+        ];
+        let at_10 = base.evaluate(&keys, 10).unwrap();
+        let at_20 = base.evaluate(&keys, 20).unwrap();
+        assert!((at_10.intensity[0] - 4.0).abs() < 1e-6);
+        assert!((at_20.intensity[0] - 4.0).abs() < 1e-6);
+        assert!((at_20.ambient.0 - 0.5).abs() < 1e-6);
     }
 }

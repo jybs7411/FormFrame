@@ -101,9 +101,59 @@
     },
     {
       "$ref": "#/$defs/op_edit"
+    },
+    {
+      "$ref": "#/$defs/op_rig"
+    },
+    {
+      "$ref": "#/$defs/op_framing-qa"
+    },
+    {
+      "$ref": "#/$defs/op_undo"
+    },
+    {
+      "$ref": "#/$defs/op_motion-sheet"
     }
   ],
   "$defs": {
+    "mass_preset": {
+      "type": "string",
+      "enum": [
+        "unarmed",
+        "light_blade",
+        "heavy_weapon",
+        "quadruped_beast"
+      ],
+      "default": "unarmed"
+    },
+    "density_overrides": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "number",
+        "exclusiveMinimum": 0
+      }
+    },
+    "hitstops": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "t": {
+            "type": "number",
+            "minimum": 0
+          },
+          "duration_s": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "t",
+          "duration_s"
+        ]
+      }
+    },
     "curve": {
       "oneOf": [
         {
@@ -575,6 +625,9 @@
             "primitives": {
               "type": "integer",
               "minimum": 0
+            },
+            "mesh_health": {
+              "$ref": "#/$defs/mesh_health_report"
             }
           },
           "required": [
@@ -624,6 +677,9 @@
             "key_bones": {
               "type": "object"
             },
+            "limb_axes": {
+              "type": "object"
+            },
             "mesh_nodes": {
               "type": "array",
               "items": {
@@ -634,6 +690,12 @@
               "type": "array",
               "items": {
                 "type": "object"
+              }
+            },
+            "mesh_health_warnings": {
+              "type": "array",
+              "items": {
+                "type": "string"
               }
             }
           },
@@ -787,6 +849,27 @@
         },
         "fog": {
           "$ref": "#/$defs/film_fog"
+        },
+        "outline": {
+          "$ref": "#/$defs/film_outline"
+        },
+        "aerial_fog": {
+          "$ref": "#/$defs/film_aerial_fog"
+        },
+        "god_rays": {
+          "$ref": "#/$defs/film_god_rays"
+        },
+        "cel_ramp": {
+          "$ref": "#/$defs/npr_cel_ramp"
+        },
+        "ink_wash": {
+          "$ref": "#/$defs/npr_ink_wash"
+        },
+        "rim_light": {
+          "$ref": "#/$defs/npr_rim_light"
+        },
+        "sss_wrap": {
+          "$ref": "#/$defs/npr_sss_wrap"
         },
         "bloom": {
           "$ref": "#/$defs/film_bloom"
@@ -1265,6 +1348,9 @@
         "quality_file": {
           "type": "string"
         },
+        "physics_baked": {
+          "type": "object"
+        },
         "calibration": {
           "type": "string"
         },
@@ -1312,6 +1398,12 @@
         },
         "root_scale": {
           "type": "number"
+        },
+        "checkpoint_id": {
+          "type": "string"
+        },
+        "motion_diff": {
+          "$ref": "#/$defs/motion_diff_report"
         }
       },
       "required": [
@@ -1550,14 +1642,182 @@
         "keep_static_bones": {
           "type": "boolean",
           "default": false
+        },
+        "frames": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 36000
+        },
+        "keyposes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "properties": {
+              "frame": { "type": "integer", "minimum": 0 },
+              "curve": {
+                "oneOf": [
+                  {
+                    "enum": ["linear", "hold", "step", "ease", "ease_in", "ease_out", "ease_in_out", "anticipation", "overshoot", "settle"]
+                  },
+                  {
+                    "type": "array",
+                    "items": { "type": "number" },
+                    "minItems": 4,
+                    "maxItems": 4
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "preset": {
+                        "enum": ["linear", "hold", "step", "ease", "ease_in", "ease_out", "ease_in_out", "anticipation", "overshoot", "settle"]
+                      },
+                      "amount": { "type": "number", "minimum": 0, "maximum": 1 }
+                    },
+                    "required": ["preset"],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              "root_offset": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+              "root_rot_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+              "torso_tilt_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+              "bone_rot_deg": { "type": "object" },
+              "ik": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "chain": { "enum": ["arm.L", "arm.R", "leg.L", "leg.R", "arm_l", "arm_r", "leg_l", "leg_r", "front_leg.L", "front_leg.R", "hind_leg.L", "hind_leg.R"] },
+                    "bones": { "type": "array", "items": { "type": "string" }, "minItems": 3, "maxItems": 3 },
+                    "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "offset": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "tip_offset": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "pole": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "pole_space": { "enum": ["world", "local"] },
+                    "weight": { "type": "number", "minimum": 0, "maximum": 1 }
+                  },
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": ["frame"],
+            "additionalProperties": false
+          }
+        },
+        "breathing": {
+          "type": "object",
+          "properties": {
+            "rate_hz": { "type": "number", "minimum": 0.05, "maximum": 3 },
+            "chest_deg": { "type": "number", "minimum": 0, "maximum": 25 },
+            "spine_deg": { "type": "number", "minimum": 0, "maximum": 25 },
+            "shoulder_deg": { "type": "number", "minimum": 0, "maximum": 25 },
+            "phase_rad": { "type": "number", "minimum": -100, "maximum": 100 },
+            "loop_safe": { "type": "boolean" },
+            "from_frame": { "type": "integer", "minimum": 0 },
+            "to_frame": { "type": "integer", "minimum": 0 },
+            "ease_in_f": { "type": "integer", "minimum": 0 },
+            "ease_out_f": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "idle_sway": {
+          "type": "object",
+          "properties": {
+            "rate_hz": { "type": "number", "minimum": 0.02, "maximum": 3 },
+            "pelvis_shift_m": { "type": "number", "minimum": 0, "maximum": 0.5 },
+            "fore_aft_m": { "type": "number", "minimum": 0, "maximum": 0.5 },
+            "spine_counter_deg": { "type": "number", "minimum": 0, "maximum": 25 },
+            "phase_rad": { "type": "number", "minimum": -100, "maximum": 100 },
+            "loop_safe": { "type": "boolean" },
+            "from_frame": { "type": "integer", "minimum": 0 },
+            "to_frame": { "type": "integer", "minimum": 0 },
+            "ease_in_f": { "type": "integer", "minimum": 0 },
+            "ease_out_f": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "look_at": {
+          "type": "object",
+          "properties": {
+            "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+            "target_keys": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
+            },
+            "target_actor": {
+              "type": "object",
+              "properties": {
+                "model": { "type": "string" },
+                "clip": { "type": "string" },
+                "bone": { "type": "string" },
+                "offset": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+              },
+              "required": ["model", "clip"],
+              "additionalProperties": false
+            },
+            "weight": { "type": "number", "minimum": 0, "maximum": 1 },
+            "max_yaw_deg": { "type": "number", "minimum": 0, "maximum": 120 },
+            "max_pitch_deg": { "type": "number", "minimum": 0, "maximum": 90 },
+            "neck_share": { "type": "number", "minimum": 0, "maximum": 1 },
+            "lag_s": { "type": "number", "minimum": 0, "maximum": 2 },
+            "forward": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+            "from_frame": { "type": "integer", "minimum": 0 },
+            "to_frame": { "type": "integer", "minimum": 0 },
+            "ease_in_f": { "type": "integer", "minimum": 0 },
+            "ease_out_f": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "bake_physics": {
+          "type": "object",
+          "properties": {
+            "spring_chains": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "Bones": { "type": "array", "items": { "type": "string" }, "minItems": 1, "uniqueItems": true },
+                  "Seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+                  "Hz": { "type": "number", "minimum": 0.01, "maximum": 15 },
+                  "Zeta": { "type": "number", "minimum": 0, "maximum": 2 },
+                  "Inertia": { "type": "number", "minimum": 0, "maximum": 10 },
+                  "Drag": { "type": "number", "minimum": 0, "maximum": 5 },
+                  "WindDrag": { "type": "number", "minimum": 0, "maximum": 5 },
+                  "MaxBendDeg": { "type": "number", "minimum": 0, "maximum": 180 },
+                  "LeafLen": { "type": "number", "minimum": 0.001, "maximum": 10 },
+                  "SwayAmp": { "type": "number", "minimum": 0, "maximum": 5 },
+                  "SwayRate": { "type": "number", "minimum": 0, "maximum": 30 }
+                },
+                "oneOf": [{ "required": ["Bones"] }, { "required": ["bones"] }],
+                "patternProperties": {
+                  "^bones$": { "type": "array", "items": { "type": "string" }, "minItems": 1, "uniqueItems": true }
+                }
+              }
+            },
+            "cloth_sway": { "type": "object" },
+            "wind": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+            "warmup_s": { "type": "number", "minimum": 0, "maximum": 10 },
+            "skirt_bones": { "type": "array", "items": { "type": "string" } },
+            "sleeve_l_bones": { "type": "array", "items": { "type": "string" } },
+            "sleeve_r_bones": { "type": "array", "items": { "type": "string" } }
+          },
+          "additionalProperties": false
+        },
+        "floor_y": {
+          "type": "number"
         }
       },
       "required": [
         "op",
         "model",
-        "source_clip",
         "clip",
         "output"
+      ],
+      "anyOf": [
+        { "required": ["source_clip"] },
+        { "required": ["keyposes"] }
       ],
       "additionalProperties": false
     },
@@ -1593,6 +1853,15 @@
         },
         "quality_file": {
           "type": "string"
+        },
+        "physics_baked": {
+          "type": "object"
+        },
+        "checkpoint_id": {
+          "type": "string"
+        },
+        "motion_diff": {
+          "$ref": "#/$defs/motion_diff_report"
         }
       },
       "required": [
@@ -1714,6 +1983,15 @@
         },
         "quality_file": {
           "type": "string"
+        },
+        "physics_baked": {
+          "type": "object"
+        },
+        "checkpoint_id": {
+          "type": "string"
+        },
+        "motion_diff": {
+          "$ref": "#/$defs/motion_diff_report"
         }
       },
       "required": [
@@ -1982,6 +2260,27 @@
         },
         "fog": {
           "$ref": "#/$defs/film_fog"
+        },
+        "outline": {
+          "$ref": "#/$defs/film_outline"
+        },
+        "aerial_fog": {
+          "$ref": "#/$defs/film_aerial_fog"
+        },
+        "god_rays": {
+          "$ref": "#/$defs/film_god_rays"
+        },
+        "cel_ramp": {
+          "$ref": "#/$defs/npr_cel_ramp"
+        },
+        "ink_wash": {
+          "$ref": "#/$defs/npr_ink_wash"
+        },
+        "rim_light": {
+          "$ref": "#/$defs/npr_rim_light"
+        },
+        "sss_wrap": {
+          "$ref": "#/$defs/npr_sss_wrap"
         },
         "bloom": {
           "$ref": "#/$defs/film_bloom"
@@ -2274,7 +2573,18 @@
         "codec": {
           "enum": [
             "mpeg4",
-            "h264"
+            "h264",
+            "h264_nvenc",
+            "h264_mf",
+            "h264_videotoolbox",
+            "libx264"
+          ]
+        },
+        "renderer": {
+          "enum": [
+            "cpu",
+            "gpu",
+            "auto"
           ]
         },
         "async": {
@@ -2426,6 +2736,27 @@
         },
         "fog": {
           "$ref": "#/$defs/film_fog"
+        },
+        "outline": {
+          "$ref": "#/$defs/film_outline"
+        },
+        "aerial_fog": {
+          "$ref": "#/$defs/film_aerial_fog"
+        },
+        "god_rays": {
+          "$ref": "#/$defs/film_god_rays"
+        },
+        "cel_ramp": {
+          "$ref": "#/$defs/npr_cel_ramp"
+        },
+        "ink_wash": {
+          "$ref": "#/$defs/npr_ink_wash"
+        },
+        "rim_light": {
+          "$ref": "#/$defs/npr_rim_light"
+        },
+        "sss_wrap": {
+          "$ref": "#/$defs/npr_sss_wrap"
         },
         "bloom": {
           "$ref": "#/$defs/film_bloom"
@@ -2776,6 +3107,28 @@
             "$ref": "#/$defs/curve"
           }
         },
+        "mass_preset": {
+          "$ref": "#/$defs/mass_preset"
+        },
+        "density_overrides": {
+          "$ref": "#/$defs/density_overrides"
+        },
+        "hitstops": {
+          "$ref": "#/$defs/hitstops"
+        },
+        "impact_frames": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "impact_margin_frames": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10,
+          "default": 2
+        },
         "async": {
           "type": "boolean"
         }
@@ -3055,6 +3408,15 @@
               "worst_part"
             ]
           }
+        },
+        "arc_metrics": {
+          "type": "object"
+        },
+        "dynamics": {
+          "type": "object"
+        },
+        "suggested_patches": {
+          "type": "array"
         }
       },
       "required": [
@@ -3208,6 +3570,67 @@
           "type": "number",
           "minimum": 0,
           "default": 0.065
+        },
+        "markers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/marker"
+          }
+        },
+        "mass_preset": {
+          "$ref": "#/$defs/mass_preset"
+        },
+        "density_overrides": {
+          "$ref": "#/$defs/density_overrides"
+        },
+        "hitstops": {
+          "$ref": "#/$defs/hitstops"
+        },
+        "impact_frames": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "impact_margin_frames": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10,
+          "default": 2
+        },
+        "framing_qa": {
+          "type": "boolean"
+        },
+        "camera": {
+          "$ref": "#/$defs/camera_rig"
+        },
+        "camera_keys": {
+          "$ref": "#/$defs/camera_keys_list"
+        },
+        "fov_deg": { "type": "number" },
+        "width": { "type": "integer", "minimum": 1, "maximum": 8192 },
+        "height": { "type": "integer", "minimum": 1, "maximum": 8192 },
+        "size": { "type": "integer", "minimum": 1, "maximum": 8192 },
+        "floor": { "type": "boolean" },
+        "floor_y": { "type": "number" },
+        "handheld_drift": { "$ref": "#/$defs/camera_handheld_drift" },
+        "weapon_tips": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/weapon_tip_marker" }
+        },
+        "near_clearance": { "type": "number", "minimum": 0, "maximum": 5 },
+        "framing_margin": { "type": "number", "minimum": 0, "maximum": 0.45 },
+        "line_of_action": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "minItems": 2,
+          "maxItems": 2
         }
       },
       "required": [
@@ -3532,6 +3955,12 @@
               "reason"
             ]
           }
+        },
+        "arc_metrics": {
+          "type": "object"
+        },
+        "dynamics": {
+          "type": "object"
         }
       },
       "required": [
@@ -4154,6 +4583,15 @@
         },
         "quality_file": {
           "type": "string"
+        },
+        "physics_baked": {
+          "type": "object"
+        },
+        "checkpoint_id": {
+          "type": "string"
+        },
+        "motion_diff": {
+          "$ref": "#/$defs/motion_diff_report"
         }
       },
       "required": [
@@ -4398,6 +4836,320 @@
       },
       "required": [
         "actions"
+      ]
+    },
+    "op_rig": {
+      "type": "object",
+      "description": "Auto-rig and skin a static glTF/GLB mesh (humanoid, quadruped, or custom skeleton) with standard glTF 2.0 LBS + optional twist_bones, voxel geodesic binding, declarative weight_edit, and in-memory extreme-angle rig_qa stress diagnostics.",
+      "properties": {
+        "op": {
+          "const": "rig"
+        },
+        "model": {
+          "type": "string"
+        },
+        "output": {
+          "type": "string"
+        },
+        "mode": {
+          "enum": [
+            "auto",
+            "bind",
+            "weight_edit",
+            "qa_only"
+          ],
+          "default": "auto"
+        },
+        "skeleton": {
+          "enum": [
+            "humanoid",
+            "quadruped",
+            "custom"
+          ],
+          "default": "humanoid"
+        },
+        "front": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "landmarks": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 3,
+            "maxItems": 3
+          }
+        },
+        "landmark_space": {
+          "enum": [
+            "normalized",
+            "world"
+          ],
+          "default": "normalized"
+        },
+        "mirror_landmarks": {
+          "type": "boolean",
+          "default": true
+        },
+        "bones": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "parent": {
+                "type": "string"
+              },
+              "head": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "tail": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "twist": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name",
+              "head"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "twist_bones": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ]
+        },
+        "mesh_nodes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "binding": {
+          "enum": [
+            "geodesic",
+            "euclidean"
+          ],
+          "default": "geodesic"
+        },
+        "voxel_res": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 96,
+          "default": 48
+        },
+        "falloff_power": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 12,
+          "default": 4
+        },
+        "weight_edit": {
+          "type": "object",
+          "properties": {
+            "isolate_branches": {
+              "oneOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 2,
+                    "maxItems": 2
+                  }
+                }
+              ]
+            },
+            "falloff_curve": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "enum": [
+                    "sharpen",
+                    "smooth"
+                  ]
+                },
+                "strength": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 5
+                },
+                "per_bone": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "object",
+                    "properties": {
+                      "mode": {
+                        "enum": [
+                          "sharpen",
+                          "smooth"
+                        ]
+                      },
+                      "strength": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 5
+                      }
+                    },
+                    "required": [
+                      "mode"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "additionalProperties": false
+            },
+            "max_influences": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4,
+              "default": 4
+            },
+            "min_weight": {
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
+        "rig_qa": {
+          "type": "boolean",
+          "default": true
+        },
+        "qa_angles_deg": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 15,
+            "maximum": 150
+          },
+          "minItems": 1
+        },
+        "output_json": {
+          "type": "string"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "async": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "op",
+        "model"
+      ],
+      "additionalProperties": false
+    },
+    "result_rig": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "skeleton_kind": {
+          "type": "string"
+        },
+        "bones_created": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "twist_bones_created": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skins_created": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "joints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "symmetry_x": {
+          "type": "number"
+        },
+        "front": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          }
+        },
+        "binding": {
+          "type": "string"
+        },
+        "voxel_res": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "surface_voxels": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "solid_voxels": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "weight_edit": {
+          "type": "object"
+        },
+        "rig_qa": {
+          "type": "object"
+        },
+        "suggested_patches": {
+          "type": "array"
+        },
+        "checkpoint_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode"
       ]
     },
     "op_forma": {
@@ -4831,6 +5583,27 @@
         "fog": {
           "$ref": "#/$defs/film_fog"
         },
+        "outline": {
+          "$ref": "#/$defs/film_outline"
+        },
+        "aerial_fog": {
+          "$ref": "#/$defs/film_aerial_fog"
+        },
+        "god_rays": {
+          "$ref": "#/$defs/film_god_rays"
+        },
+        "cel_ramp": {
+          "$ref": "#/$defs/npr_cel_ramp"
+        },
+        "ink_wash": {
+          "$ref": "#/$defs/npr_ink_wash"
+        },
+        "rim_light": {
+          "$ref": "#/$defs/npr_rim_light"
+        },
+        "sss_wrap": {
+          "$ref": "#/$defs/npr_sss_wrap"
+        },
         "bloom": {
           "$ref": "#/$defs/film_bloom"
         },
@@ -5239,6 +6012,35 @@
             "distance": {
               "type": "number",
               "exclusiveMinimum": 0
+            },
+            "shot_size": {
+              "$ref": "#/$defs/shot_size"
+            },
+            "subject_actor": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "shoulder_actor": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "shoulder_side": {
+              "enum": ["left", "right"]
+            },
+            "screen_offset": {
+              "type": "array",
+              "items": { "type": "number", "minimum": -1, "maximum": 1 },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "orbit_arc": {
+              "$ref": "#/$defs/camera_orbit_arc"
+            },
+            "dolly_zoom": {
+              "$ref": "#/$defs/camera_dolly_zoom"
+            },
+            "handheld_drift": {
+              "$ref": "#/$defs/camera_handheld_drift"
             }
           },
           "required": [],
@@ -5294,6 +6096,21 @@
               "distance": {
                 "type": "number",
                 "exclusiveMinimum": 0
+              },
+              "shot_size": {
+                "$ref": "#/$defs/shot_size"
+              },
+              "shoulder_side": {
+                "enum": ["left", "right"]
+              },
+              "screen_offset": {
+                "type": "array",
+                "items": { "type": "number", "minimum": -1, "maximum": 1 },
+                "minItems": 2,
+                "maxItems": 2
+              },
+              "orbit": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -5377,7 +6194,18 @@
         "codec": {
           "enum": [
             "mpeg4",
-            "h264"
+            "h264",
+            "h264_nvenc",
+            "h264_mf",
+            "h264_videotoolbox",
+            "libx264"
+          ]
+        },
+        "renderer": {
+          "enum": [
+            "cpu",
+            "gpu",
+            "auto"
           ]
         },
         "format": {
@@ -5954,6 +6782,20 @@
           },
           "minItems": 0
         },
+        "ghost_trail": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/vfx_ghost_trail"
+          },
+          "minItems": 0
+        },
+        "impact_frames": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/vfx_impact_frame"
+          },
+          "minItems": 0
+        },
         "hitstops": {
           "type": "array",
           "items": {
@@ -5975,6 +6817,41 @@
             ]
           },
           "minItems": 0
+        },
+        "time_scale_keys": {
+          "type": "array",
+          "minItems": 0,
+          "items": {
+            "type": "object",
+            "properties": {
+              "t": { "type": "number", "minimum": 0 },
+              "scale": { "type": "number", "minimum": 0, "maximum": 10 },
+              "curve": {
+                "enum": ["linear", "hold", "step", "ease", "ease_in", "ease_out", "ease_in_out", "smoothstep"]
+              }
+            },
+            "required": ["t", "scale"],
+            "additionalProperties": false
+          }
+        },
+        "handheld_drift": { "$ref": "#/$defs/camera_handheld_drift" },
+        "framing_qa": { "type": "boolean" },
+        "weapon_tips": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/weapon_tip_marker" }
+        },
+        "near_clearance": { "type": "number", "minimum": 0, "maximum": 5 },
+        "framing_margin": { "type": "number", "minimum": 0, "maximum": 0.45 },
+        "line_of_action": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "minItems": 2,
+          "maxItems": 2
         }
       },
       "required": [
@@ -6016,6 +6893,12 @@
                 "required": [
                   "light_track_out"
                 ]
+              },
+              {
+                "properties": {
+                  "framing_qa": { "const": true }
+                },
+                "required": ["framing_qa"]
               }
             ]
           },
@@ -6133,6 +7016,46 @@
               "maxItems": 2
             }
           }
+        },
+        "time_warp": {
+          "type": "object",
+          "properties": {
+            "integrated_duration_s": { "type": "number", "minimum": 0 },
+            "min_scale": { "type": "number", "minimum": 0 },
+            "max_scale": { "type": "number", "minimum": 0 }
+          }
+        },
+        "visual_readability": {
+          "$ref": "#/$defs/visual_readability_report"
+        },
+        "vfx_triggers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "source": { "type": "string" },
+              "kind": { "type": "string" },
+              "fired_frames": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        },
+        "framing_qa": {
+          "$ref": "#/$defs/result_framing-qa"
+        },
+        "renderer": {
+          "enum": [
+            "cpu",
+            "gpu"
+          ]
+        },
+        "gpu_device": {
+          "type": "string"
+        },
+        "renderer_fallback": {
+          "type": "string"
         }
       },
       "required": [
@@ -6178,6 +7101,24 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 10
+        },
+        "align_joint_loops": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "crease_angle_deg": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 180
+        },
+        "purify_slivers": {
+          "type": "boolean"
+        },
+        "edge_flip_iters": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20
         },
         "voxel_size": {
           "type": "number",
@@ -6242,6 +7183,34 @@
         },
         "uv_generated": {
           "type": "boolean"
+        },
+        "purify_stats": {
+          "type": "object",
+          "properties": {
+            "edge_flips": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "taubin_iters": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "volume_drift_pct": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "edge_flips",
+            "taubin_iters",
+            "volume_drift_pct"
+          ],
+          "additionalProperties": false
+        },
+        "mesh_health_before": {
+          "$ref": "#/$defs/mesh_health_report"
+        },
+        "mesh_health": {
+          "$ref": "#/$defs/mesh_health_report"
         }
       },
       "required": [
@@ -7029,6 +7998,12 @@
           "minimum": 0,
           "maximum": 2
         },
+        "keypoint_confidence_min": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.15
+        },
         "views2d": {
           "oneOf": [
             {
@@ -7271,6 +8246,15 @@
         "auto_locked_foot_frames": {
           "type": "integer",
           "minimum": 0
+        },
+        "keypoint_anchor_report": {
+          "type": "object"
+        },
+        "checkpoint_id": {
+          "type": "string"
+        },
+        "motion_diff": {
+          "$ref": "#/$defs/motion_diff_report"
         }
       }
     },
@@ -7855,6 +8839,18 @@
         "dado_height": {
           "type": "number",
           "minimum": 0
+        },
+        "cel_ramp": {
+          "$ref": "#/$defs/npr_cel_ramp"
+        },
+        "ink_wash": {
+          "$ref": "#/$defs/npr_ink_wash"
+        },
+        "rim_light": {
+          "$ref": "#/$defs/npr_rim_light"
+        },
+        "sss_wrap": {
+          "$ref": "#/$defs/npr_sss_wrap"
         }
       },
       "required": [
@@ -7990,7 +8986,11 @@
         "codec": {
           "enum": [
             "h264",
-            "mpeg4"
+            "mpeg4",
+            "h264_nvenc",
+            "h264_mf",
+            "h264_videotoolbox",
+            "libx264"
           ]
         },
         "output": {
@@ -8159,6 +9159,9 @@
         "texture": {
           "type": "string",
           "minLength": 1
+        },
+        "trigger": {
+          "$ref": "#/$defs/vfx_trigger"
         }
       },
       "additionalProperties": false,
@@ -8186,6 +9189,8 @@
             "embers",
             "rain",
             "ring",
+            "smoke",
+            "ink_puff",
             "bolt",
             "decal"
           ]
@@ -8345,13 +9350,31 @@
         },
         "spin_deg_s": {
           "type": "number"
+        },
+        "alpha_erosion": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "soft_depth": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 10
+        },
+        "ink_edge": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "trigger": {
+          "$ref": "#/$defs/vfx_trigger"
         }
       },
       "additionalProperties": false,
       "required": [
         "kind"
       ],
-      "oneOf": [
+      "anyOf": [
         {
           "required": [
             "pos"
@@ -8361,19 +9384,524 @@
           "required": [
             "attach"
           ]
+        },
+        {
+          "required": [
+            "trigger"
+          ]
         }
+      ]
+    },
+    "vfx_trigger": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "on_contact",
+            "on_hitstop",
+            "bone_speed_above"
+          ]
+        },
+        "actor": { "type": "integer", "minimum": 0 },
+        "bone": { "type": "string", "minLength": 1 },
+        "bones": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "minItems": 1
+        },
+        "offset": { "$ref": "#/$defs/shot_vector" },
+        "ground": { "type": "number" },
+        "height": { "type": "number", "minimum": 0, "maximum": 5 },
+        "speed": { "type": "number", "minimum": 0, "maximum": 50 },
+        "edge": { "enum": ["enter", "stay"] },
+        "cooldown_s": { "type": "number", "minimum": 0, "maximum": 10 },
+        "index": { "type": "integer", "minimum": 0 },
+        "offset_frames": { "type": "integer", "minimum": -120, "maximum": 120 },
+        "threshold": { "type": "number", "exclusiveMinimum": 0 },
+        "hysteresis": { "type": "number", "minimum": 0.1, "maximum": 1 },
+        "min_frames": { "type": "integer", "minimum": 1, "maximum": 120 }
+      },
+      "required": ["kind"],
+      "additionalProperties": false
+    },
+    "vfx_ghost_trail": {
+      "type": "object",
+      "properties": {
+        "actor": { "type": "integer", "minimum": 0 },
+        "t0": { "type": "number", "minimum": 0 },
+        "t1": { "type": "number", "minimum": 0 },
+        "trigger": { "$ref": "#/$defs/vfx_trigger" },
+        "step_frames": { "type": "integer", "minimum": 1, "maximum": 30 },
+        "count": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "tint": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0, "maximum": 5 },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "end_tint": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0, "maximum": 5 },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "intensity": { "type": "number", "minimum": 0, "maximum": 50 },
+        "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "fade_power": { "type": "number", "minimum": 0.1, "maximum": 6 },
+        "rim_boost": { "type": "number", "minimum": 0, "maximum": 4 },
+        "blend": { "enum": ["alpha", "add"] },
+        "match_meshes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      },
+      "additionalProperties": false
+    },
+    "vfx_impact_frame": {
+      "type": "object",
+      "properties": {
+        "kind": { "enum": ["impact_flash", "shockwave_warp"] },
+        "t0": { "type": "number", "minimum": 0 },
+        "duration_frames": { "type": "integer", "minimum": 1, "maximum": 12 },
+        "trigger": { "$ref": "#/$defs/vfx_trigger" },
+        "mode": { "enum": ["invert", "bw_silhouette", "flash"] },
+        "strength": { "type": "number", "minimum": 0, "maximum": 1 },
+        "threshold": { "type": "number", "minimum": 0, "maximum": 1 },
+        "contrast": { "type": "number", "minimum": 0.5, "maximum": 10 },
+        "tint": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0, "maximum": 2 },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "hero_invert": { "type": "boolean" },
+        "center": {
+          "type": "array",
+          "items": { "type": "number", "minimum": -1, "maximum": 2 },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "pos": { "$ref": "#/$defs/shot_vector" },
+        "attach": {
+          "type": "object",
+          "properties": {
+            "actor": { "type": "integer", "minimum": 0 },
+            "bone": { "type": "string", "minLength": 1 },
+            "offset": { "$ref": "#/$defs/shot_vector" }
+          },
+          "additionalProperties": false
+        },
+        "radius_start": { "type": "number", "minimum": 0, "maximum": 2 },
+        "radius_end": { "type": "number", "minimum": 0.01, "maximum": 3 },
+        "ring_width": { "type": "number", "minimum": 0.01, "maximum": 1 },
+        "ca": { "type": "number", "minimum": 0, "maximum": 4 }
+      },
+      "required": ["kind"],
+      "additionalProperties": false
+    },
+    "visual_readability_report": {
+      "type": "object",
+      "properties": {
+        "status": { "enum": ["ok", "warn"] },
+        "figure_ground_contrast": { "type": "number", "minimum": 0, "maximum": 1 },
+        "min_figure_ground_contrast": { "type": "number", "minimum": 0, "maximum": 1 },
+        "luma_contrast_ratio": { "type": "number", "minimum": 1 },
+        "vfx_occlusion_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "max_vfx_occlusion_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "highlight_clipping_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "max_highlight_clipping_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "hero_pixel_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+        "warnings": { "type": "array", "items": { "type": "string" } },
+        "hints": { "type": "array", "items": { "type": "string" } },
+        "worst_frames": { "type": "array", "items": { "type": "object" } }
+      },
+      "required": [
+        "status",
+        "figure_ground_contrast",
+        "min_figure_ground_contrast",
+        "luma_contrast_ratio",
+        "vfx_occlusion_ratio",
+        "max_vfx_occlusion_ratio",
+        "highlight_clipping_pct",
+        "max_highlight_clipping_pct",
+        "hero_pixel_ratio"
+      ]
+    },
+    "shot_size": {
+      "type": "string",
+      "enum": [
+        "extreme_closeup",
+        "closeup",
+        "medium",
+        "full",
+        "wide",
+        "low_angle_hero",
+        "over_shoulder"
+      ]
+    },
+    "camera_orbit_arc": {
+      "type": "object",
+      "properties": {
+        "yaw_start_deg": { "type": "number" },
+        "yaw_end_deg": { "type": "number" },
+        "pitch_start_deg": { "type": "number" },
+        "pitch_end_deg": { "type": "number" },
+        "pitch_deg": { "type": "number" },
+        "distance": { "type": "number", "exclusiveMinimum": 0 },
+        "start_frame": { "type": "number", "minimum": 0 },
+        "end_frame": { "type": "number", "minimum": 0 },
+        "curve": { "$ref": "#/$defs/curve" }
+      },
+      "additionalProperties": false
+    },
+    "camera_dolly_zoom": {
+      "type": "object",
+      "properties": {
+        "fov_start_deg": { "type": "number", "minimum": 1, "maximum": 178 },
+        "fov_end_deg": { "type": "number", "minimum": 1, "maximum": 178 },
+        "start_frame": { "type": "number", "minimum": 0 },
+        "end_frame": { "type": "number", "minimum": 0 },
+        "curve": { "$ref": "#/$defs/curve" }
+      },
+      "required": ["fov_start_deg", "fov_end_deg"],
+      "additionalProperties": false
+    },
+    "camera_handheld_drift": {
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "properties": {
+            "amplitude": { "type": "number", "minimum": 0, "maximum": 2 },
+            "rot_deg": { "type": "number", "minimum": 0, "maximum": 20 },
+            "frequency_hz": { "type": "number", "exclusiveMinimum": 0, "maximum": 10 },
+            "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "camera_rig": {
+      "type": "object",
+      "properties": {
+        "pos": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+        "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+        "fov_deg": { "type": "number" },
+        "up": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+        "projection": { "enum": ["perspective", "ortho"] },
+        "ortho_scale": { "type": "number", "exclusiveMinimum": 0 },
+        "yaw_deg": { "type": "number" },
+        "pitch_deg": { "type": "number" },
+        "distance": { "type": "number", "exclusiveMinimum": 0 },
+        "shot_size": { "$ref": "#/$defs/shot_size" },
+        "subject_actor": { "type": "integer", "minimum": 0 },
+        "shoulder_actor": { "type": "integer", "minimum": 0 },
+        "shoulder_side": { "enum": ["left", "right"] },
+        "screen_offset": { "type": "array", "items": { "type": "number", "minimum": -1, "maximum": 1 }, "minItems": 2, "maxItems": 2 },
+        "orbit_arc": { "$ref": "#/$defs/camera_orbit_arc" },
+        "dolly_zoom": { "$ref": "#/$defs/camera_dolly_zoom" },
+        "handheld_drift": { "$ref": "#/$defs/camera_handheld_drift" }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "camera_keys_list": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "pos": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+          "target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+          "fov_deg": { "type": "number" },
+          "frame": { "type": "integer", "minimum": 0 },
+          "curve": { "$ref": "#/$defs/curve" },
+          "projection": { "enum": ["perspective", "ortho"] },
+          "ortho_scale": { "type": "number", "exclusiveMinimum": 0 },
+          "yaw_deg": { "type": "number" },
+          "pitch_deg": { "type": "number" },
+          "distance": { "type": "number", "exclusiveMinimum": 0 },
+          "shot_size": { "$ref": "#/$defs/shot_size" },
+          "shoulder_side": { "enum": ["left", "right"] },
+          "screen_offset": { "type": "array", "items": { "type": "number", "minimum": -1, "maximum": 1 }, "minItems": 2, "maxItems": 2 },
+          "orbit": { "type": "boolean" }
+        },
+        "required": ["frame"],
+        "additionalProperties": false
+      }
+    },
+    "weapon_tip_marker": {
+      "type": "object",
+      "properties": {
+        "actor": { "type": "integer", "minimum": 0 },
+        "bone": { "type": "string", "minLength": 1 },
+        "offset": { "$ref": "#/$defs/shot_vector" },
+        "label": { "type": "string", "minLength": 1 }
+      },
+      "required": ["bone"],
+      "additionalProperties": false
+    },
+    "op_framing-qa": {
+      "type": "object",
+      "properties": {
+        "op": { "const": "framing-qa" },
+        "model": { "type": "string" },
+        "actors": {
+          "type": "array",
+          "items": { "type": "object" },
+          "minItems": 1,
+          "maxItems": 16
+        },
+        "clip": { "type": "string" },
+        "beats": { "type": "array", "items": { "type": "object" } },
+        "offset": { "$ref": "#/$defs/shot_vector" },
+        "rot_deg": { "$ref": "#/$defs/shot_vector" },
+        "scale": {
+          "oneOf": [
+            { "type": "number", "exclusiveMinimum": 0 },
+            { "type": "array", "items": { "type": "number", "exclusiveMinimum": 0 }, "minItems": 3, "maxItems": 3 }
+          ]
+        },
+        "fps": { "type": "number" },
+        "frame": { "type": "integer", "minimum": 0 },
+        "start_frame": { "type": "integer", "minimum": 0 },
+        "end_frame": { "type": "integer", "minimum": 0 },
+        "width": { "type": "integer", "minimum": 1, "maximum": 8192 },
+        "height": { "type": "integer", "minimum": 1, "maximum": 8192 },
+        "size": { "type": "integer", "minimum": 1, "maximum": 8192 },
+        "floor": { "type": "boolean" },
+        "floor_y": { "type": "number" },
+        "camera": { "$ref": "#/$defs/camera_rig" },
+        "camera_keys": { "$ref": "#/$defs/camera_keys_list" },
+        "fov_deg": { "type": "number" },
+        "follow_actor": {
+          "oneOf": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "object" }
+          ]
+        },
+        "follow_bone": { "type": "string" },
+        "follow_damping_s": { "type": "number", "minimum": 0 },
+        "shake": { "type": "object" },
+        "handheld_drift": { "$ref": "#/$defs/camera_handheld_drift" },
+        "hitstops": { "$ref": "#/$defs/hitstops" },
+        "time_scale_keys": { "type": "array", "items": { "type": "object" } },
+        "cuts": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "properties": {
+              "frame": { "type": "integer", "minimum": 0 },
+              "start_frame": { "type": "integer", "minimum": 0 },
+              "end_frame": { "type": "integer", "minimum": 0 },
+              "camera": { "$ref": "#/$defs/camera_rig" },
+              "camera_keys": { "$ref": "#/$defs/camera_keys_list" },
+              "fov_deg": { "type": "number" },
+              "handheld_drift": { "$ref": "#/$defs/camera_handheld_drift" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "weapon_tips": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/weapon_tip_marker" }
+        },
+        "near_clearance": { "type": "number", "minimum": 0, "maximum": 5 },
+        "framing_margin": { "type": "number", "minimum": 0, "maximum": 0.45 },
+        "line_of_action": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "camera_out": { "type": "string" },
+        "track_space": { "enum": ["gltf", "unity"] },
+        "output_json": { "type": "string" },
+        "dry_run": { "type": "boolean" },
+        "async": { "type": "boolean" }
+      },
+      "required": ["op"],
+      "anyOf": [{ "required": ["model"] }, { "required": ["actors"] }],
+      "additionalProperties": false
+    },
+    "result_framing-qa": {
+      "type": "object",
+      "properties": {
+        "status": { "enum": ["ok", "warn", "fail"] },
+        "elapsed_ms": { "type": "number", "minimum": 0 },
+        "frames_checked": { "type": "integer", "minimum": 0 },
+        "coverage_pct": {
+          "type": "object",
+          "properties": {
+            "mean": { "type": "number" },
+            "min": { "type": "number" },
+            "max": { "type": "number" }
+          }
+        },
+        "headroom_ratio": {
+          "type": "object",
+          "properties": {
+            "mean": { "type": "number" },
+            "min": { "type": "number" },
+            "max": { "type": "number" }
+          }
+        },
+        "out_of_frame_spans": { "type": "array", "items": { "type": "object" } },
+        "mesh_penetration_spans": { "type": "array", "items": { "type": "object" } },
+        "line_of_action_violations": { "type": "array", "items": { "type": "object" } },
+        "suggested_patches": { "type": "array", "items": { "type": "object" } }
+      },
+      "required": [
+        "status",
+        "elapsed_ms",
+        "frames_checked",
+        "coverage_pct",
+        "headroom_ratio",
+        "out_of_frame_spans",
+        "mesh_penetration_spans",
+        "line_of_action_violations",
+        "suggested_patches"
       ]
     },
     "look_preset": {
       "type": "string",
-      "description": "Declarative render preset expanded into default film/lighting fields (any explicit field overrides preset defaults). studio_pbr: high/studio/aces/shadows/ssao/floor=true/exposure=1.0; cinematic_agx: high/dramatic/agx/ssr=0.55/ssgi=0.45/bloom/vignette/floor=false; night_interior: high/dramatic/agx/ao=1.4/ssr=0.65/ssgi=0.5/bloom/vignette/grain/floor=false + dim ambient & key (shot); daylight_exterior: high/studio/agx/ssgi=0.35/exposure=1.05/bloom + warm sun key (shot); clay_turntable: balanced/clay/studio/aces/ssao/floor=true; preview_fast: fast/ssaa=1/no shadows/no post/tonemap=aces.",
+      "description": "Declarative render preset expanded into default film/lighting fields (any explicit field overrides preset defaults). Includes PBR presets (studio_pbr, cinematic_agx, night_interior, daylight_exterior, clay_turntable, preview_fast) and NPR presets (ink_wash_drama, stylized_cel, dark_fantasy_rim).",
       "enum": [
         "studio_pbr",
         "cinematic_agx",
         "night_interior",
         "daylight_exterior",
         "clay_turntable",
-        "preview_fast"
+        "preview_fast",
+        "ink_wash_drama",
+        "stylized_cel",
+        "dark_fantasy_rim"
+      ]
+    },
+    "npr_cel_ramp": {
+      "oneOf": [
+        { "type": "boolean" },
+        { "type": "integer", "minimum": 2, "maximum": 12 },
+        {
+          "type": "object",
+          "properties": {
+            "bands": { "type": "integer", "minimum": 2, "maximum": 12 },
+            "softness": { "type": "number", "minimum": 0, "maximum": 0.5 },
+            "shadow_tint": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 1 }, "minItems": 3, "maxItems": 3 }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "npr_ink_wash": {
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "properties": {
+            "bands": { "type": "integer", "minimum": 2, "maximum": 12 },
+            "bleed": { "type": "number", "minimum": 0, "maximum": 1 },
+            "paper_warmth": { "type": "number", "minimum": 0, "maximum": 1 }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "npr_rim_light": {
+      "oneOf": [
+        { "type": "boolean" },
+        { "type": "number", "minimum": 0, "maximum": 5 },
+        {
+          "type": "object",
+          "properties": {
+            "strength": { "type": "number", "minimum": 0, "maximum": 5 },
+            "power": { "type": "number", "minimum": 0.5, "maximum": 12 },
+            "color": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 5 }, "minItems": 3, "maxItems": 3 },
+            "backlit": { "type": "number", "minimum": 0, "maximum": 1 }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "npr_sss_wrap": {
+      "oneOf": [
+        { "type": "boolean" },
+        { "type": "number", "minimum": 0, "maximum": 1 },
+        {
+          "type": "object",
+          "properties": {
+            "strength": { "type": "number", "minimum": 0, "maximum": 1 },
+            "color": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 2 }, "minItems": 3, "maxItems": 3 }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "film_outline": {
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "properties": {
+            "mode": { "enum": ["cel", "ink"] },
+            "color": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 255 }, "minItems": 3, "maxItems": 3 },
+            "width_px": { "type": "number", "minimum": 0.25, "maximum": 12 },
+            "depth_threshold": { "type": "number", "minimum": 0.01, "maximum": 5 },
+            "normal_threshold": { "type": "number", "minimum": 0.05, "maximum": 2 },
+            "curvature_strength": { "type": "number", "minimum": 0, "maximum": 3 },
+            "distance_falloff": { "type": "number", "minimum": 0, "maximum": 2 },
+            "light_taper": { "type": "number", "minimum": 0, "maximum": 1 },
+            "dry_brush": { "type": "number", "minimum": 0, "maximum": 1 },
+            "ink_noise": { "type": "number", "minimum": 0, "maximum": 1 },
+            "opacity": { "type": "number", "minimum": 0, "maximum": 1 }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "film_aerial_fog": {
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "properties": {
+            "near_start": { "type": "number", "minimum": 0 },
+            "mid_dist": { "type": "number", "minimum": 0 },
+            "far_end": { "type": "number", "exclusiveMinimum": 0 },
+            "near_color": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 255 }, "minItems": 3, "maxItems": 3 },
+            "mid_color": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 255 }, "minItems": 3, "maxItems": 3 },
+            "far_color": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 255 }, "minItems": 3, "maxItems": 3 },
+            "density": { "type": "number", "minimum": 0, "maximum": 8 },
+            "desaturate_mid": { "type": "number", "minimum": 0, "maximum": 1 },
+            "desaturate_far": { "type": "number", "minimum": 0, "maximum": 1 },
+            "height_falloff": { "type": "number", "minimum": 0, "maximum": 2 }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "film_god_rays": {
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "properties": {
+            "intensity": { "type": "number", "minimum": 0, "maximum": 4 },
+            "decay": { "type": "number", "minimum": 0.75, "maximum": 0.995 },
+            "density": { "type": "number", "minimum": 0.1, "maximum": 2 },
+            "samples": { "type": "integer", "minimum": 8, "maximum": 64 },
+            "threshold": { "type": "number", "minimum": 0, "maximum": 10 },
+            "color": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 255 }, "minItems": 3, "maxItems": 3 },
+            "light_pos": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+          },
+          "additionalProperties": false
+        }
       ]
     },
     "material_preset": {
@@ -8393,6 +9921,232 @@
         "mirror",
         "matte_fabric"
       ]
+    },
+    "mesh_health_report": {
+      "type": "object",
+      "description": "Quantitative mesh topology, triangle quality, BVH self-intersection, and UV health diagnostic report.",
+      "properties": {
+        "triangle_count": { "type": "integer", "minimum": 0 },
+        "vertex_count": { "type": "integer", "minimum": 0 },
+        "non_manifold_edges": { "type": "integer", "minimum": 0 },
+        "non_manifold_vertices": { "type": "integer", "minimum": 0 },
+        "boundary_edges": { "type": "integer", "minimum": 0 },
+        "boundary_loops": { "type": "integer", "minimum": 0 },
+        "watertight": { "type": "boolean" },
+        "signed_volume": { "type": "number" },
+        "self_intersections": { "type": "integer", "minimum": 0 },
+        "degenerate_triangles": { "type": "integer", "minimum": 0 },
+        "min_angle_deg": { "type": "number" },
+        "p05_angle_deg": { "type": "number" },
+        "mean_min_angle_deg": { "type": "number" },
+        "bad_aspect_triangles": { "type": "integer", "minimum": 0 },
+        "bad_aspect_pct": { "type": "number" },
+        "angle_histogram": {
+          "type": "object",
+          "properties": {
+            "lt_5": { "type": "integer", "minimum": 0 },
+            "deg_5_15": { "type": "integer", "minimum": 0 },
+            "deg_15_30": { "type": "integer", "minimum": 0 },
+            "gte_30": { "type": "integer", "minimum": 0 }
+          },
+          "required": ["lt_5", "deg_5_15", "deg_15_30", "gte_30"],
+          "additionalProperties": false
+        },
+        "has_uv": { "type": "boolean" },
+        "uv_l2_stretch": { "type": "number" },
+        "uv_area_stretch": { "type": "number" },
+        "uv_flipped_triangles": { "type": "integer", "minimum": 0 },
+        "uv_degenerate_triangles": { "type": "integer", "minimum": 0 },
+        "uv_overlap_pct": { "type": "number" },
+        "warnings": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "required": [
+        "triangle_count",
+        "vertex_count",
+        "non_manifold_edges",
+        "non_manifold_vertices",
+        "boundary_edges",
+        "boundary_loops",
+        "watertight",
+        "signed_volume",
+        "self_intersections",
+        "degenerate_triangles",
+        "min_angle_deg",
+        "p05_angle_deg",
+        "mean_min_angle_deg",
+        "bad_aspect_triangles",
+        "bad_aspect_pct",
+        "angle_histogram",
+        "has_uv",
+        "uv_l2_stretch",
+        "uv_area_stretch",
+        "uv_flipped_triangles",
+        "uv_degenerate_triangles",
+        "uv_overlap_pct",
+        "warnings"
+      ],
+      "additionalProperties": false
+    },
+    "motion_diff_report": {
+      "type": "object",
+      "description": "Token-efficient character-relative motion delta, kinematics, and physical/anatomical advisory warnings.",
+      "properties": {
+        "summary": { "type": "string" },
+        "basis": {
+          "type": "object",
+          "properties": {
+            "forward": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+            "right": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+            "up": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+          },
+          "required": ["forward", "right", "up"],
+          "additionalProperties": false
+        },
+        "bones": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "bone": { "type": "string" },
+              "peak_f": { "type": "integer", "minimum": 0 },
+              "delta_m": {
+                "type": "object",
+                "properties": {
+                  "fwd": { "type": "number" },
+                  "right": { "type": "number" },
+                  "up": { "type": "number" }
+                },
+                "required": ["fwd", "right", "up"],
+                "additionalProperties": false
+              },
+              "arc_m": { "type": "number" },
+              "peak_vel_mps": { "type": "number" },
+              "peak_vel_f": { "type": "integer", "minimum": 0 },
+              "peak_acc_mps2": { "type": "number" },
+              "jerk_spike": {
+                "type": "object",
+                "properties": {
+                  "f": { "type": "integer", "minimum": 0 },
+                  "mps3": { "type": "number" }
+                },
+                "required": ["f", "mps3"],
+                "additionalProperties": false
+              }
+            },
+            "required": ["bone", "peak_f", "delta_m", "arc_m", "peak_vel_mps", "peak_vel_f", "peak_acc_mps2"],
+            "additionalProperties": false
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
+      },
+      "required": ["summary", "basis", "bones"],
+      "additionalProperties": false
+    },
+    "op_undo": {
+      "type": "object",
+      "description": "Restore skeleton rest pose and animation channels to a prior lightweight zero-mesh-copy checkpoint.",
+      "properties": {
+        "op": { "const": "undo" },
+        "model": { "type": "string" },
+        "steps": { "type": "integer", "minimum": 1, "maximum": 24 },
+        "checkpoint_id": { "type": "string" },
+        "output": { "type": "string" },
+        "in_place": { "type": "boolean" },
+        "dry_run": { "type": "boolean" },
+        "output_json": { "type": "string" },
+        "async": { "type": "boolean" }
+      },
+      "required": ["op", "model"],
+      "anyOf": [
+        { "required": ["output"] },
+        { "required": ["in_place"] }
+      ],
+      "additionalProperties": false
+    },
+    "result_undo": {
+      "type": "object",
+      "properties": {
+        "restored": { "type": "boolean" },
+        "checkpoint_id": { "type": "string" },
+        "steps_reverted": { "type": "integer", "minimum": 1 },
+        "reverted_ops": { "type": "array", "items": { "type": "string" } },
+        "output": { "type": "string" },
+        "clips": { "type": "array", "items": { "type": "string" } },
+        "remaining_checkpoints": { "type": "integer", "minimum": 0 },
+        "snapshot_bytes": { "type": "integer", "minimum": 0 },
+        "elapsed_ms": { "type": "number" },
+        "summary": { "type": "string" }
+      },
+      "required": [
+        "restored",
+        "checkpoint_id",
+        "steps_reverted",
+        "reverted_ops",
+        "output",
+        "clips",
+        "remaining_checkpoints",
+        "snapshot_bytes",
+        "elapsed_ms",
+        "summary"
+      ],
+      "additionalProperties": false
+    },
+    "op_motion-sheet": {
+      "type": "object",
+      "description": "Render an on-demand 2x2 CPU multi-angle motion trajectory, onion-skinning, CoM, and warning diagnostic PNG sheet.",
+      "properties": {
+        "op": { "const": "motion-sheet" },
+        "model": { "type": "string" },
+        "clip": { "type": "string" },
+        "output": { "type": "string" },
+        "size": { "type": "integer", "minimum": 400, "maximum": 1024 },
+        "fps": { "type": "number", "exclusiveMinimum": 0 },
+        "start_frame": { "type": "integer", "minimum": 0 },
+        "end_frame": { "type": "integer", "minimum": 0 },
+        "bones": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 16 },
+        "onion_frames": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 1, "maxItems": 12 },
+        "tick_step": { "type": "integer", "minimum": 1, "maximum": 30 },
+        "floor_y": { "type": "number" },
+        "front": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+        "dry_run": { "type": "boolean" },
+        "output_json": { "type": "string" },
+        "async": { "type": "boolean" }
+      },
+      "required": ["op", "model", "output"],
+      "additionalProperties": false
+    },
+    "result_motion-sheet": {
+      "type": "object",
+      "properties": {
+        "output": { "type": "string" },
+        "width": { "type": "integer", "minimum": 400 },
+        "height": { "type": "integer", "minimum": 400 },
+        "views": { "type": "array", "items": { "type": "string" } },
+        "frames": { "type": "integer", "minimum": 1 },
+        "hero_frame": { "type": "integer", "minimum": 0 },
+        "tracked_bones": { "type": "array", "items": { "type": "string" } },
+        "onion_frames": { "type": "array", "items": { "type": "integer" } },
+        "render_ms": { "type": "number" },
+        "warnings": { "type": "array", "items": { "type": "object" } }
+      },
+      "required": [
+        "output",
+        "width",
+        "height",
+        "views",
+        "frames",
+        "hero_frame",
+        "tracked_bones",
+        "onion_frames",
+        "render_ms"
+      ],
+      "additionalProperties": false
     }
   },
   "x-cli": {
@@ -8454,9 +10208,9 @@
       }
     },
     "describe": "formframe tool describe --json",
-    "call": "formframe <op>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--json] JOB.json|- ; formframe [<op>] --help",
+    "call": "formframe <op>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--json] JOB.json|- ; formframe [<op>] --help",
     "dry_run": "formframe batch --dry-run --json manifest.json",
-    "serve": "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--pin|--no-pin] [--pipe NAME]",
+    "serve": "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]",
     "output": "{result,metrics} or {error,hint,metrics}. Synchronous result schemas are result_<op>. Async submission returns result_queued. Read the completed operation result with job-status or job-wait. Relative paths resolve at the manifest. IDs use #index.",
     "batch": "@id is the previous product; @id.cameras the cameras path; @id.result.field selects receipt JSON. Outputs isolated by action/version.",
     "tracks": "joints maps joint names to [x,y,z] arrays per frame; null means occluded. NPY is little-endian F x J x 3, named by mapping.joint_names.",

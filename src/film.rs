@@ -5,6 +5,45 @@ mod presets;
 mod sky;
 pub use presets::apply_look_preset;
 use sky::Sky;
+pub struct OutlineConfig {
+    pub ink: bool,
+    pub color: [f32; 3],
+    pub width_px: f64,
+    pub depth_threshold: f64,
+    pub normal_threshold: f64,
+    pub curvature_strength: f64,
+    pub distance_falloff: f64,
+    pub light_taper: f64,
+    pub dry_brush: f64,
+    pub ink_noise: f64,
+    pub opacity: f64,
+}
+
+pub struct AerialFogConfig {
+    pub near_start: f64,
+    pub mid_dist: f64,
+    pub far_end: f64,
+    pub near_color: [f32; 3],
+    pub mid_color: [f32; 3],
+    pub far_color: [f32; 3],
+    pub density: f64,
+    pub desaturate_mid: f64,
+    pub desaturate_far: f64,
+    pub height_falloff: f64,
+}
+
+pub struct GodRaysConfig {
+    pub intensity: f64,
+    pub decay: f64,
+    pub density: f64,
+    pub samples: usize,
+    pub threshold: f64,
+    pub color: [f32; 3],
+    pub light_pos: Option<[f64; 2]>,
+}
+
+type SkyHdrCache = std::sync::Mutex<Option<(usize, usize, Vec<[f32; 3]>)>>;
+
 pub struct Film {
     pub ss: usize,
     pub shadow: usize,
@@ -20,10 +59,16 @@ pub struct Film {
     pub transparent: bool,
     pub ssr: Option<f64>,
     pub ssgi: Option<f64>,
+    pub npr: crate::material::NprStyle,
+    pub outline: Option<OutlineConfig>,
+    pub aerial_fog: Option<AerialFogConfig>,
+    pub god_rays: Option<GodRaysConfig>,
     ca: Option<f64>,
     sharpen: Option<f64>,
     gradient: Option<[[u8; 3]; 2]>,
     sky: Option<Sky>,
+    sky_rgb_cache: std::sync::Mutex<Option<(usize, usize, Vec<u8>)>>,
+    sky_hdr_cache: SkyHdrCache,
     background: Option<Image>,
     fog: Option<([u8; 3], f64, f64, f64)>,
     bloom: Option<(f64, f64, usize)>,
@@ -59,6 +104,13 @@ pub fn hdr_options(j: &J) -> bool {
         || !matches!(j["ssr"], J::Null | J::Bool(false))
         || !matches!(j["ssgi"], J::Null | J::Bool(false))
         || !matches!(j["bloom"], J::Null | J::Bool(false))
+        || !matches!(j["outline"], J::Null | J::Bool(false))
+        || !matches!(j["aerial_fog"], J::Null | J::Bool(false))
+        || !matches!(j["god_rays"], J::Null | J::Bool(false))
+        || !matches!(j["cel_ramp"], J::Null | J::Bool(false))
+        || !matches!(j["ink_wash"], J::Null | J::Bool(false))
+        || !matches!(j["rim_light"], J::Null | J::Bool(false))
+        || !matches!(j["sss_wrap"], J::Null | J::Bool(false))
         || j["light_keys"].list().is_ok_and(|keys| {
             keys.iter()
                 .any(|k| k["point_lights"] != J::Null || k["spot_lights"] != J::Null)
@@ -291,6 +343,159 @@ impl Film {
         } else {
             None
         };
+        let npr = crate::material::NprStyle::parse(j)?;
+        let linear = srgb_table();
+        let lin_color = |c: &J, def: [u8; 3]| -> R<[f32; 3]> {
+            let rgb = if *c == J::Null { def } else { color(c)? };
+            Ok(rgb.map(|v| linear[v as usize]))
+        };
+        let outline = match &j["outline"] {
+            J::Null | J::Bool(false) => None,
+            J::Bool(true) => Some(OutlineConfig {
+                ink: false,
+                color: [5, 5, 8].map(|v| linear[v as usize]),
+                width_px: 1.5,
+                depth_threshold: 0.14,
+                normal_threshold: 0.45,
+                curvature_strength: 0.4,
+                distance_falloff: 0.5,
+                light_taper: 0.35,
+                dry_brush: 0.0,
+                ink_noise: 0.0,
+                opacity: 0.92,
+            }),
+            o @ J::Obj(_) => {
+                let ink = match o["mode"].s().unwrap_or("cel") {
+                    "cel" => false,
+                    "ink" => true,
+                    _ => return fail("outline mode must be cel or ink"),
+                };
+                let width_px = o["width_px"].opt_f(if ink { 2.2 } else { 1.5 })?;
+                let depth_threshold = o["depth_threshold"].opt_f(0.14)?;
+                let normal_threshold = o["normal_threshold"].opt_f(0.45)?;
+                let curvature_strength = o["curvature_strength"].opt_f(0.4)?;
+                let distance_falloff = o["distance_falloff"].opt_f(0.5)?;
+                let light_taper = o["light_taper"].opt_f(if ink { 0.5 } else { 0.35 })?;
+                let dry_brush = o["dry_brush"].opt_f(if ink { 0.45 } else { 0.0 })?;
+                let ink_noise = o["ink_noise"].opt_f(if ink { 0.35 } else { 0.0 })?;
+                let opacity = o["opacity"].opt_f(0.92)?;
+                if !(0.25..=12.0).contains(&width_px)
+                    || !(0.01..=5.0).contains(&depth_threshold)
+                    || !(0.05..=2.0).contains(&normal_threshold)
+                    || !(0.0..=3.0).contains(&curvature_strength)
+                    || !(0.0..=2.0).contains(&distance_falloff)
+                    || !(0.0..=1.0).contains(&light_taper)
+                    || !(0.0..=1.0).contains(&dry_brush)
+                    || !(0.0..=1.0).contains(&ink_noise)
+                    || !(0.0..=1.0).contains(&opacity)
+                {
+                    return fail("outline parameter out of documented range");
+                }
+                Some(OutlineConfig {
+                    ink,
+                    color: lin_color(&o["color"], [6, 6, 8])?,
+                    width_px,
+                    depth_threshold,
+                    normal_threshold,
+                    curvature_strength,
+                    distance_falloff,
+                    light_taper,
+                    dry_brush,
+                    ink_noise,
+                    opacity,
+                })
+            }
+            _ => return fail("invalid outline value"),
+        };
+        let aerial_fog = match &j["aerial_fog"] {
+            J::Null | J::Bool(false) => None,
+            J::Bool(true) => Some(AerialFogConfig {
+                near_start: 4.0,
+                mid_dist: 18.0,
+                far_end: 65.0,
+                near_color: [245, 226, 200].map(|v| linear[v as usize]),
+                mid_color: [165, 185, 210].map(|v| linear[v as usize]),
+                far_color: [120, 148, 195].map(|v| linear[v as usize]),
+                density: 1.4,
+                desaturate_mid: 0.25,
+                desaturate_far: 0.65,
+                height_falloff: 0.0,
+            }),
+            a @ J::Obj(_) => {
+                let near_start = a["near_start"].opt_f(4.0)?;
+                let mid_dist = a["mid_dist"].opt_f(18.0)?;
+                let far_end = a["far_end"].opt_f(65.0)?;
+                let density = a["density"].opt_f(1.4)?;
+                let desaturate_mid = a["desaturate_mid"].opt_f(0.25)?;
+                let desaturate_far = a["desaturate_far"].opt_f(0.65)?;
+                let height_falloff = a["height_falloff"].opt_f(0.0)?;
+                if near_start < 0.0
+                    || mid_dist <= near_start
+                    || far_end <= mid_dist
+                    || !(0.0..=8.0).contains(&density)
+                    || !(0.0..=1.0).contains(&desaturate_mid)
+                    || !(0.0..=1.0).contains(&desaturate_far)
+                    || !(0.0..=2.0).contains(&height_falloff)
+                {
+                    return fail("invalid aerial_fog distances or density");
+                }
+                Some(AerialFogConfig {
+                    near_start,
+                    mid_dist,
+                    far_end,
+                    near_color: lin_color(&a["near_color"], [245, 226, 200])?,
+                    mid_color: lin_color(&a["mid_color"], [165, 185, 210])?,
+                    far_color: lin_color(&a["far_color"], [120, 148, 195])?,
+                    density,
+                    desaturate_mid,
+                    desaturate_far,
+                    height_falloff,
+                })
+            }
+            _ => return fail("invalid aerial_fog value"),
+        };
+        let god_rays = match &j["god_rays"] {
+            J::Null | J::Bool(false) => None,
+            J::Bool(true) => Some(GodRaysConfig {
+                intensity: 0.45,
+                decay: 0.94,
+                density: 0.85,
+                samples: 32,
+                threshold: 0.4,
+                color: [255, 232, 195].map(|v| linear[v as usize]),
+                light_pos: None,
+            }),
+            g @ J::Obj(_) => {
+                let intensity = g["intensity"].opt_f(0.45)?;
+                let decay = g["decay"].opt_f(0.94)?;
+                let density = g["density"].opt_f(0.85)?;
+                let samples = g["samples"].opt_u(32)?;
+                let threshold = g["threshold"].opt_f(0.4)?;
+                let light_pos = if g["light_pos"] == J::Null {
+                    None
+                } else {
+                    Some(g["light_pos"].numbers::<2>()?)
+                };
+                if !(0.0..=4.0).contains(&intensity)
+                    || !(0.75..=0.995).contains(&decay)
+                    || !(0.1..=2.0).contains(&density)
+                    || !(8..=64).contains(&samples)
+                    || !(0.0..=10.0).contains(&threshold)
+                {
+                    return fail("invalid god_rays parameter");
+                }
+                Some(GodRaysConfig {
+                    intensity,
+                    decay,
+                    density,
+                    samples,
+                    threshold,
+                    color: lin_color(&g["color"], [255, 232, 195])?,
+                    light_pos,
+                })
+            }
+            _ => return fail("invalid god_rays value"),
+        };
         Ok(Self {
             ss,
             shadow: if shadows {
@@ -313,10 +518,16 @@ impl Film {
             transparent,
             ssr,
             ssgi,
+            npr,
+            outline,
+            aerial_fog,
+            god_rays,
             ca,
             sharpen,
             gradient,
             sky,
+            sky_rgb_cache: std::sync::Mutex::new(None),
+            sky_hdr_cache: std::sync::Mutex::new(None),
             background,
             fog,
             bloom,
@@ -328,11 +539,12 @@ impl Film {
     }
     pub fn working_bytes(&self, w: usize, h: usize, passes: &[String]) -> usize {
         let has_rgb = passes.iter().any(|p| p == "rgb");
-        let has_n = self.ao || self.ssr.is_some() || self.ssgi.is_some();
+        let has_n = self.ao || self.ssr.is_some() || self.ssgi.is_some() || self.outline.is_some();
         let mut channels = 4
             + 3 * usize::from(has_n)
             + 2 * usize::from(self.ssr.is_some())
-            + 3 * usize::from(self.ssgi.is_some());
+            + 3 * usize::from(self.ssgi.is_some())
+            + 2 * usize::from(self.outline.is_some());
         for p in passes {
             channels += match p.as_str() {
                 "rgb" if self.pbr => 12,
@@ -344,8 +556,9 @@ impl Film {
         let post = 7
             + 3 * passes.len()
             + if has_rgb {
-                12 + 12 * usize::from(self.dof.is_some() || self.bloom.is_some())
-                    + 12 * usize::from(self.occludes())
+                14 + 12 * usize::from(self.dof.is_some() || self.bloom.is_some())
+                    + 12 * usize::from(self.occludes() || self.outline.is_some())
+                    + usize::from(self.god_rays.is_some())
             } else {
                 0
             };
@@ -354,6 +567,47 @@ impl Film {
     }
     pub fn occludes(&self) -> bool {
         self.ao || self.contact
+    }
+    pub(crate) fn ao_strength(&self) -> f64 {
+        self.ao_strength
+    }
+    pub(crate) fn contact(&self) -> bool {
+        self.contact
+    }
+    pub(crate) fn agx(&self) -> bool {
+        self.agx
+    }
+    pub(crate) fn ca(&self) -> Option<f64> {
+        self.ca
+    }
+    pub(crate) fn sharpen(&self) -> Option<f64> {
+        self.sharpen
+    }
+    pub(crate) fn fog(&self) -> Option<([u8; 3], f64, f64, f64)> {
+        self.fog
+    }
+    pub(crate) fn bloom(&self) -> Option<(f64, f64, usize)> {
+        self.bloom
+    }
+    pub(crate) fn dof(&self) -> Option<(Option<f64>, f64)> {
+        self.dof
+    }
+    pub(crate) fn balance(&self) -> Option<[[f32; 3]; 3]> {
+        self.balance
+    }
+    pub(crate) fn vignette(&self) -> Option<[f32; 3]> {
+        self.vignette
+    }
+    pub(crate) fn grain(&self) -> Option<[f32; 2]> {
+        self.grain
+    }
+    pub fn backdrop_near_white(&self) -> bool {
+        self.sky.is_none()
+            && self.background.is_none()
+            && !self.transparent
+            && self
+                .gradient
+                .is_some_and(|[a, b]| a.iter().all(|&c| c >= 245) && b.iter().all(|&c| c >= 245))
     }
     fn tone_color(&self, rgb: [f32; 3]) -> [f32; 3] {
         if !self.tone {
@@ -368,39 +622,87 @@ impl Film {
         })
     }
 
-    fn background_rows(&self, w: usize, h: usize, mut put: impl FnMut(usize, [u8; 3])) {
+    fn cached_sky_rgb(&self, sky: Sky, w: usize, h: usize) -> Vec<u8> {
+        let mut guard = self.sky_rgb_cache.lock().unwrap();
+        if let Some((cw, ch, data)) = guard.as_ref()
+            && *cw == w
+            && *ch == h
+        {
+            return data.clone();
+        }
+        let rgb = sky.render_rgb(self.gradient.unwrap_or([[42, 48, 57]; 2]), w, h);
+        *guard = Some((w, h, rgb.clone()));
+        rgb
+    }
+
+    pub fn backdrop(&self, img: &mut Image) {
         if let Some(sky) = self.sky {
-            sky.render_rows(self.gradient.unwrap_or([[42, 48, 57]; 2]), w, h, put);
+            let rgb = self.cached_sky_rgb(sky, img.w, img.h);
+            img.rgb.copy_from_slice(&rgb);
             return;
         }
+        let (w, h) = (img.w, img.h);
         for y in 0..h {
             if let Some(b) = &self.background {
                 let row = &b.rgb[y * b.h / h * b.w * 3..];
                 for x in 0..w {
                     let k = x * b.w / w * 3;
-                    put(y * w + x, [row[k], row[k + 1], row[k + 2]]);
+                    let i = 3 * (y * w + x);
+                    img.rgb[i..i + 3].copy_from_slice(&[row[k], row[k + 1], row[k + 2]]);
+                }
+            } else {
+                let [a, b] = self.gradient.unwrap_or([[42, 48, 57]; 2]);
+                let t = y as f64 / (h - 1).max(1) as f64;
+                let color: [u8; 3] = std::array::from_fn(|k| {
+                    (a[k] as f64 * (1. - t) + b[k] as f64 * t).round() as u8
+                });
+                for x in 0..w {
+                    let i = 3 * (y * w + x);
+                    img.rgb[i..i + 3].copy_from_slice(&color);
+                }
+            }
+        }
+    }
+    pub fn hdr_backdrop(&self, w: usize, h: usize) -> Vec<[f32; 3]> {
+        let linear = srgb_table();
+        if let Some(sky) = self.sky {
+            let mut guard = self.sky_hdr_cache.lock().unwrap();
+            if let Some((cw, ch, data)) = guard.as_ref()
+                && *cw == w
+                && *ch == h
+            {
+                return data.clone();
+            }
+            let rgb = self.cached_sky_rgb(sky, w, h);
+            let mut hdr = vec![[0.; 3]; w * h];
+            crate::parallel::rows(&mut hdr, w, |y, row| {
+                let src = &rgb[y * w * 3..(y + 1) * w * 3];
+                for (dst, c) in row.iter_mut().zip(src.as_chunks::<3>().0) {
+                    *dst = c.map(|v| linear[v as usize]);
+                }
+            });
+            *guard = Some((w, h, hdr.clone()));
+            return hdr;
+        }
+        let mut hdr = vec![[0.; 3]; w * h];
+        for y in 0..h {
+            if let Some(b) = &self.background {
+                let row = &b.rgb[y * b.h / h * b.w * 3..];
+                for x in 0..w {
+                    let k = x * b.w / w * 3;
+                    hdr[y * w + x] = [row[k], row[k + 1], row[k + 2]].map(|v| linear[v as usize]);
                 }
             } else {
                 let [a, b] = self.gradient.unwrap_or([[42, 48, 57]; 2]);
                 let t = y as f64 / (h - 1).max(1) as f64;
                 let color = std::array::from_fn(|k| {
-                    (a[k] as f64 * (1. - t) + b[k] as f64 * t).round() as u8
+                    linear[(a[k] as f64 * (1. - t) + b[k] as f64 * t).round() as usize]
                 });
                 for x in 0..w {
-                    put(y * w + x, color);
+                    hdr[y * w + x] = color;
                 }
             }
         }
-    }
-    pub fn backdrop(&self, img: &mut Image) {
-        self.background_rows(img.w, img.h, |i, c| {
-            img.rgb[3 * i..3 * i + 3].copy_from_slice(&c)
-        });
-    }
-    pub fn hdr_backdrop(&self, w: usize, h: usize) -> Vec<[f32; 3]> {
-        let mut hdr = vec![[0.; 3]; w * h];
-        let linear = srgb_table();
-        self.background_rows(w, h, |i, c| hdr[i] = c.map(|v| linear[v as usize]));
         hdr
     }
     pub fn environment_colors(&self) -> Option<[V; 2]> {
@@ -425,247 +727,318 @@ impl Film {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn post(
         &self,
         img: &mut Image,
         hdr: &mut Vec<[f32; 3]>,
         z: &[f32],
         normals: &[[i8; 3]],
+        mask_id: &[u16],
         emission: &[[f32; 3]],
         view: FilmView,
     ) {
         let (w, h) = (img.w, img.h);
-        if hdr.is_empty() {
-            if !self.ao && self.fog.is_none() && self.bloom.is_none() && self.dof.is_none() {
-                return;
+        let need_hdr = !hdr.is_empty()
+            || self.ao
+            || self.fog.is_some()
+            || self.aerial_fog.is_some()
+            || self.outline.is_some()
+            || self.bloom.is_some()
+            || self.dof.is_some();
+        if need_hdr {
+            if hdr.is_empty() {
+                let linear = srgb_table();
+                *hdr = img
+                    .rgb
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|c| [c[0], c[1], c[2]].map(|v| linear[v as usize]))
+                    .collect();
             }
-            let linear = srgb_table();
-            *hdr = img
-                .rgb
-                .chunks_exact(3)
-                .map(|c| [c[0], c[1], c[2]].map(|v| linear[v as usize]))
-                .collect();
-        }
-        let fog = self
-            .fog
-            .map(|(c, a, b, density)| (c.map(|v| srgb_table()[v as usize]), a, b, density));
-        if self.ao || self.contact || fog.is_some() {
-            crate::parallel::rows(hdr, w, |y, row| {
-                for (x, color) in row.iter_mut().enumerate() {
-                    let i = y * w + x;
-                    if z[i] <= 0. {
-                        continue;
+            let fog = self
+                .fog
+                .map(|(c, a, b, density)| (c.map(|v| srgb_table()[v as usize]), a, b, density));
+            if self.ao || self.contact || fog.is_some() || self.aerial_fog.is_some() {
+                crate::parallel::rows(hdr, w, |y, row| {
+                    for (x, color) in row.iter_mut().enumerate() {
+                        let i = y * w + x;
+                        if z[i] <= 0. {
+                            continue;
+                        }
+                        let d = 1. / z[i] as f64;
+                        let mut visibility = 1.;
+                        if self.ao && self.ao_strength > 0. {
+                            let n = normals[i].map(|v| v as f64 / 127.);
+                            let unit = if view.ortho {
+                                1. / view.focal
+                            } else {
+                                d / view.focal
+                            };
+                            if (self.ao_strength - 1.).abs() < 1e-6 {
+                                let radius = (w.min(h) as f64 * 0.013).clamp(2., 16.);
+                                for (dx, dy) in [
+                                    (1., 0.),
+                                    (-0.75, 0.65),
+                                    (0.1, -0.92),
+                                    (0.46, 0.61),
+                                    (-0.56, -0.32),
+                                    (0.4, -0.24),
+                                    (-0.15, 0.32),
+                                    (-0.17, -0.12),
+                                ] {
+                                    let dx = (radius * dx).round() as isize;
+                                    let dy = (radius * dy).round() as isize;
+                                    let (xx, yy) = (x as isize + dx, y as isize + dy);
+                                    if xx < 0 || yy < 0 || xx >= w as isize || yy >= h as isize {
+                                        continue;
+                                    }
+                                    let iz = z[yy as usize * w + xx as usize];
+                                    if iz <= 0. {
+                                        continue;
+                                    }
+                                    let dz = (d - 1. / iz as f64) / unit;
+                                    let length = (dx.pow(2) as f64 + dy.pow(2) as f64 + dz * dz)
+                                        .sqrt()
+                                        .max(0.01);
+                                    let facing =
+                                        (n[0] * dx as f64 - n[1] * dy as f64 + n[2] * dz) / length;
+                                    visibility -= 0.085
+                                        * (facing - 0.12).max(0.)
+                                        * (1. - length / (radius * 4.)).max(0.);
+                                }
+                            } else {
+                                let ign = (52.9829189_f64
+                                    * (0.06711056 * x as f64 + 0.00583715 * y as f64).fract())
+                                .fract();
+                                let (sin_a, cos_a) = (ign * std::f64::consts::TAU).sin_cos();
+                                let r_near = (w.min(h) as f64 * 0.008).clamp(2., 10.);
+                                let r_far = (w.min(h) as f64 * 0.026).clamp(5., 34.);
+                                let taps = [
+                                    (r_near, 1., 0.),
+                                    (r_near, -0.5, 0.866),
+                                    (r_near, -0.5, -0.866),
+                                    (r_near, 0.35, 0.62),
+                                    (r_near, -0.68, -0.18),
+                                    (r_near, 0.22, -0.71),
+                                    (r_far, 0.92, 0.38),
+                                    (r_far, -0.78, 0.62),
+                                    (r_far, 0.14, -0.98),
+                                    (r_far, -0.45, -0.89),
+                                    (r_far, 0.64, -0.55),
+                                    (r_far, -0.95, -0.12),
+                                ];
+                                for (radius, ox, oy) in taps {
+                                    let rx = ox * cos_a - oy * sin_a;
+                                    let ry = ox * sin_a + oy * cos_a;
+                                    let dx = (radius * rx).round() as isize;
+                                    let dy = (radius * ry).round() as isize;
+                                    if dx == 0 && dy == 0 {
+                                        continue;
+                                    }
+                                    let (xx, yy) = (x as isize + dx, y as isize + dy);
+                                    if xx < 0 || yy < 0 || xx >= w as isize || yy >= h as isize {
+                                        continue;
+                                    }
+                                    let iz = z[yy as usize * w + xx as usize];
+                                    if iz <= 0. {
+                                        continue;
+                                    }
+                                    let dz = (d - 1. / iz as f64) / unit;
+                                    let length = (dx.pow(2) as f64 + dy.pow(2) as f64 + dz * dz)
+                                        .sqrt()
+                                        .max(0.01);
+                                    let facing =
+                                        (n[0] * dx as f64 - n[1] * dy as f64 + n[2] * dz) / length;
+                                    visibility -= 0.055
+                                        * self.ao_strength
+                                        * (facing - 0.10).max(0.)
+                                        * (1. - length / (radius * 4.)).max(0.);
+                                }
+                                visibility = visibility.clamp(0.14, 1.);
+                            }
+                        }
+                        if self.contact && contact_hit(z, w, h, x, y, d, &view) {
+                            visibility *= 0.72;
+                        }
+                        let (fog_rgb, t) = fog.map_or(([0.; 3], 0.), |(c, a, b, density)| {
+                            let u = ((d - a) / (b - a)).clamp(0., 1.);
+                            let f = if density > 0. {
+                                (1. - (-u * density).exp()) / (1. - (-density).exp())
+                            } else {
+                                u
+                            };
+                            (c, f as f32)
+                        });
+                        let e = emission.get(i).copied().unwrap_or([0.; 3]);
+                        for k in 0..3 {
+                            color[k] = ((color[k] - e[k]).max(0.) * visibility as f32 + e[k])
+                                * (1. - t)
+                                + fog_rgb[k] * t;
+                        }
+                        if let Some(af) = &self.aerial_fog {
+                            let u =
+                                ((d - af.near_start) / (af.far_end - af.near_start)).clamp(0., 1.);
+                            if u > 0. {
+                                let optical = if af.density > 0. {
+                                    (1. - (-u * af.density).exp()) / (1. - (-af.density).exp())
+                                } else {
+                                    u
+                                };
+                                let mid_u = ((af.mid_dist - af.near_start)
+                                    / (af.far_end - af.near_start))
+                                    .clamp(0.01, 0.99);
+                                let (af_rgb, desat): ([f32; 3], f64) = if u <= mid_u {
+                                    let k = (u / mid_u).clamp(0., 1.);
+                                    (
+                                        std::array::from_fn(|c| {
+                                            af.near_color[c]
+                                                + (af.mid_color[c] - af.near_color[c]) * k as f32
+                                        }),
+                                        af.desaturate_mid * k,
+                                    )
+                                } else {
+                                    let k = ((u - mid_u) / (1.0 - mid_u)).clamp(0., 1.);
+                                    (
+                                        std::array::from_fn(|c| {
+                                            af.mid_color[c]
+                                                + (af.far_color[c] - af.mid_color[c]) * k as f32
+                                        }),
+                                        af.desaturate_mid
+                                            + (af.desaturate_far - af.desaturate_mid) * k,
+                                    )
+                                };
+                                let h_mod = if af.height_falloff > 0. {
+                                    let ny = ((h as f64 - 1.0 - y as f64) / h.max(1) as f64)
+                                        .clamp(0., 1.);
+                                    (-ny * af.height_falloff).exp()
+                                } else {
+                                    1.0
+                                };
+                                let ft = (optical * h_mod).clamp(0., 1.) as f32;
+                                let luma =
+                                    0.2126 * color[0] + 0.7152 * color[1] + 0.0722 * color[2];
+                                let ds = (desat * optical).clamp(0., 1.) as f32;
+                                for c in 0..3 {
+                                    let base_c = color[c] + (luma - color[c]) * ds;
+                                    color[c] = (base_c - e[c]).max(0.) * (1. - ft)
+                                        + e[c] * (1. - ft * 0.5)
+                                        + af_rgb[c] * ft;
+                                }
+                            }
+                        }
                     }
-                    let d = 1. / z[i] as f64;
-                    let mut visibility = 1.;
-                    if self.ao && self.ao_strength > 0. {
-                        let n = normals[i].map(|v| v as f64 / 127.);
-                        let unit = if view.ortho {
-                            1. / view.focal
-                        } else {
-                            d / view.focal
-                        };
-                        if (self.ao_strength - 1.).abs() < 1e-6 {
-                            let radius = (w.min(h) as f64 * 0.013).clamp(2., 16.);
-                            for (dx, dy) in [
-                                (1., 0.),
-                                (-0.75, 0.65),
-                                (0.1, -0.92),
-                                (0.46, 0.61),
-                                (-0.56, -0.32),
-                                (0.4, -0.24),
-                                (-0.15, 0.32),
-                                (-0.17, -0.12),
-                            ] {
-                                let dx = (radius * dx).round() as isize;
-                                let dy = (radius * dy).round() as isize;
-                                let (xx, yy) = (x as isize + dx, y as isize + dy);
+                });
+            }
+            if let Some(ol) = &self.outline {
+                apply_outline(hdr, z, normals, mask_id, w, h, &view, ol);
+            }
+            if let Some((f, aperture)) = self.dof {
+                let src = hdr.clone();
+                let focus = f.unwrap_or(view.focus);
+                crate::parallel::rows(hdr, w, |y, row| {
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        let i = y * w + x;
+                        let r = ((1. - focus * z[i] as f64).abs() * aperture)
+                            .min(12.)
+                            .round() as isize;
+                        if r < 1 {
+                            continue;
+                        }
+                        let mut sum = [0.; 3];
+                        let mut count = 0;
+                        for dy in -1..=1 {
+                            for dx in -1..=1 {
+                                let xx = x as isize + dx * r;
+                                let yy = y as isize + dy * r;
                                 if xx < 0 || yy < 0 || xx >= w as isize || yy >= h as isize {
                                     continue;
                                 }
-                                let iz = z[yy as usize * w + xx as usize];
-                                if iz <= 0. {
+                                let j = yy as usize * w + xx as usize;
+                                if z[j] > z[i] * 1.1 + 0.0001 {
                                     continue;
                                 }
-                                let dz = (d - 1. / iz as f64) / unit;
-                                let length = (dx.pow(2) as f64 + dy.pow(2) as f64 + dz * dz)
-                                    .sqrt()
-                                    .max(0.01);
-                                let facing =
-                                    (n[0] * dx as f64 - n[1] * dy as f64 + n[2] * dz) / length;
-                                visibility -= 0.085
-                                    * (facing - 0.12).max(0.)
-                                    * (1. - length / (radius * 4.)).max(0.);
+                                count += 1;
+                                for k in 0..3 {
+                                    sum[k] += src[j][k];
+                                }
                             }
-                        } else {
-                            let ign = (52.9829189_f64
-                                * (0.06711056 * x as f64 + 0.00583715 * y as f64).fract())
-                            .fract();
-                            let (sin_a, cos_a) = (ign * std::f64::consts::TAU).sin_cos();
-                            let r_near = (w.min(h) as f64 * 0.008).clamp(2., 10.);
-                            let r_far = (w.min(h) as f64 * 0.026).clamp(5., 34.);
-                            let taps = [
-                                (r_near, 1., 0.),
-                                (r_near, -0.5, 0.866),
-                                (r_near, -0.5, -0.866),
-                                (r_near, 0.35, 0.62),
-                                (r_near, -0.68, -0.18),
-                                (r_near, 0.22, -0.71),
-                                (r_far, 0.92, 0.38),
-                                (r_far, -0.78, 0.62),
-                                (r_far, 0.14, -0.98),
-                                (r_far, -0.45, -0.89),
-                                (r_far, 0.64, -0.55),
-                                (r_far, -0.95, -0.12),
-                            ];
-                            for (radius, ox, oy) in taps {
-                                let rx = ox * cos_a - oy * sin_a;
-                                let ry = ox * sin_a + oy * cos_a;
-                                let dx = (radius * rx).round() as isize;
-                                let dy = (radius * ry).round() as isize;
-                                if dx == 0 && dy == 0 {
-                                    continue;
-                                }
-                                let (xx, yy) = (x as isize + dx, y as isize + dy);
-                                if xx < 0 || yy < 0 || xx >= w as isize || yy >= h as isize {
-                                    continue;
-                                }
-                                let iz = z[yy as usize * w + xx as usize];
-                                if iz <= 0. {
-                                    continue;
-                                }
-                                let dz = (d - 1. / iz as f64) / unit;
-                                let length = (dx.pow(2) as f64 + dy.pow(2) as f64 + dz * dz)
-                                    .sqrt()
-                                    .max(0.01);
-                                let facing =
-                                    (n[0] * dx as f64 - n[1] * dy as f64 + n[2] * dz) / length;
-                                visibility -= 0.055
-                                    * self.ao_strength
-                                    * (facing - 0.10).max(0.)
-                                    * (1. - length / (radius * 4.)).max(0.);
-                            }
-                            visibility = visibility.clamp(0.14, 1.);
+                        }
+                        *pixel = sum.map(|c| c / count as f32);
+                    }
+                });
+            }
+            if self.pbr && (view.exposure - 1.0).abs() > 1e-9 {
+                let exp = view.exposure as f32;
+                crate::parallel::rows(hdr, w, |y, row| {
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        if z[y * w + x] > 0. {
+                            *pixel = pixel.map(|v| v * exp);
                         }
                     }
-                    if self.contact && contact_hit(z, w, h, x, y, d, &view) {
-                        visibility *= 0.72;
-                    }
-                    let (fog_rgb, t) = fog.map_or(([0.; 3], 0.), |(c, a, b, density)| {
-                        let u = ((d - a) / (b - a)).clamp(0., 1.);
-                        let f = if density > 0. {
-                            (1. - (-u * density).exp()) / (1. - (-density).exp())
+                });
+            }
+            if let Some((threshold, intensity, radius)) = self.bloom
+                && intensity > 0.
+            {
+                bloom(
+                    hdr,
+                    w,
+                    h,
+                    threshold as f32,
+                    intensity as f32,
+                    radius,
+                    |i, halo| {
+                        if z[i] > 0. {
+                            halo
                         } else {
-                            u
-                        };
-                        (c, f as f32)
-                    });
-                    let e = emission.get(i).copied().unwrap_or([0.; 3]);
-                    for k in 0..3 {
-                        color[k] = ((color[k] - e[k]).max(0.) * visibility as f32 + e[k])
-                            * (1. - t)
-                            + fog_rgb[k] * t;
-                    }
-                }
-            });
-        }
-        if let Some((f, aperture)) = self.dof {
-            let src = hdr.clone();
-            let focus = f.unwrap_or(view.focus);
-            crate::parallel::rows(hdr, w, |y, row| {
-                for (x, pixel) in row.iter_mut().enumerate() {
+                            self.tone_color(halo)
+                        }
+                    },
+                );
+            }
+            img.rgb.resize(w * h * 3, 0);
+            crate::parallel::rows(&mut img.rgb, w * 3, |y, row| {
+                for (x, dst) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     let i = y * w + x;
-                    let r = ((1. - focus * z[i] as f64).abs() * aperture)
-                        .min(12.)
-                        .round() as isize;
-                    if r < 1 {
-                        continue;
-                    }
-                    let mut sum = [0.; 3];
-                    let mut count = 0;
-                    for dy in -1..=1 {
-                        for dx in -1..=1 {
-                            let xx = x as isize + dx * r;
-                            let yy = y as isize + dy * r;
-                            if xx < 0 || yy < 0 || xx >= w as isize || yy >= h as isize {
-                                continue;
-                            }
-                            let j = yy as usize * w + xx as usize;
-                            if z[j] > z[i] * 1.1 + 0.0001 {
-                                continue;
-                            }
-                            count += 1;
-                            for k in 0..3 {
-                                sum[k] += src[j][k];
-                            }
-                        }
-                    }
-                    *pixel = sum.map(|c| c / count as f32);
-                }
-            });
-        }
-        if let Some((threshold, intensity, radius)) = self.bloom
-            && intensity > 0.
-        {
-            bloom(
-                hdr,
-                w,
-                h,
-                threshold as f32,
-                intensity as f32,
-                radius,
-                |i, halo| {
+                    let mut c = hdr[i];
+                    // Backplates are already display-referred and their supplied RGB must round-trip.
                     if z[i] > 0. {
-                        halo
-                    } else {
-                        self.tone_color(halo).map(|c| c * view.exposure as f32)
+                        c = self.tone_color(c);
                     }
-                },
-            );
+                    if let Some([lift, gamma, gain]) = self.balance {
+                        for k in 0..3 {
+                            c[k] = (c[k] + (lift[k] - 1.) * (1. - c[k]))
+                                .max(0.)
+                                .powf(1. / gamma[k])
+                                * gain[k];
+                        }
+                    }
+                    if let Some([strength, radius, softness]) = self.vignette {
+                        let dx = (2. * (x as f32 + 0.5) / w as f32) - 1.;
+                        let dy = (2. * (y as f32 + 0.5) / h as f32) - 1.;
+                        let t = ((0.5 * (dx * dx + dy * dy)).sqrt() - radius) / softness;
+                        let t = t.clamp(0., 1.);
+                        c = c.map(|v| v * (1. - strength * t * t * (3. - 2. * t)));
+                    }
+                    if let Some([strength, size]) = self.grain {
+                        let mut h = (x as f32 / size) as u32
+                            ^ ((y as f32 / size) as u32).wrapping_mul(0x85ebca6b)
+                            ^ (view.frame as u32).wrapping_mul(0xc2b2ae35);
+                        h ^= h >> 16;
+                        h = h.wrapping_mul(0x7feb352d);
+                        h ^= h >> 15;
+                        h = h.wrapping_mul(0x846ca68b);
+                        h ^= h >> 16;
+                        let noise = (h as f32 / u32::MAX as f32 - 0.5) * strength;
+                        c = c.map(|v| v + noise * v.max(0.).sqrt());
+                    }
+                    dst.copy_from_slice(&c.map(|v| crate::material::display(v as f64, false)));
+                }
+            });
+            *hdr = Vec::new();
         }
-        img.rgb.resize(w * h * 3, 0);
-        crate::parallel::rows(&mut img.rgb, w * 3, |y, row| {
-            for (x, dst) in row.chunks_exact_mut(3).enumerate() {
-                let i = y * w + x;
-                let mut c = hdr[i];
-                // Backplates are already display-referred and their supplied RGB must round-trip.
-                if z[i] > 0. {
-                    c = self.tone_color(c);
-                }
-                if self.pbr && z[i] > 0. {
-                    c = c.map(|v| v * view.exposure as f32);
-                }
-                if let Some([lift, gamma, gain]) = self.balance {
-                    for k in 0..3 {
-                        c[k] = (c[k] + (lift[k] - 1.) * (1. - c[k]))
-                            .max(0.)
-                            .powf(1. / gamma[k])
-                            * gain[k];
-                    }
-                }
-                if let Some([strength, radius, softness]) = self.vignette {
-                    let dx = (2. * (x as f32 + 0.5) / w as f32) - 1.;
-                    let dy = (2. * (y as f32 + 0.5) / h as f32) - 1.;
-                    let t = ((0.5 * (dx * dx + dy * dy)).sqrt() - radius) / softness;
-                    let t = t.clamp(0., 1.);
-                    c = c.map(|v| v * (1. - strength * t * t * (3. - 2. * t)));
-                }
-                if let Some([strength, size]) = self.grain {
-                    let mut h = (x as f32 / size) as u32
-                        ^ ((y as f32 / size) as u32).wrapping_mul(0x85ebca6b)
-                        ^ (view.frame as u32).wrapping_mul(0xc2b2ae35);
-                    h ^= h >> 16;
-                    h = h.wrapping_mul(0x7feb352d);
-                    h ^= h >> 15;
-                    h = h.wrapping_mul(0x846ca68b);
-                    h ^= h >> 16;
-                    let noise = (h as f32 / u32::MAX as f32 - 0.5) * strength;
-                    c = c.map(|v| v + noise * v.max(0.).sqrt());
-                }
-                dst.copy_from_slice(&c.map(|v| crate::material::display(v as f64, false)));
-            }
-        });
-        *hdr = Vec::new();
         if let Some(ca) = self.ca
             && ca > 0.
             && w > 1
@@ -693,7 +1066,7 @@ impl Film {
             let cy = h as f64 * 0.5;
             crate::parallel::rows(&mut img.rgb, w * 3, |y, row| {
                 let dy = (y as f64 + 0.5 - cy) / cy;
-                for (x, dst) in row.chunks_exact_mut(3).enumerate() {
+                for (x, dst) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     let dx = (x as f64 + 0.5 - cx) / cx;
                     let r2 = dx * dx + dy * dy;
                     let sx = dx * r2 * ca * 1.4;
@@ -718,7 +1091,7 @@ impl Film {
             crate::parallel::rows(&mut img.rgb, w * 3, |y, row| {
                 let ym = y.saturating_sub(1);
                 let yp = (y + 1).min(h - 1);
-                for (x, dst) in row.chunks_exact_mut(3).enumerate() {
+                for (x, dst) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     let xm = x.saturating_sub(1);
                     let xp = (x + 1).min(w - 1);
                     let lc = lum(y * w + x);
@@ -816,6 +1189,188 @@ fn agx(rgb: [f32; 3]) -> [f32; 3] {
             - 0.00232
     });
     outset.map(|row| dot(row, sigmoid).max(0.).powf(2.2))
+}
+
+fn vnoise2(x: f64, y: f64, seed: u32) -> f64 {
+    let hash2 = |ix: i32, iy: i32| -> f64 {
+        let mut v = (ix as u32).wrapping_mul(0x9e3779b1)
+            ^ (iy as u32).wrapping_mul(0x85ebca6b)
+            ^ seed.wrapping_mul(0xc2b2ae35);
+        v ^= v >> 16;
+        v = v.wrapping_mul(0x7feb352d);
+        v ^= v >> 15;
+        v as f64 / u32::MAX as f64
+    };
+    let ix = x.floor() as i32;
+    let iy = y.floor() as i32;
+    let fx = x - ix as f64;
+    let fy = y - iy as f64;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let a = hash2(ix, iy) * (1.0 - ux) + hash2(ix + 1, iy) * ux;
+    let b = hash2(ix, iy + 1) * (1.0 - ux) + hash2(ix + 1, iy + 1) * ux;
+    a * (1.0 - uy) + b * uy
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_outline(
+    hdr: &mut [[f32; 3]],
+    z: &[f32],
+    normals: &[[i8; 3]],
+    mask_id: &[u16],
+    w: usize,
+    h: usize,
+    view: &FilmView,
+    ol: &OutlineConfig,
+) {
+    if hdr.len() != w * h || z.len() != w * h || w < 2 || h < 2 || ol.opacity <= 0.0 {
+        return;
+    }
+    let has_n = normals.len() == w * h;
+    let has_m = mask_id.len() == w * h;
+    let d = std::f64::consts::FRAC_1_SQRT_2;
+    let dirs = [
+        (1.0_f64, 0.0_f64),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (0.0, -1.0),
+        (d, d),
+        (-d, d),
+        (d, -d),
+        (-d, -d),
+    ];
+    let n_at = |idx: usize| -> [f64; 3] {
+        let r = normals[idx];
+        let v = [
+            r[0] as f64 / 127.0,
+            r[1] as f64 / 127.0,
+            r[2] as f64 / 127.0,
+        ];
+        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+        [v[0] / len, v[1] / len, v[2] / len]
+    };
+
+    crate::parallel::rows(hdr, w, |y, row| {
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let i = y * w + x;
+            let zc = z[i].abs();
+            let mc = if has_m { mask_id[i] } else { 0 };
+            let nc = if zc > 0.0 && has_n {
+                n_at(i)
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+
+            let mut eff_w = ol.width_px;
+            if zc > 0.0 {
+                let dist_scale = (view.focus * zc as f64)
+                    .powf(ol.distance_falloff)
+                    .clamp(0.45, 1.55);
+                eff_w *= dist_scale;
+                if has_n && ol.light_taper > 0.0 {
+                    let nl = nc[0] * view.key.0 + nc[1] * view.key.1 + nc[2] * view.key.2;
+                    eff_w *= (1.0 + ol.light_taper * (-nl)).clamp(0.4, 1.8);
+                }
+            }
+            if ol.ink_noise > 0.0 {
+                let n = vnoise2(x as f64 * 0.22, y as f64 * 0.22, 17) - 0.5;
+                eff_w = (eff_w * (1.0 + n * ol.ink_noise * 1.1)).max(0.4);
+            }
+
+            let step = eff_w.clamp(0.5, 10.0);
+            let mut max_edge = 0.0_f64;
+            let mut stroke_dir = (0.0_f64, 1.0_f64);
+
+            if zc > 0.0 && has_n && ol.curvature_strength > 0.0 {
+                let mut curv = 0.0;
+                let mut cnt = 0usize;
+                for &(dx, dy) in &[(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+                    let nx = x as isize + dx;
+                    let ny = y as isize + dy;
+                    if nx >= 0 && ny >= 0 && nx < w as isize && ny < h as isize {
+                        let j = ny as usize * w + nx as usize;
+                        if z[j].abs() > 0.0 && (!has_m || mask_id[j] == mc) {
+                            let nn = n_at(j);
+                            let dot =
+                                (nc[0] * nn[0] + nc[1] * nn[1] + nc[2] * nn[2]).clamp(-1.0, 1.0);
+                            curv += 1.0 - dot;
+                            cnt += 1;
+                        }
+                    }
+                }
+                if cnt > 0 {
+                    let c_edge =
+                        ((curv / cnt as f64 - 0.12) * ol.curvature_strength * 3.0).clamp(0.0, 1.0);
+                    if c_edge > max_edge {
+                        max_edge = c_edge;
+                    }
+                }
+            }
+
+            for &(dx, dy) in &dirs {
+                let sx = (x as f64 + dx * step).round() as isize;
+                let sy = (y as f64 + dy * step).round() as isize;
+                if sx < 0 || sy < 0 || sx >= w as isize || sy >= h as isize {
+                    continue;
+                }
+                let j = sy as usize * w + sx as usize;
+                let zn = z[j].abs();
+                let mut e = 0.0_f64;
+                if zc > 0.0 {
+                    if zn <= 0.0 || (has_m && mask_id[j] != mc) {
+                        e = 1.0;
+                    } else {
+                        let dc = 1.0 / zc as f64;
+                        let dn = 1.0 / zn as f64;
+                        let graz = 1.0 + 3.0 * (1.0 - nc[2].abs());
+                        let dz = (dc - dn).abs() / (dc.min(dn) * ol.depth_threshold * graz);
+                        if dz > 1.0 {
+                            e = (dz - 1.0).clamp(0.0, 1.0);
+                        }
+                        if has_n {
+                            let nn = n_at(j);
+                            let nd = 1.0 - (nc[0] * nn[0] + nc[1] * nn[1] + nc[2] * nn[2]);
+                            if nd > ol.normal_threshold {
+                                e = e.max(
+                                    ((nd - ol.normal_threshold)
+                                        / (1.0 - ol.normal_threshold).max(0.05)
+                                        * 2.2)
+                                        .clamp(0.0, 1.0),
+                                );
+                            }
+                        }
+                    }
+                } else if zn > 0.0 && eff_w >= 1.2 {
+                    e = ((eff_w - 0.8) * 0.45).clamp(0.0, 0.85);
+                }
+                if e > max_edge {
+                    max_edge = e;
+                    stroke_dir = (-dy, dx);
+                }
+            }
+
+            if max_edge <= 1e-4 {
+                continue;
+            }
+            let mut alpha = max_edge * ol.opacity;
+            if ol.dry_brush > 0.0 {
+                let tc = x as f64 * stroke_dir.0 + y as f64 * stroke_dir.1;
+                let nc_p = x as f64 * -stroke_dir.1 + y as f64 * stroke_dir.0;
+                let bristle = vnoise2(tc * 0.14, nc_p * 1.15, 73);
+                let cut = ol.dry_brush * 0.72;
+                let brush = ((bristle - cut * 0.5) / (1.0 - cut * 0.5).max(0.1)).clamp(0.0, 1.0);
+                alpha *= (1.0 - ol.dry_brush) + ol.dry_brush * brush;
+            }
+            if ol.ink && zc > 0.0 {
+                let fade = (view.focus * zc as f64 * 1.2).clamp(0.45, 1.0);
+                alpha *= fade;
+            }
+            let a = alpha.clamp(0.0, 1.0) as f32;
+            for c in 0..3 {
+                pixel[c] = pixel[c] * (1.0 - a) + ol.color[c] * a;
+            }
+        }
+    });
 }
 
 fn bloom(
@@ -938,7 +1493,7 @@ mod tests {
         let mut im = Image::new(w, h);
         let f = Film::new(&parse(options.as_bytes()).unwrap(), w, h).unwrap();
         let mut hdr = rgb;
-        f.post(&mut im, &mut hdr, z, &[], &[], view(frame));
+        f.post(&mut im, &mut hdr, z, &[], &[], &[], view(frame));
         im.rgb
     }
     #[test]
@@ -1014,7 +1569,7 @@ mod tests {
         .unwrap();
         let mut im = Image::new(3, 1);
         let mut hdr = f.hdr_backdrop(3, 1);
-        f.post(&mut im, &mut hdr, &[0.; 3], &[], &[], view(0));
+        f.post(&mut im, &mut hdr, &[0.; 3], &[], &[], &[], view(0));
         assert_eq!(im.rgb, [255, 1, 37].repeat(3));
     }
     #[test]
@@ -1027,11 +1582,12 @@ mod tests {
         z[w / 2] = 1.;
         let mut off = Image::new(w, 1);
         let mut on = Image::new(w, 1);
-        film.post(&mut on, &mut hdr.clone(), &z, &[], &[], view(0));
+        film.post(&mut on, &mut hdr.clone(), &z, &[], &[], &[], view(0));
         film.post(
             &mut off,
             &mut hdr,
             &z,
+            &[],
             &[],
             &[],
             FilmView {
@@ -1059,7 +1615,7 @@ mod tests {
         z[i + 4] = 1. / 0.98;
         let mut emission = vec![[0.; 3]; w * w];
         emission[i] = [0.25, 0., 0.];
-        f.post(&mut im, &mut hdr, &z, &[], &emission, view(0));
+        f.post(&mut im, &mut hdr, &z, &[], &[], &emission, view(0));
         assert_eq!(im.rgb[3 * i], crate::material::display(0.25, false));
         assert!(im.rgb[3 * i + 1] < im.rgb[3 * i]);
     }
@@ -1089,8 +1645,74 @@ mod tests {
         let mut hdr = vec![[0.01, 0.01, 0.01]; 4];
         let z = [1. / 10.0_f32, 1. / 35.0_f32, 1. / 60.0_f32, 0.0];
         let mut out = Image::new(4, 1);
-        f.post(&mut out, &mut hdr, &z, &[], &[], view(0));
+        f.post(&mut out, &mut hdr, &z, &[], &[], &[], view(0));
         assert!(out.rgb[3 + 2] > out.rgb[2]);
         assert!(out.rgb[6 + 2] >= out.rgb[3 + 2]);
+    }
+    #[test]
+    fn pre_tonemap_exposure_and_fast_post_fx_and_sky_cache() {
+        // Issue #3.1: High emitter under AgX at exposure=0.5 still reaches near-white
+        let f = Film::new(&parse(br#"{"tonemap_mode":"agx"}"#).unwrap(), 1, 1).unwrap();
+        let mut im = Image::new(1, 1);
+        let mut hdr = vec![[100., 100., 100.]];
+        f.post(
+            &mut im,
+            &mut hdr,
+            &[1.],
+            &[],
+            &[],
+            &[],
+            FilmView {
+                exposure: 0.5,
+                ..view(0)
+            },
+        );
+        assert!(
+            im.rgb[0] >= 245 && im.rgb[1] >= 245 && im.rgb[2] >= 245,
+            "expected near-white pre-tonemap exposure, got {:?}",
+            im.rgb
+        );
+
+        // Issue #3.3: ca and sharpen run in fast/non-HDR mode without early return
+        let ca_film = Film::new(
+            &parse(br#"{"quality":"fast","chromatic_aberration":4.0,"sharpen":1.0}"#).unwrap(),
+            8,
+            8,
+        )
+        .unwrap();
+        let mut im_ca = Image::new(8, 8);
+        for y in 0..8 {
+            for x in 0..8 {
+                let i = (y * 8 + x) * 3;
+                im_ca.rgb[i] = if x < 4 { 20 } else { 230 };
+                im_ca.rgb[i + 1] = 120;
+                im_ca.rgb[i + 2] = if x < 4 { 220 } else { 30 };
+            }
+        }
+        let orig = im_ca.rgb.clone();
+        ca_film.post(
+            &mut im_ca,
+            &mut Vec::new(),
+            &[0.; 64],
+            &[],
+            &[],
+            &[],
+            view(0),
+        );
+        assert_ne!(im_ca.rgb, orig);
+
+        // Issue #4.4: cached parallel sky backdrop matches across calls
+        let sf = Film::new(
+            &parse(br#"{"background":{"top":[10,20,40],"bottom":[30,40,60],"horizon":[70,90,110],"clouds":0.6,"stars":0.5}}"#).unwrap(),
+            32,
+            24,
+        )
+        .unwrap();
+        let mut b1 = Image::new(32, 24);
+        let mut b2 = Image::new(32, 24);
+        sf.backdrop(&mut b1);
+        sf.backdrop(&mut b2);
+        assert_eq!(b1.rgb, b2.rgb);
+        assert_eq!(sf.hdr_backdrop(32, 24), sf.hdr_backdrop(32, 24));
     }
 }

@@ -657,6 +657,7 @@ fn calibrated_links(m: &Model, cfg: &J, cal: &Tracks, w: &World, mode: &str) -> 
     Ok(links)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn contact_feet(
     m: &Model,
     cfg: &J,
@@ -728,6 +729,7 @@ fn contact_feet(
     Ok(feet)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn forward_poses(
     m: &Model,
     base: &[Tr],
@@ -892,6 +894,7 @@ struct Calibration<'a> {
     pair_ratios: Vec<f64>,
     speed: f64,
 }
+#[allow(clippy::too_many_arguments)]
 fn calibrate<'a>(
     m: &Model,
     j: &'a J,
@@ -1097,6 +1100,7 @@ fn contact_goals(
     (goals, span)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn blend_idle(
     m: &Model,
     poses: &mut [Vec<Tr>],
@@ -1178,6 +1182,7 @@ pub(crate) fn lowest(m: &Model, world: &World) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_constraints(
     m: &Model,
     j: &J,

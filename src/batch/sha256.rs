@@ -1,5 +1,12 @@
 use crate::R;
-use std::{fs::File, io::Read, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::SystemTime,
+};
 
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -12,7 +19,7 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-pub(super) struct Hash {
+pub(crate) struct Hash {
     state: [u32; 8],
     buf: [u8; 64],
     buf_len: usize,
@@ -20,7 +27,7 @@ pub(super) struct Hash {
 }
 
 impl Hash {
-    pub(super) fn new() -> R<Self> {
+    pub(crate) fn new() -> R<Self> {
         Ok(Self {
             state: [
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
@@ -76,7 +83,7 @@ impl Hash {
         }
     }
 
-    pub(super) fn add(&mut self, mut b: &[u8]) -> R<()> {
+    pub(crate) fn add(&mut self, mut b: &[u8]) -> R<()> {
         self.total_len = self.total_len.wrapping_add(b.len() as u64);
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(b.len());
@@ -101,7 +108,7 @@ impl Hash {
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> R<String> {
+    pub(crate) fn finish(mut self) -> R<String> {
         let bits = self.total_len.wrapping_mul(8);
         self.add(&[0x80])?;
         if self.buf_len > 56 {
@@ -123,7 +130,31 @@ impl Hash {
     }
 }
 
+type FileHashCache = OnceLock<Mutex<BTreeMap<(PathBuf, Option<SystemTime>, u64), String>>>;
+
 pub(super) fn hash_file(p: &Path) -> R<String> {
+    static CACHE: FileHashCache = OnceLock::new();
+    let meta = std::fs::metadata(p)?;
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let can_cache = len >= 16384
+        || modified
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|d| d.as_millis() >= 100);
+    let key = if can_cache {
+        Some((p.to_path_buf(), modified, len))
+    } else {
+        None
+    };
+    if let Some(ref k) = key {
+        let map = CACHE
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .unwrap();
+        if let Some(digest) = map.get(k) {
+            return Ok(digest.clone());
+        }
+    }
     let mut f = File::open(p)?;
     let mut hash = Hash::new()?;
     let mut buf = vec![0u8; 256 << 10];
@@ -135,7 +166,18 @@ pub(super) fn hash_file(p: &Path) -> R<String> {
         crate::system::check_canceled()?;
         hash.add(&buf[..n])?
     }
-    hash.finish()
+    let digest = hash.finish()?;
+    if let Some(k) = key {
+        let mut map = CACHE
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .unwrap();
+        if map.len() >= 4096 {
+            map.clear();
+        }
+        map.insert(k, digest.clone());
+    }
+    Ok(digest)
 }
 
 pub(super) fn file_hashes(files: &[std::path::PathBuf]) -> R<Vec<String>> {

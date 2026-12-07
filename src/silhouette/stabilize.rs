@@ -118,6 +118,7 @@ impl Limit {
         }
     }
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn limits(
     m: &Model,
     j: &J,

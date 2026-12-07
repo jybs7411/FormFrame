@@ -58,6 +58,7 @@ pub struct Report {
     weights: BTreeMap<String, (f64, usize)>,
 }
 impl Report {
+    #[allow(clippy::too_many_arguments)]
     pub fn observe(
         &mut self,
         r: &Reference,

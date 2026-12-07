@@ -6,7 +6,7 @@ use std::{
     path::Path,
     sync::{Mutex, OnceLock},
 };
-mod sha256;
+pub(crate) mod sha256;
 use sha256::{Hash, file_hashes, hash_file};
 pub fn save(p: &Path, j: &J) -> R<()> {
     let mut f = Output::new(p)?;
@@ -77,40 +77,37 @@ fn digest(job: &J) -> R<String> {
     };
     hash.add(engine.as_bytes())?;
     hash.add(job.dump().as_bytes())?;
-    fn walk(h: &mut Hash, j: &J) -> R<()> {
-        match j {
-            J::Str(p) if Path::new(p).is_absolute() => {
-                let path = Path::new(p);
-                if !path.is_file() {
-                    return fail(&format!("missing input: {p}"));
-                }
-                h.add(hash_file(path)?.as_bytes())?;
-                if path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("gltf"))
-                {
-                    let m = crate::model::Model::rig(path)?;
-                    for (dep, _, _) in &m.deps {
-                        h.add(hash_file(dep)?.as_bytes())?
-                    }
-                }
+    fn hash_input_path(h: &mut Hash, p: &str) -> R<()> {
+        if p.starts_with('@') {
+            return Ok(());
+        }
+        let path = Path::new(p);
+        if !path.is_file() {
+            return fail(&format!("missing input: {p}"));
+        }
+        h.add(hash_file(path)?.as_bytes())?;
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gltf"))
+        {
+            let m = crate::model::Model::rig(path)?;
+            for (dep, _, _) in &m.deps {
+                h.add(hash_file(dep)?.as_bytes())?
             }
+        }
+        Ok(())
+    }
+    fn walk_view_paths(h: &mut Hash, j: &J) -> R<()> {
+        match j {
+            J::Str(p) => hash_input_path(h, p)?,
             J::Obj(m) => {
-                for (k, v) in m {
-                    if !(crate::shot::tracks_only(j)
-                        && j["op"].s().ok() == Some("shot")
-                        && matches!(k.as_str(), "background" | "audio"))
-                        && k != "output"
-                        && !matches!(k.as_str(), "output_json" | "camera_out" | "light_track_out")
-                        && !(k == "cameras" && j["op"].s().ok() == Some("start"))
-                    {
-                        walk(h, v)?
-                    }
+                for v in m.values() {
+                    walk_view_paths(h, v)?;
                 }
             }
             J::Arr(a) => {
                 for v in a {
-                    walk(h, v)?
+                    walk_view_paths(h, v)?;
                 }
             }
             _ => {}
@@ -149,7 +146,9 @@ fn digest(job: &J) -> R<String> {
             }
         }
     } else {
-        walk(&mut hash, job)?;
+        for (_, p) in crate::validate::collect_input_paths(job)? {
+            hash_input_path(&mut hash, &p)?;
+        }
         if metadata.needs_forma_hash && matches!(job["mode"].s(), Ok("voxel" | "instant_meshes")) {
             hash.add(hash_file(&crate::forma::binary()?)?.as_bytes())?;
             if job["mode"].s()? == "instant_meshes" {
@@ -164,13 +163,24 @@ fn digest(job: &J) -> R<String> {
                 .is_some_and(|e| e.eq_ignore_ascii_case("npz"))
         })
     {
-        walk(&mut hash, &crate::stages::named_views(job, "views2d")?)?
+        walk_view_paths(&mut hash, &crate::stages::named_views(job, "views2d")?)?
     }
     if job["views"].s().is_ok() {
-        walk(&mut hash, &crate::stages::view_sources(job)?)?;
+        walk_view_paths(&mut hash, &crate::stages::view_sources(job)?)?;
     }
+    let shot_still_without_ffmpeg = op == "shot"
+        && (crate::shot::tracks_only(job)
+            || ((job["frame"] != J::Null || job["format"].s().ok() == Some("png_seq"))
+                && job["background"]["image"] == J::Null
+                && job["audio"] == J::Null
+                && !job["vfx_trails"]
+                    .list()
+                    .is_ok_and(|l| l.iter().any(|x| x["texture"] != J::Null))
+                && !job["vfx_particles"]
+                    .list()
+                    .is_ok_and(|l| l.iter().any(|x| x["texture"] != J::Null))));
     if (metadata.needs_ffmpeg_hash || (op == "score" && job["video"] != J::Null))
-        && !(op == "shot" && crate::shot::tracks_only(job))
+        && !shot_still_without_ffmpeg
         && (op != "trails" || job["video"] != J::Null)
     {
         let exes = if cfg!(windows) {
@@ -259,7 +269,7 @@ fn unique_actions(j: &J) -> R<&[J]> {
             return fail("duplicate action/version");
         }
     }
-    Ok(j["actions"].items()?)
+    j["actions"].items()
 }
 pub fn preflight(j: &J) -> R<()> {
     let actions = unique_actions(j)?;
@@ -283,7 +293,7 @@ pub fn preflight(j: &J) -> R<()> {
             if spec["output_json"] != J::Null {
                 return fail("batch assigns intermediate output paths");
             }
-            crate::validate(&spec)?;
+            crate::validate::request_template(&spec)?;
             crate::validate::async_inputs(&spec, &Default::default())?;
         }
     }
@@ -517,6 +527,7 @@ fn run_action(
     ]))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_run(
     mut step: J,
     action: &J,
@@ -589,7 +600,7 @@ fn step_run(
     substitute(&mut step, &done, dry || (blocked && allow_queue))?;
     let receipt = folder.join("steps").join(format!("{id}.receipt.json"));
     let product = if op == "forma" {
-        crate::forma::batch_output(&mut step, &folder, &id)?
+        crate::forma::batch_output(&mut step, folder, &id)?
     } else if op == "shot" {
         if crate::shot::tracks_only(&step) {
             std::path::PathBuf::from(
@@ -598,7 +609,7 @@ fn step_run(
                     .or_else(|_| step["light_track_out"].s())?,
             )
         } else {
-            crate::shot::batch_path(&step, &folder, &id)
+            crate::shot::batch_path(&step, folder, &id)
         }
     } else if let Some((dir, ext)) = crate::ops::batch_product(&op, &step["mode"]) {
         folder.join(dir).join(format!("{id}.{ext}"))
@@ -625,7 +636,11 @@ fn step_run(
     if step["output_json"] != J::Null {
         return fail("batch assigns intermediate output paths");
     }
-    crate::validate(&step)?;
+    if dry || (blocked && allow_queue) {
+        crate::validate::request_template(&step)?;
+    } else {
+        crate::validate(&step)?;
+    }
     let mut entry = obj([
         ("product", pathval(&product)),
         (
@@ -698,7 +713,7 @@ fn step_run(
     let name = action["name"].s()?;
     let version = action["version"].s()?;
     let status = if dry {
-        crate::validate::inputs(&step, &planned)?;
+        crate::validate::inputs(&step, planned)?;
         fn ready(v: &J, planned: &std::collections::BTreeSet<String>) -> bool {
             match v {
                 J::Str(s) => s == "@rest" || (!s.starts_with('@') && !planned.contains(s)),
@@ -707,7 +722,7 @@ fn step_run(
                 _ => true,
             }
         }
-        if ready(&step, &planned) {
+        if ready(&step, planned) {
             let mut preview = step.clone();
             preview["dry_run"] = J::Bool(true);
             entry["result"] = dispatch(&preview)?["preview"].clone();
@@ -884,5 +899,47 @@ mod tests {
         spec["max_parallel"] = num(257);
         assert!(execute(&spec, &rt).is_err());
         Ok(())
+    }
+    #[test]
+    fn digest_ignores_non_file_strings_and_hashes_relative_inputs() -> R<()> {
+        let dir =
+            std::env::temp_dir().join(format!("formframe-digest-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let res = (|| -> R<()> {
+            let vid = dir.join("clip.mp4");
+            fs::write(&vid, b"dummy-video-v1")?;
+            let step = obj([
+                ("op", st("edit")),
+                ("clips", arr([obj([("video", pathval(&vid))])])),
+                (
+                    "chapters",
+                    arr([
+                        obj([("frame", num(0)), ("label", st("C:\\NotAFile\\Act1"))]),
+                        obj([("frame", num(10)), ("label", st("/Act 2"))]),
+                    ]),
+                ),
+            ]);
+            let d1 = digest(&step)?;
+            let d1_cached = digest(&step)?;
+            assert_eq!(d1, d1_cached);
+
+            // Relative input path must still be hashed and reflect content changes
+            let rel_name = format!("rel_clip_{}.mp4", std::process::id());
+            let rel_path = Path::new(&rel_name);
+            fs::write(rel_path, b"rel-bytes-v1")?;
+            let rel_step = obj([
+                ("op", st("edit")),
+                ("clips", arr([obj([("video", st(&rel_name))])])),
+            ]);
+            let rd1 = digest(&rel_step)?;
+            fs::write(rel_path, b"rel-bytes-v2-changed")?;
+            let rd2 = digest(&rel_step)?;
+            let _ = fs::remove_file(rel_path);
+            assert_ne!(rd1, rd2);
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
     }
 }

@@ -19,6 +19,24 @@ struct Attribute {
     width: usize,
     values: Vec<[f64; 4]>,
 }
+struct SimplifyOpts {
+    target: usize,
+    protect: f64,
+    smooth_iters: usize,
+    align_joint_loops: f64,
+    crease_angle_deg: f64,
+    split_creases: bool,
+    purify_slivers: bool,
+    edge_flip_iters: usize,
+    bone_axes: BTreeMap<usize, V>,
+}
+#[derive(Default)]
+struct PurifyStats {
+    edge_flips: usize,
+    taubin_iters: usize,
+    volume_before: f64,
+    volume_after: f64,
+}
 struct Geometry {
     p: Vec<V>,
     f: Vec<[usize; 3]>,
@@ -131,7 +149,497 @@ impl Geometry {
             values: uv,
         })
     }
-    fn simplify(&mut self, target: usize, protect: f64, iters: usize) -> R<()> {
+    fn vertex_bone_axis(&self, v: usize, bone_axes: &BTreeMap<usize, V>) -> Option<V> {
+        let mut acc = V::default();
+        let mut ref_axis: Option<V> = None;
+        for &(j, w) in self.skin.get(v)? {
+            if let Some(&ax) = bone_axes.get(&j) {
+                let aligned = match ref_axis {
+                    Some(r) if ax.dot(r) < 0.0 => -ax,
+                    Some(_) => ax,
+                    None => {
+                        ref_axis = Some(ax);
+                        ax
+                    }
+                };
+                acc = acc + aligned * w;
+            }
+        }
+        (acc.len() > 1e-6).then(|| acc.unit())
+    }
+    fn skin_distance(&self, a: usize, b: usize) -> f64 {
+        let wa = &self.skin[a];
+        let wb = &self.skin[b];
+        if wa.is_empty() && wb.is_empty() {
+            return 0.0;
+        }
+        let mut diff = BTreeMap::<usize, f64>::new();
+        for &(j, w) in wa {
+            *diff.entry(j).or_insert(0.0) += w;
+        }
+        for &(j, w) in wb {
+            *diff.entry(j).or_insert(0.0) -= w;
+        }
+        diff.into_values().map(f64::abs).sum()
+    }
+    fn pos_key(p: V) -> [i64; 3] {
+        p.a().map(|c| (c * 1e4).clamp(-9e15, 9e15).round() as i64)
+    }
+    fn seam_mask(&self) -> Vec<bool> {
+        let mut seam = vec![false; self.p.len()];
+        let mut locations = BTreeMap::new();
+        for (i, &p) in self.p.iter().enumerate() {
+            if let Some(old) = locations.insert(Self::pos_key(p), i) {
+                seam[i] = true;
+                seam[old] = true;
+            }
+        }
+        seam
+    }
+    fn purify_edge_flips(&mut self, crease_cos: f64, max_iters: usize) -> usize {
+        if max_iters == 0 || self.f.len() < 2 {
+            return 0;
+        }
+        let uv_attr = self
+            .attrs
+            .iter()
+            .position(|a| a.target.is_none() && a.name == "TEXCOORD_0");
+        let seam = self.seam_mask();
+        let mut total_flips = 0usize;
+        for _ in 0..max_iters {
+            let mut edge_faces = BTreeMap::<(usize, usize), Vec<usize>>::new();
+            let mut edge_set = BTreeSet::<(usize, usize)>::new();
+            for (fi, &tri) in self.f.iter().enumerate() {
+                for i in 0..3 {
+                    let u = tri[i];
+                    let v = tri[(i + 1) % 3];
+                    let key = (u.min(v), u.max(v));
+                    edge_faces.entry(key).or_default().push(fi);
+                    edge_set.insert(key);
+                }
+            }
+            let mut touched = vec![false; self.f.len()];
+            let mut flips_this_pass = 0usize;
+            for (&(u, v), faces) in &edge_faces {
+                if faces.len() != 2 || seam[u] || seam[v] {
+                    continue;
+                }
+                let (fa, fb) = (faces[0], faces[1]);
+                if touched[fa] || touched[fb] {
+                    continue;
+                }
+                let ta = self.f[fa];
+                let tb = self.f[fb];
+                let opp_in = |tri: [usize; 3], p0: usize, p1: usize| -> Option<usize> {
+                    for k in 0..3 {
+                        if tri[k] == p0 && tri[(k + 1) % 3] == p1 {
+                            return Some(tri[(k + 2) % 3]);
+                        }
+                    }
+                    None
+                };
+                let (f0, f1, opp0, opp1) =
+                    if let (Some(o0), Some(o1)) = (opp_in(ta, u, v), opp_in(tb, v, u)) {
+                        (fa, fb, o0, o1)
+                    } else if let (Some(o0), Some(o1)) = (opp_in(tb, u, v), opp_in(ta, v, u)) {
+                        (fb, fa, o0, o1)
+                    } else {
+                        continue;
+                    };
+                if opp0 == opp1 || edge_set.contains(&(opp0.min(opp1), opp0.max(opp1))) {
+                    continue;
+                }
+                let min_ang = |tri: [usize; 3]| {
+                    crate::mesh_health::tri_min_angle_rad(
+                        self.p[tri[0]],
+                        self.p[tri[1]],
+                        self.p[tri[2]],
+                    )
+                };
+                const SLIVER_NORMAL_RAD: f64 = 8.0 * std::f64::consts::PI / 180.0;
+                let before_min = min_ang(self.f[f0]).min(min_ang(self.f[f1]));
+                let is_sliver = before_min < SLIVER_NORMAL_RAD;
+                let face_raw_n = |tri: [usize; 3]| {
+                    let [a, b, c] = tri.map(|idx| self.p[idx]);
+                    (b - a).cross(c - a)
+                };
+                let n0_raw = face_raw_n(self.f[f0]);
+                let n1_raw = face_raw_n(self.f[f1]);
+                let (l0, l1) = (n0_raw.len(), n1_raw.len());
+                if l0 <= 1e-12 || l1 <= 1e-12 {
+                    continue;
+                }
+                let (n0, n1) = (n0_raw * (1.0 / l0), n1_raw * (1.0 / l1));
+                if !is_sliver && n0.dot(n1) < crease_cos {
+                    continue;
+                }
+                if !self.skin.is_empty() {
+                    let cur_s = self.skin_distance(u, v);
+                    let new_s = self.skin_distance(opp0, opp1);
+                    if new_s > 1.25 && new_s > cur_s + 0.5 {
+                        continue;
+                    }
+                }
+                let t0 = [u, opp1, opp0];
+                let t1 = [v, opp0, opp1];
+                let n0_new_raw = face_raw_n(t0);
+                let n1_new_raw = face_raw_n(t1);
+                let (ln0, ln1) = (n0_new_raw.len(), n1_new_raw.len());
+                if ln0 <= 1e-12 || ln1 <= 1e-12 {
+                    continue;
+                }
+                let (n0_new, n1_new) = (n0_new_raw * (1.0 / ln0), n1_new_raw * (1.0 / ln1));
+                let avg_n = (n0_raw + n1_raw).unit();
+                let ori_ok = if is_sliver {
+                    n0_new.dot(avg_n) > 0.25
+                        && n1_new.dot(avg_n) > 0.25
+                        && n0_new.dot(n1_new) >= crease_cos
+                } else {
+                    n0_new.dot(n0) > 0.25
+                        && n0_new.dot(n1) > 0.25
+                        && n1_new.dot(n0) > 0.25
+                        && n1_new.dot(n1) > 0.25
+                        && n0_new.dot(n1_new) >= crease_cos
+                };
+                if !ori_ok {
+                    continue;
+                }
+                if let Some(ui) = uv_attr {
+                    let uvs = &self.attrs[ui].values;
+                    let uv_area2 = |tri: [usize; 3]| {
+                        let [a, b, c] = tri.map(|idx| uvs[idx]);
+                        (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+                    };
+                    let oa0 = uv_area2(self.f[f0]);
+                    let oa1 = uv_area2(self.f[f1]);
+                    if oa0.abs() > 1e-12 && oa1.abs() > 1e-12 {
+                        let na0 = uv_area2(t0);
+                        let na1 = uv_area2(t1);
+                        if na0 * oa0 <= 1e-20 || na1 * oa1 <= 1e-20 {
+                            continue;
+                        }
+                    }
+                }
+                let after_min = min_ang(t0).min(min_ang(t1));
+                if after_min <= before_min + 1e-4 {
+                    continue;
+                }
+                self.f[f0] = t0;
+                self.f[f1] = t1;
+                edge_set.remove(&(u, v));
+                edge_set.insert((opp0.min(opp1), opp0.max(opp1)));
+                touched[f0] = true;
+                touched[f1] = true;
+                flips_this_pass += 1;
+            }
+            total_flips += flips_this_pass;
+            if flips_this_pass == 0 {
+                break;
+            }
+        }
+        total_flips
+    }
+    fn is_welded_closed(&self) -> bool {
+        if self.f.is_empty() {
+            return false;
+        }
+        let mut weld_map = BTreeMap::<[i64; 3], usize>::new();
+        let mut w = Vec::with_capacity(self.p.len());
+        let mut next = 0usize;
+        for &v in &self.p {
+            let q = [
+                (v.0 * 1e4).clamp(-9e15, 9e15).round() as i64,
+                (v.1 * 1e4).clamp(-9e15, 9e15).round() as i64,
+                (v.2 * 1e4).clamp(-9e15, 9e15).round() as i64,
+            ];
+            let id = *weld_map.entry(q).or_insert_with(|| {
+                let id = next;
+                next += 1;
+                id
+            });
+            w.push(id);
+        }
+        let mut edge_counts = BTreeMap::<(usize, usize), usize>::new();
+        for &[a, b, c] in &self.f {
+            let wt = [w[a], w[b], w[c]];
+            for i in 0..3 {
+                let u = wt[i];
+                let v = wt[(i + 1) % 3];
+                if u != v {
+                    *edge_counts.entry((u.min(v), u.max(v))).or_insert(0) += 1;
+                }
+            }
+        }
+        edge_counts.values().all(|&c| c == 2)
+    }
+    fn commit_safe_positions(p: &mut Vec<V>, f: &[[usize; 3]], mut next: Vec<V>) -> f64 {
+        let mut scale = 1.0_f64;
+        for _ in 0..12 {
+            let safe = f.iter().all(|&tri| {
+                let [a, b, c] = tri.map(|i| p[i]);
+                let [x, y, z] = tri.map(|i| next[i]);
+                let n_old = (b - a).cross(c - a);
+                let n_new = (y - x).cross(z - x);
+                n_old.dot(n_old) <= 1e-24 || (n_new.dot(n_new) > 1e-24 && n_old.dot(n_new) > 0.0)
+            });
+            if safe {
+                *p = next;
+                return scale;
+            }
+            for (q, old) in next.iter_mut().zip(p.iter()) {
+                *q = q.lerp(*old, 0.5);
+            }
+            scale *= 0.5;
+        }
+        0.0
+    }
+    fn restore_closed_volume(&mut self, locked: &[bool], target_vol: f64) -> f64 {
+        let mut vol_after = crate::mesh_health::signed_volume(&self.p, &self.f);
+        if target_vol.abs() <= 1e-9 || !self.is_welded_closed() {
+            return vol_after;
+        }
+        for _ in 0..3 {
+            if (vol_after - target_vol).abs() / target_vol.abs() <= 1e-4 {
+                break;
+            }
+            let mut grad = vec![V::default(); self.p.len()];
+            for &[a, b, c] in &self.f {
+                let area_vec = (self.p[b] - self.p[a]).cross(self.p[c] - self.p[a]) * (1.0 / 6.0);
+                grad[a] = grad[a] + area_vec;
+                grad[b] = grad[b] + area_vec;
+                grad[c] = grad[c] + area_vec;
+            }
+            let mut denom = 0.0;
+            let mut dirs = vec![V::default(); self.p.len()];
+            for (i, g) in grad.iter().enumerate() {
+                if locked[i] || g.len() <= 1e-12 {
+                    continue;
+                }
+                let dir = g.unit();
+                dirs[i] = dir;
+                denom += g.dot(dir);
+            }
+            if denom.abs() <= 1e-9 {
+                break;
+            }
+            let alpha = (target_vol - vol_after) / denom;
+            let mut next = self.p.clone();
+            for (i, dir) in dirs.iter().enumerate() {
+                if !locked[i] && dir.len() > 0.5 {
+                    next[i] = self.p[i] + *dir * alpha;
+                }
+            }
+            if Self::commit_safe_positions(&mut self.p, &self.f, next) == 0.0 {
+                break;
+            }
+            vol_after = crate::mesh_health::signed_volume(&self.p, &self.f);
+        }
+        vol_after
+    }
+    fn taubin_locked_mask(&self, crease_cos: f64) -> Vec<bool> {
+        const SLIVER_NORMAL_RAD: f64 = 8.0 * std::f64::consts::PI / 180.0;
+        let mut locked = self.seam_mask();
+        let mut edges = BTreeMap::<(usize, usize), Vec<usize>>::new();
+        for (fi, &tri) in self.f.iter().enumerate() {
+            for i in 0..3 {
+                let a = tri[i];
+                let b = tri[(i + 1) % 3];
+                edges.entry((a.min(b), a.max(b))).or_default().push(fi);
+            }
+        }
+        let face_unit_n = |tri: [usize; 3]| {
+            let [a, b, c] = tri.map(|idx| self.p[idx]);
+            (b - a).cross(c - a).unit()
+        };
+        let tri_min = |tri: [usize; 3]| {
+            crate::mesh_health::tri_min_angle_rad(self.p[tri[0]], self.p[tri[1]], self.p[tri[2]])
+        };
+        for (&(a, b), faces) in &edges {
+            if faces.len() != 2 {
+                locked[a] = true;
+                locked[b] = true;
+            } else {
+                let f0 = self.f[faces[0]];
+                let f1 = self.f[faces[1]];
+                let both_healthy =
+                    tri_min(f0) >= SLIVER_NORMAL_RAD && tri_min(f1) >= SLIVER_NORMAL_RAD;
+                if both_healthy && face_unit_n(f0).dot(face_unit_n(f1)) < crease_cos {
+                    locked[a] = true;
+                    locked[b] = true;
+                }
+            }
+        }
+        locked
+    }
+    fn taubin_smooth(&mut self, crease_cos: f64, iters: usize, target_vol: f64) -> (f64, f64) {
+        let vol_before = target_vol;
+        if iters == 0 || self.f.is_empty() {
+            return (
+                vol_before,
+                crate::mesh_health::signed_volume(&self.p, &self.f),
+            );
+        }
+        const LAMBDA: f64 = 0.50;
+        let locked = self.taubin_locked_mask(crease_cos);
+        let mut nbr_sets = vec![BTreeSet::<usize>::new(); self.p.len()];
+        let mut vert_faces = vec![Vec::<usize>::new(); self.p.len()];
+        for (fi, &[a, b, c]) in self.f.iter().enumerate() {
+            nbr_sets[a].extend([b, c]);
+            nbr_sets[b].extend([a, c]);
+            nbr_sets[c].extend([a, b]);
+            vert_faces[a].push(fi);
+            vert_faces[b].push(fi);
+            vert_faces[c].push(fi);
+        }
+        let neighbors: Vec<Vec<usize>> = nbr_sets
+            .into_iter()
+            .map(|s| s.into_iter().collect())
+            .collect();
+        let build_laplacian = |p: &[V], factor: f64, guard_incident: bool| -> Vec<V> {
+            let mut next = p.to_vec();
+            for (i, nbrs) in neighbors.iter().enumerate() {
+                if locked[i] || nbrs.is_empty() {
+                    continue;
+                }
+                let mut sum = V::default();
+                for &j in nbrs {
+                    sum = sum + (p[j] - p[i]);
+                }
+                let mut cand = p[i] + sum * (factor / nbrs.len() as f64);
+                if guard_incident {
+                    for _ in 0..6 {
+                        let ok = vert_faces[i].iter().all(|&fi| {
+                            let tri = self.f[fi];
+                            let [a, b, c] = tri.map(|k| p[k]);
+                            let [x, y, z] = tri.map(|k| if k == i { cand } else { p[k] });
+                            let n_old = (b - a).cross(c - a);
+                            let n_new = (y - x).cross(z - x);
+                            n_old.dot(n_old) <= 1e-24
+                                || (n_new.dot(n_new) > 1e-24 && n_old.dot(n_new) > 0.0)
+                        });
+                        if ok {
+                            break;
+                        }
+                        cand = cand.lerp(p[i], 0.5);
+                    }
+                }
+                next[i] = cand;
+            }
+            next
+        };
+        for _ in 0..iters {
+            let lambda_next = build_laplacian(&self.p, LAMBDA, true);
+            let lambda_scale = Self::commit_safe_positions(&mut self.p, &self.f, lambda_next);
+            let eff_lambda = LAMBDA * lambda_scale;
+            if eff_lambda > 1e-6 {
+                let eff_mu = -eff_lambda / (1.0 - 0.1 * eff_lambda);
+                let mu_next = build_laplacian(&self.p, eff_mu, false);
+                let _ = Self::commit_safe_positions(&mut self.p, &self.f, mu_next);
+            }
+        }
+        let vol_after = self.restore_closed_volume(&locked, vol_before);
+        (vol_before, vol_after)
+    }
+    fn apply_crease_normals(&mut self, crease_cos: f64) {
+        if self.f.is_empty() {
+            return;
+        }
+        let face_n: Vec<V> = self
+            .f
+            .iter()
+            .map(|&[a, b, c]| (self.p[b] - self.p[a]).cross(self.p[c] - self.p[a]))
+            .collect();
+        let face_unit: Vec<V> = face_n.iter().map(|n| n.unit()).collect();
+        let mut incident = vec![Vec::<usize>::new(); self.p.len()];
+        let mut edge_faces = BTreeMap::<(usize, usize), Vec<usize>>::new();
+        for (fi, &tri) in self.f.iter().enumerate() {
+            for k in 0..3 {
+                let a = tri[k];
+                let b = tri[(k + 1) % 3];
+                incident[a].push(fi);
+                edge_faces.entry((a.min(b), a.max(b))).or_default().push(fi);
+            }
+        }
+        let old_len = self.p.len();
+        let mut split_normals = vec![V::default(); old_len];
+        for v in 0..old_len {
+            let inc = &incident[v];
+            if inc.is_empty() {
+                continue;
+            }
+            let mut inc_pos = BTreeMap::new();
+            for (li, &fi) in inc.iter().enumerate() {
+                inc_pos.insert(fi, li);
+            }
+            let mut adj = vec![Vec::<usize>::new(); inc.len()];
+            for (&(ea, eb), faces) in &edge_faces {
+                if ea == v || eb == v {
+                    for idx_a in 0..faces.len() {
+                        for idx_b in (idx_a + 1)..faces.len() {
+                            let fa = faces[idx_a];
+                            let fb = faces[idx_b];
+                            if face_unit[fa].dot(face_unit[fb]) >= crease_cos
+                                && let (Some(&la), Some(&lb)) = (inc_pos.get(&fa), inc_pos.get(&fb))
+                            {
+                                adj[la].push(lb);
+                                adj[lb].push(la);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut visited = vec![false; inc.len()];
+            let mut clusters = Vec::<Vec<usize>>::new();
+            for start in 0..inc.len() {
+                if visited[start] {
+                    continue;
+                }
+                visited[start] = true;
+                let mut stack = vec![start];
+                let mut comp = vec![];
+                while let Some(cur) = stack.pop() {
+                    comp.push(inc[cur]);
+                    for &nxt in &adj[cur] {
+                        if !visited[nxt] {
+                            visited[nxt] = true;
+                            stack.push(nxt);
+                        }
+                    }
+                }
+                comp.sort_unstable();
+                clusters.push(comp);
+            }
+            let cluster_norm = |comp: &[usize]| {
+                comp.iter()
+                    .fold(V::default(), |acc, &fi| acc + face_n[fi])
+                    .unit()
+            };
+            split_normals[v] = cluster_norm(&clusters[0]);
+            for comp in clusters.into_iter().skip(1) {
+                let new_v = self.p.len();
+                self.p.push(self.p[v]);
+                for attr in &mut self.attrs {
+                    let row = attr.values[v];
+                    attr.values.push(row);
+                }
+                if !self.skin.is_empty() {
+                    let w = self.skin[v].clone();
+                    self.skin.push(w);
+                }
+                split_normals.push(cluster_norm(&comp));
+                for fi in comp {
+                    for corner in &mut self.f[fi] {
+                        if *corner == v {
+                            *corner = new_v;
+                        }
+                    }
+                }
+            }
+        }
+        self.normals = split_normals;
+    }
+    fn simplify(&mut self, opts: &SimplifyOpts) -> R<PurifyStats> {
+        let crease_cos = opts.crease_angle_deg.to_radians().cos();
         let mut quad = vec![[0.; 10]; self.p.len()];
         for &f in &self.f {
             let [a, b, c] = f.map(|i| self.p[i]);
@@ -147,19 +655,19 @@ impl Geometry {
                 }
             }
         }
-        let mut seam = vec![false; self.p.len()];
-        let mut locations = BTreeMap::new();
-        for (i, p) in self.p.iter().enumerate() {
-            if let Some(old) = locations.insert(p.a().map(f64::to_bits), i) {
-                seam[i] = true;
-                seam[old] = true
-            }
-        }
-        let mut smooth = 0;
         let mut exhausted = false;
         loop {
+            let pos_keys: Vec<[i64; 3]> = self.p.iter().copied().map(Self::pos_key).collect();
+            let mut pos_groups = BTreeMap::<[i64; 3], Vec<usize>>::new();
+            for (i, &pk) in pos_keys.iter().enumerate() {
+                pos_groups.entry(pk).or_default().push(i);
+            }
+            let seam: Vec<bool> = pos_keys.iter().map(|pk| pos_groups[pk].len() > 1).collect();
             let mut incident = vec![vec![]; self.p.len()];
             let mut edges = BTreeMap::<_, (usize, usize)>::new();
+            let mut spatial_edges = BTreeMap::<([i64; 3], [i64; 3]), usize>::new();
+            let mut crease_edges = BTreeSet::<(usize, usize)>::new();
+            let mut on_crease = vec![false; self.p.len()];
             let mut protected = seam.clone();
             let mut boundary = vec![false; self.p.len()];
             let mut boundary_degree = vec![0usize; self.p.len()];
@@ -168,17 +676,34 @@ impl Geometry {
                 for i in 0..3 {
                     let (a, b) = (f[i], f[(i + 1) % 3]);
                     incident[a].push(k);
-                    let e = edges.entry((a.min(b), a.max(b))).or_insert((0, k));
+                    let (ka, kb) = (pos_keys[a], pos_keys[b]);
+                    if ka != kb {
+                        let skey = if ka <= kb { (ka, kb) } else { (kb, ka) };
+                        *spatial_edges.entry(skey).or_insert(0) += 1;
+                    }
+                    let key = (a.min(b), a.max(b));
+                    let e = edges.entry(key).or_insert((0, k));
                     e.0 += 1;
                     if e.0 == 2 {
                         let normal = |t: [usize; 3]| {
                             let [a, b, c] = t.map(|v| self.p[v]);
                             (b - a).cross(c - a).unit()
                         };
-                        if normal(self.f[e.1]).dot(normal(f)) < 0.7 {
+                        if normal(self.f[e.1]).dot(normal(f)) < crease_cos {
                             protected[a] = true;
-                            protected[b] = true
+                            protected[b] = true;
+                            on_crease[a] = true;
+                            on_crease[b] = true;
+                            crease_edges.insert(key);
                         }
+                    }
+                }
+            }
+            let mut spatial_boundary = vec![false; self.p.len()];
+            for (&(ka, kb), &scount) in &spatial_edges {
+                if scount != 2 {
+                    for &v in pos_groups[&ka].iter().chain(&pos_groups[&kb]) {
+                        spatial_boundary[v] = true;
                     }
                 }
             }
@@ -198,64 +723,62 @@ impl Geometry {
                     protected[b] = true
                 }
             }
-            if self.f.len() <= target || exhausted {
-                if smooth >= iters {
-                    break;
+            if self.f.len() <= opts.target || exhausted {
+                break;
+            }
+            struct CollapseCand {
+                cost: f64,
+                t: f64,
+                twins: Vec<(usize, usize, usize)>,
+            }
+            let mut candidates: Vec<CollapseCand> = Vec::with_capacity(edges.len());
+            let mut seen_seam_edges = BTreeSet::<([i64; 3], [i64; 3])>::new();
+            let eval_edge_factor = |a: usize, b: usize, key: (usize, usize)| -> f64 {
+                let d = self.p[b] - self.p[a];
+                let mut factor = if protected[a]
+                    || protected[b]
+                    || (!self.skin.is_empty() && (self.skin[a].len() > 1 || self.skin[b].len() > 1))
+                {
+                    opts.protect
+                } else {
+                    1.
+                };
+                if opts.split_creases && crease_edges.contains(&key) {
+                    factor = factor.max(8.0);
                 }
-                smooth += 1;
-                let n = normals(&self.p, &self.f);
-                let mut next = self.p.clone();
-                for (i, faces) in incident.iter().enumerate() {
-                    if protected[i] || faces.is_empty() {
-                        continue;
-                    }
-                    let mut sum = V::default();
-                    let mut count = 0;
-                    for &k in faces {
-                        for j in self.f[k] {
-                            if j != i {
-                                sum = sum + (self.p[j] - self.p[i]);
-                                count += 1
+                let mut loop_factor = 1.0;
+                if opts.align_joint_loops > 0.0
+                    && !self.skin.is_empty()
+                    && !opts.bone_axes.is_empty()
+                {
+                    let d_len = d.len();
+                    if d_len > 1e-9 {
+                        let ax_a = self.vertex_bone_axis(a, &opts.bone_axes);
+                        let ax_b = self.vertex_bone_axis(b, &opts.bone_axes);
+                        let b_axis = match (ax_a, ax_b) {
+                            (Some(va), Some(vb)) => {
+                                let sum = va + if va.dot(vb) < 0.0 { -vb } else { vb };
+                                (sum.len() > 1e-6).then(|| sum.unit())
                             }
+                            (Some(va), None) => Some(va),
+                            (None, Some(vb)) => Some(vb),
+                            (None, None) => None,
+                        };
+                        if let Some(ax) = b_axis {
+                            let parallel = (d * (1.0 / d_len)).dot(ax).abs().clamp(0.0, 1.0);
+                            let orth = 1.0 - parallel;
+                            let bend_scale = if self.skin[a].len() > 1 || self.skin[b].len() > 1 {
+                                1.0
+                            } else {
+                                0.5
+                            };
+                            loop_factor = 1.0 + opts.align_joint_loops * orth * orth * bend_scale;
                         }
                     }
-                    let d = sum * (0.25 / count as f64);
-                    next[i] = self.p[i] + d - n[i] * n[i].dot(d)
                 }
-                // Backtrack the simultaneous tangent step if a skinny face would invert.
-                for _ in 0..12 {
-                    let safe = self.f.iter().all(|&f| {
-                        let [a, b, c] = f.map(|i| self.p[i]);
-                        let [x, y, z] = f.map(|i| next[i]);
-                        let n = (b - a).cross(c - a);
-                        n.dot(n) == 0. || n.dot((y - x).cross(z - x)) > 0.
-                    });
-                    if safe {
-                        self.p = next;
-                        break;
-                    }
-                    for (p, old) in next.iter_mut().zip(&self.p) {
-                        *p = p.lerp(*old, 0.5)
-                    }
-                }
-                continue;
-            }
-            let mut candidates = Vec::with_capacity(edges.len());
-            for ((a, b), (count, _)) in edges {
-                if singular[a]
-                    || singular[b]
-                    || boundary_degree[a] > 2
-                    || boundary_degree[b] > 2
-                    || (incident[a].len() == 1 && incident[b].len() == 1)
-                {
-                    continue;
-                }
-                if count > 2 || boundary[a] != boundary[b] || (boundary[a] && count != 1) {
-                    continue;
-                }
-                let q = std::array::from_fn::<_, 10, _>(|i| quad[a][i] + quad[b][i]);
-                let x = self.p[a];
-                let y = self.p[b];
+                factor * loop_factor
+            };
+            let solve_t = |q: &[f64; 10], x: V, y: V, pin: Option<f64>| -> (f64, f64) {
                 let cost = |p: V| {
                     let [x, y, z] = p.a();
                     q[0] * x * x
@@ -266,41 +789,160 @@ impl Geometry {
                         + 2. * q[8] * z
                         + q[9]
                 };
-                let (l, r, mid) = (cost(x), cost(y), cost(x.lerp(y, 0.5)));
-                let curvature = 2. * (l + r - 2. * mid);
-                let t = if curvature > 1e-14 {
-                    (0.5 + (l - r) / (2. * curvature)).clamp(0., 1.)
-                } else {
-                    0.5
-                };
+                let t = pin.unwrap_or_else(|| {
+                    let (l, r, mid) = (cost(x), cost(y), cost(x.lerp(y, 0.5)));
+                    let curvature = 2. * (l + r - 2. * mid);
+                    if curvature > 1e-14 {
+                        (0.5 + (l - r) / (2. * curvature)).clamp(0., 1.)
+                    } else {
+                        0.5
+                    }
+                });
                 let d = y - x;
-                let factor = if protected[a]
-                    || protected[b]
-                    || (!self.skin.is_empty() && (self.skin[a].len() > 1 || self.skin[b].len() > 1))
+                (t, cost(x.lerp(y, t)).max(0.) + d.dot(d) * 0.001)
+            };
+
+            for (&(a, b), &(count, _)) in &edges {
+                if singular[a] || singular[b] || (incident[a].len() == 1 && incident[b].len() == 1)
                 {
-                    protect
+                    continue;
+                }
+                if !seam[a] && !seam[b] {
+                    if boundary_degree[a] > 2
+                        || boundary_degree[b] > 2
+                        || count > 2
+                        || boundary[a] != boundary[b]
+                        || (boundary[a] && count != 1)
+                    {
+                        continue;
+                    }
+                    let q = std::array::from_fn::<_, 10, _>(|i| quad[a][i] + quad[b][i]);
+                    let pin = (opts.crease_angle_deg < 179.9 && on_crease[a] != on_crease[b])
+                        .then_some(if on_crease[a] { 0.0 } else { 1.0 });
+                    let (t, base_cost) = solve_t(&q, self.p[a], self.p[b], pin);
+                    let w = eval_edge_factor(a, b, (a, b));
+                    candidates.push(CollapseCand {
+                        cost: base_cost * w,
+                        t,
+                        twins: vec![(a, b, count)],
+                    });
+                } else if seam[a] != seam[b] {
+                    if count != 2 || spatial_boundary[a] || spatial_boundary[b] {
+                        continue;
+                    }
+                    // Pin to the seam vertex so coincident twin seam vertices stay stationary.
+                    let pin = Some(if seam[a] { 0.0 } else { 1.0 });
+                    let q = std::array::from_fn::<_, 10, _>(|i| quad[a][i] + quad[b][i]);
+                    let (t, base_cost) = solve_t(&q, self.p[a], self.p[b], pin);
+                    let w = eval_edge_factor(a, b, (a, b));
+                    candidates.push(CollapseCand {
+                        cost: base_cost * w,
+                        t,
+                        twins: vec![(a, b, count)],
+                    });
                 } else {
-                    1.
-                };
-                candidates.push((
-                    (cost(x.lerp(y, t)).max(0.) + d.dot(d) * 0.001) * factor,
-                    a,
-                    b,
-                    t,
-                    count,
-                ));
+                    let (ka, kb) = (pos_keys[a], pos_keys[b]);
+                    if ka == kb {
+                        continue;
+                    }
+                    let skey = if ka <= kb { (ka, kb) } else { (kb, ka) };
+                    if !seen_seam_edges.insert(skey) {
+                        continue;
+                    }
+                    let group_a = &pos_groups[&ka];
+                    let group_b = &pos_groups[&kb];
+                    let mut twins = Vec::new();
+                    let mut used_b = BTreeSet::new();
+                    let mut ok = true;
+                    for &ak in group_a {
+                        let mut matched: Option<(usize, usize)> = None;
+                        for &bk in group_b {
+                            let ekey = (ak.min(bk), ak.max(bk));
+                            if let Some(&(ck, _)) = edges.get(&ekey) {
+                                if matched.is_some() || !used_b.insert(bk) || ck > 2 || singular[bk]
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                matched = Some((bk, ck));
+                            }
+                        }
+                        if !ok || singular[ak] {
+                            ok = false;
+                            break;
+                        }
+                        if let Some((bk, ck)) = matched {
+                            if spatial_boundary[ak] != spatial_boundary[bk]
+                                || (incident[ak].len() == 1 && incident[bk].len() == 1)
+                            {
+                                ok = false;
+                                break;
+                            }
+                            twins.push((ak, bk, ck));
+                        }
+                    }
+                    let scount = spatial_edges.get(&skey).copied().unwrap_or(0);
+                    if !ok
+                        || twins.is_empty()
+                        || (spatial_boundary[a] && scount != 1)
+                        || (!spatial_boundary[a] && scount != 2)
+                    {
+                        continue;
+                    }
+                    let all_a_paired = twins.len() == group_a.len();
+                    let all_b_paired = twins.len() == group_b.len();
+                    if !all_a_paired && !all_b_paired {
+                        continue;
+                    }
+                    let pin = if all_a_paired && all_b_paired {
+                        let ca = twins.iter().any(|&(ak, _, _)| on_crease[ak]);
+                        let cb = twins.iter().any(|&(_, bk, _)| on_crease[bk]);
+                        (opts.crease_angle_deg < 179.9 && ca != cb).then_some(if ca {
+                            0.0
+                        } else {
+                            1.0
+                        })
+                    } else if all_b_paired {
+                        Some(0.0)
+                    } else {
+                        Some(1.0)
+                    };
+                    let mut q = [0.0; 10];
+                    let mut w = 1.0_f64;
+                    for &(ak, bk, _) in &twins {
+                        for k in 0..10 {
+                            q[k] += quad[ak][k] + quad[bk][k];
+                        }
+                        w = w.max(eval_edge_factor(ak, bk, (ak.min(bk), ak.max(bk))));
+                    }
+                    let (t, base_cost) = solve_t(&q, self.p[a], self.p[b], pin);
+                    candidates.push(CollapseCand {
+                        cost: base_cost * w,
+                        t,
+                        twins,
+                    });
+                }
             }
             candidates.sort_unstable_by(|a, b| {
-                a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
+                a.cost
+                    .total_cmp(&b.cost)
+                    .then(a.twins[0].0.cmp(&b.twins[0].0))
+                    .then(a.twins[0].1.cmp(&b.twins[0].1))
             });
             let mut locked = vec![false; self.p.len()];
             let mut parent: Vec<_> = (0..self.p.len()).collect();
             let mut left = self.f.len();
-            for (_, a, b, t, count) in candidates {
-                if left <= target {
+            for cand in candidates {
+                if left <= opts.target {
                     break;
                 }
-                if locked[a] || locked[b] || left <= count {
+                let removed: usize = cand.twins.iter().map(|t| t.2).sum();
+                if left <= removed
+                    || cand
+                        .twins
+                        .iter()
+                        .any(|&(ak, bk, _)| locked[ak] || locked[bk])
+                {
                     continue;
                 }
                 let neighbors = |i: usize| {
@@ -310,52 +952,85 @@ impl Geometry {
                         .filter(|&v| v != i)
                         .collect::<BTreeSet<_>>()
                 };
-                let (na, nb) = (neighbors(a), neighbors(b));
-                if na.intersection(&nb).count() != count {
+                let mut pair_nbrs = Vec::with_capacity(cand.twins.len());
+                let mut link_ok = true;
+                for &(ak, bk, ck) in &cand.twins {
+                    let (na, nb) = (neighbors(ak), neighbors(bk));
+                    if na.intersection(&nb).count() != ck {
+                        link_ok = false;
+                        break;
+                    }
+                    pair_nbrs.push((na, nb));
+                }
+                if !link_ok {
                     continue;
                 }
-                let new = self.p[a].lerp(self.p[b], t);
+                let (a0, b0, _) = cand.twins[0];
+                let new = self.p[a0].lerp(self.p[b0], cand.t);
+                let mut b_to_a = BTreeMap::new();
+                let mut moved = BTreeSet::new();
+                let mut check_faces = BTreeSet::new();
+                for &(ak, bk, _) in &cand.twins {
+                    b_to_a.insert(bk, ak);
+                    moved.insert(ak);
+                    moved.insert(bk);
+                    for &fi in incident[ak].iter().chain(&incident[bk]) {
+                        check_faces.insert(fi);
+                    }
+                }
                 let mut seen = BTreeSet::new();
-                let valid = incident[a].iter().chain(&incident[b]).all(|&k| {
+                let valid = check_faces.into_iter().all(|k| {
                     let f = self.f[k];
-                    if f.contains(&a) && f.contains(&b) {
+                    let collapses = cand
+                        .twins
+                        .iter()
+                        .any(|&(ak, bk, _)| f.contains(&ak) && f.contains(&bk));
+                    if collapses {
                         return true;
                     }
-                    let mut ids = f.map(|i| if i == b { a } else { i });
+                    let mut ids = f.map(|i| b_to_a.get(&i).copied().unwrap_or(i));
                     ids.sort();
                     if !seen.insert(ids) {
                         return false;
                     }
                     let [x, y, z] = f.map(|i| self.p[i]);
-                    let [u, v, w] = f.map(|i| if i == a || i == b { new } else { self.p[i] });
+                    let [u, v, w] = f.map(|i| if moved.contains(&i) { new } else { self.p[i] });
                     (y - x).cross(z - x).dot((v - u).cross(w - u)) > 0.
                 });
                 if !valid {
                     continue;
                 }
-                for &i in na.union(&nb) {
-                    locked[i] = true
-                }
-                parent[b] = a;
-                self.p[a] = new;
-                left -= count;
-                seam[a] |= seam[b];
-                for k in 0..10 {
-                    quad[a][k] += quad[b][k]
-                }
-                for attr in &mut self.attrs {
-                    for k in 0..attr.width {
-                        attr.values[a][k] += (attr.values[b][k] - attr.values[a][k]) * t
+                for (na, nb) in pair_nbrs {
+                    for &i in na.union(&nb) {
+                        locked[i] = true;
                     }
                 }
-                if !self.skin.is_empty() {
-                    self.skin[a] = weights(&self.skin[a], &self.skin[b], t)
+                for &(ak, bk, _) in &cand.twins {
+                    for &pk in &[pos_keys[ak], pos_keys[bk]] {
+                        for &twin_v in &pos_groups[&pk] {
+                            locked[twin_v] = true;
+                        }
+                    }
+                }
+                for (ak, bk, ck) in cand.twins {
+                    parent[bk] = ak;
+                    self.p[ak] = new;
+                    left -= ck;
+                    for k in 0..10 {
+                        quad[ak][k] += quad[bk][k];
+                    }
+                    for attr in &mut self.attrs {
+                        for k in 0..attr.width {
+                            attr.values[ak][k] +=
+                                (attr.values[bk][k] - attr.values[ak][k]) * cand.t;
+                        }
+                    }
+                    if !self.skin.is_empty() {
+                        self.skin[ak] = weights(&self.skin[ak], &self.skin[bk], cand.t);
+                    }
                 }
             }
             if self.f.len() == left {
-                if iters == 0 {
-                    break;
-                }
                 exhausted = true;
                 continue;
             }
@@ -367,8 +1042,36 @@ impl Geometry {
             crate::system::check_canceled()?;
             crate::tick()?
         }
+        let mut stats = PurifyStats {
+            taubin_iters: opts.smooth_iters,
+            ..Default::default()
+        };
+        let vol_initial = crate::mesh_health::signed_volume(&self.p, &self.f);
+        if opts.purify_slivers {
+            stats.edge_flips += self.purify_edge_flips(crease_cos, opts.edge_flip_iters);
+            let (vb, va) = self.taubin_smooth(crease_cos, opts.smooth_iters, vol_initial);
+            stats.volume_before = vb;
+            stats.volume_after = va;
+            if opts.smooth_iters > 0 {
+                let extra = self.purify_edge_flips(crease_cos, opts.edge_flip_iters.min(2));
+                stats.edge_flips += extra;
+                if extra > 0 {
+                    let locked = self.taubin_locked_mask(crease_cos);
+                    stats.volume_after = self.restore_closed_volume(&locked, vol_initial);
+                } else {
+                    stats.volume_after = crate::mesh_health::signed_volume(&self.p, &self.f);
+                }
+            }
+        } else {
+            let (vb, va) = self.taubin_smooth(crease_cos, opts.smooth_iters, vol_initial);
+            stats.volume_before = vb;
+            stats.volume_after = va;
+        }
+        if opts.split_creases {
+            self.apply_crease_normals(crease_cos);
+        }
         self.compact();
-        Ok(())
+        Ok(stats)
     }
     fn compact(&mut self) {
         let mut ids = vec![];
@@ -683,11 +1386,63 @@ pub fn tool_path(j: &J) -> R<PathBuf> {
             })
     })
 }
+fn mesh_bone_axes(m: &Model, mesh: &Mesh, ws: &[crate::math::M]) -> BTreeMap<usize, V> {
+    let mut children = vec![Vec::<usize>::new(); m.names.len()];
+    for (idx, p) in m.parent.iter().enumerate() {
+        if let Some(parent) = p {
+            children[*parent].push(idx);
+        }
+    }
+    let skin_nodes: BTreeSet<usize> = mesh.binds.iter().map(|&(j, _)| j).collect();
+    let xf = ws[mesh.node];
+    let [cx, cy, cz] = xf.0;
+    let inv_valid = cx.dot(cy.cross(cz)).abs() > 1e-12;
+    let mut axes = BTreeMap::new();
+    for (bind_idx, &(joint, _)) in mesh.binds.iter().enumerate() {
+        let mut dir_world = V::default();
+        let skin_kids: Vec<usize> = children[joint]
+            .iter()
+            .copied()
+            .filter(|c| skin_nodes.contains(c))
+            .collect();
+        let used_kids = if skin_kids.is_empty() {
+            &children[joint][..]
+        } else {
+            &skin_kids[..]
+        };
+        for &c in used_kids {
+            dir_world = dir_world + (ws[c].1 - ws[joint].1);
+        }
+        if dir_world.len() <= 1e-8
+            && let Some(p) = m.parent[joint]
+        {
+            dir_world = ws[joint].1 - ws[p].1;
+        }
+        if dir_world.len() <= 1e-8 {
+            continue;
+        }
+        let local = if inv_valid {
+            xf.inv_dir(dir_world)
+        } else {
+            dir_world
+        };
+        if local.len() > 1e-8 {
+            axes.insert(bind_idx, local.unit());
+        }
+    }
+    axes
+}
+
 pub fn execute(m: &Model, j: &J) -> R<J> {
     let mode = j["mode"].s().unwrap_or("skin_aware");
     let ratio = j["ratio"].opt_f(0.5)?;
     let protect = j["joint_protect"].opt_f(4.)?;
     let iters = j["smooth_iters"].opt_u(1)?;
+    let align_joint_loops = j["align_joint_loops"].opt_f(0.)?;
+    let split_creases = j["crease_angle_deg"] != J::Null;
+    let crease_angle_deg = j["crease_angle_deg"].opt_f(45.)?;
+    let purify_slivers = j["purify_slivers"] != J::Bool(false);
+    let edge_flip_iters = j["edge_flip_iters"].opt_u(4)?;
     let skin = j["preserve_skin"] != J::Bool(false);
     let unwrap = if j["unwrap_uv"] == J::Null {
         mode == "voxel"
@@ -698,6 +1453,9 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         || !(0.05..=1.).contains(&ratio)
         || protect < 1.
         || iters > 10
+        || !(0.0..=10.).contains(&align_joint_loops)
+        || !(0.0..=180.).contains(&crease_angle_deg)
+        || edge_flip_iters > 20
         || j["voxel_size"].opt_f(0.)? < 0.
     {
         return fail("invalid retopo options");
@@ -710,10 +1468,16 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
     if goal == 0 {
         return fail("target_faces must be positive");
     }
+    let health_before = crate::mesh_health::analyze_model(m);
+    let ws = m.world(&m.rest);
     let dst = Path::new(j["output"].s()?);
     let mut doc = m.doc.clone();
     let mut bin = m.bin.clone();
     let (mut after, mut va, mut vb) = (0, 0, 0);
+    let mut total_flips = 0usize;
+    let mut taubin_iters = 0usize;
+    let mut vol_before_sum = 0.0;
+    let mut vol_after_sum = 0.0;
     let mut group = BTreeMap::<usize, Vec<&Mesh>>::new();
     for mesh in &m.meshes {
         group.entry(mesh.node).or_default().push(mesh)
@@ -736,7 +1500,26 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                     ((goal as f64 * g.f.len() as f64 / before as f64).round() as usize).max(1);
                 vb += g.p.len();
                 if mode == "skin_aware" {
-                    g.simplify(target, protect, iters)?;
+                    let opts = SimplifyOpts {
+                        target,
+                        protect,
+                        smooth_iters: iters,
+                        align_joint_loops,
+                        crease_angle_deg,
+                        split_creases,
+                        purify_slivers,
+                        edge_flip_iters,
+                        bone_axes: if align_joint_loops > 0.0 {
+                            mesh_bone_axes(m, mesh, &ws)
+                        } else {
+                            BTreeMap::new()
+                        },
+                    };
+                    let st = g.simplify(&opts)?;
+                    total_flips += st.edge_flips;
+                    taubin_iters = taubin_iters.max(st.taubin_iters);
+                    vol_before_sum += st.volume_before;
+                    vol_after_sum += st.volume_after;
                     if unwrap {
                         g.atlas()
                     }
@@ -785,8 +1568,21 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
         bin = compact_buffers(&mut doc, &bin)?;
     }
     let out = crate::model::write_glb(doc, &bin, &[], dst)?;
-    Model::load(&out.tmp)?;
+    let reloaded = Model::load(&out.tmp)?;
+    let health_after = crate::mesh_health::analyze_model(&reloaded);
     out.finish()?;
+    let vol_drift_pct = if vol_before_sum.abs() > 1e-9 {
+        ((100.0 * (vol_after_sum - vol_before_sum).abs() / vol_before_sum.abs()) * 10_000.0).round()
+            / 10_000.0
+    } else if health_before.signed_volume.abs() > 1e-9 {
+        ((100.0 * (health_after.signed_volume - health_before.signed_volume).abs()
+            / health_before.signed_volume.abs())
+            * 10_000.0)
+            .round()
+            / 10_000.0
+    } else {
+        0.0
+    };
     Ok(obj([
         ("faces_before", num(before)),
         ("faces_after", num(after)),
@@ -802,5 +1598,15 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             J::Bool(skin && m.meshes.iter().any(|m| !m.binds.is_empty())),
         ),
         ("uv_generated", J::Bool(unwrap)),
+        (
+            "purify_stats",
+            obj([
+                ("edge_flips", num(total_flips)),
+                ("taubin_iters", num(taubin_iters)),
+                ("volume_drift_pct", J::Num(vol_drift_pct)),
+            ]),
+        ),
+        ("mesh_health_before", health_before.to_json()),
+        ("mesh_health", health_after.to_json()),
     ]))
 }

@@ -1,0 +1,826 @@
+#![allow(dead_code, clippy::too_many_arguments)]
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::ptr::null;
+
+pub(crate) type GLuint = u32;
+pub(crate) type GLint = i32;
+pub(crate) type GLsizei = i32;
+pub(crate) type GLenum = u32;
+pub(crate) type GLfloat = f32;
+pub(crate) type GLdouble = f64;
+pub(crate) type GLbitfield = u32;
+pub(crate) type GLboolean = u8;
+pub(crate) type GLsizeiptr = isize;
+pub(crate) type GLintptr = isize;
+pub(crate) type GLubyte = u8;
+
+pub(crate) const GL_FALSE: GLboolean = 0;
+pub(crate) const GL_TRUE: GLboolean = 1;
+pub(crate) const GL_NONE: GLenum = 0;
+pub(crate) const GL_NO_ERROR: GLenum = 0;
+
+pub(crate) const GL_DEPTH_BUFFER_BIT: GLbitfield = 0x0000_0100;
+pub(crate) const GL_COLOR_BUFFER_BIT: GLbitfield = 0x0000_4000;
+
+pub(crate) const GL_TRIANGLES: GLenum = 0x0004;
+pub(crate) const GL_UNSIGNED_BYTE: GLenum = 0x1401;
+pub(crate) const GL_INT: GLenum = 0x1404;
+pub(crate) const GL_UNSIGNED_INT: GLenum = 0x1405;
+pub(crate) const GL_FLOAT: GLenum = 0x1406;
+
+pub(crate) const GL_LESS: GLenum = 0x0201;
+pub(crate) const GL_LEQUAL: GLenum = 0x0203;
+pub(crate) const GL_GREATER: GLenum = 0x0204;
+pub(crate) const GL_ALWAYS: GLenum = 0x0207;
+
+pub(crate) const GL_ZERO: GLenum = 0;
+pub(crate) const GL_ONE: GLenum = 1;
+pub(crate) const GL_SRC_ALPHA: GLenum = 0x0302;
+pub(crate) const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
+pub(crate) const GL_ONE_MINUS_SRC_COLOR: GLenum = 0x0301;
+pub(crate) const GL_FUNC_ADD: GLenum = 0x8006;
+
+pub(crate) const GL_FRONT: GLenum = 0x0404;
+pub(crate) const GL_BACK: GLenum = 0x0405;
+pub(crate) const GL_CW: GLenum = 0x0900;
+pub(crate) const GL_CCW: GLenum = 0x0901;
+
+pub(crate) const GL_CULL_FACE: GLenum = 0x0B44;
+pub(crate) const GL_DEPTH_TEST: GLenum = 0x0B71;
+pub(crate) const GL_BLEND: GLenum = 0x0BE2;
+pub(crate) const GL_SCISSOR_TEST: GLenum = 0x0C11;
+
+pub(crate) const GL_PACK_ALIGNMENT: GLenum = 0x0D05;
+pub(crate) const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
+pub(crate) const GL_MAX_TEXTURE_SIZE: GLenum = 0x0D33;
+pub(crate) const GL_MAX_COLOR_ATTACHMENTS: GLenum = 0x8CDF;
+
+pub(crate) const GL_VENDOR: GLenum = 0x1F00;
+pub(crate) const GL_RENDERER: GLenum = 0x1F01;
+pub(crate) const GL_VERSION: GLenum = 0x1F02;
+
+pub(crate) const GL_TEXTURE_2D: GLenum = 0x0DE1;
+pub(crate) const GL_TEXTURE_2D_ARRAY: GLenum = 0x8C1A;
+pub(crate) const GL_TEXTURE0: GLenum = 0x84C0;
+pub(crate) const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
+pub(crate) const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
+pub(crate) const GL_TEXTURE_WRAP_S: GLenum = 0x2802;
+pub(crate) const GL_TEXTURE_WRAP_T: GLenum = 0x2803;
+pub(crate) const GL_TEXTURE_MAX_LEVEL: GLenum = 0x813D;
+pub(crate) const GL_NEAREST: GLenum = 0x2600;
+pub(crate) const GL_LINEAR: GLenum = 0x2601;
+pub(crate) const GL_LINEAR_MIPMAP_LINEAR: GLenum = 0x2703;
+pub(crate) const GL_REPEAT: GLenum = 0x2901;
+pub(crate) const GL_CLAMP_TO_EDGE: GLenum = 0x812F;
+pub(crate) const GL_MIRRORED_REPEAT: GLenum = 0x8370;
+
+pub(crate) const GL_DEPTH_COMPONENT: GLenum = 0x1902;
+pub(crate) const GL_RED: GLenum = 0x1903;
+pub(crate) const GL_RGB: GLenum = 0x1907;
+pub(crate) const GL_RGBA: GLenum = 0x1908;
+pub(crate) const GL_R8: GLenum = 0x8229;
+pub(crate) const GL_R32F: GLenum = 0x822E;
+pub(crate) const GL_RGB8: GLenum = 0x8051;
+pub(crate) const GL_RGBA8: GLenum = 0x8058;
+pub(crate) const GL_RGBA16F: GLenum = 0x881A;
+pub(crate) const GL_RGB32F: GLenum = 0x8815;
+pub(crate) const GL_RGBA32F: GLenum = 0x8814;
+pub(crate) const GL_DEPTH_COMPONENT24: GLenum = 0x81A6;
+pub(crate) const GL_DEPTH_COMPONENT32F: GLenum = 0x8CAC;
+
+pub(crate) const GL_ARRAY_BUFFER: GLenum = 0x8892;
+pub(crate) const GL_ELEMENT_ARRAY_BUFFER: GLenum = 0x8893;
+pub(crate) const GL_PIXEL_PACK_BUFFER: GLenum = 0x88EB;
+pub(crate) const GL_STATIC_DRAW: GLenum = 0x88E4;
+pub(crate) const GL_DYNAMIC_DRAW: GLenum = 0x88E8;
+pub(crate) const GL_STREAM_DRAW: GLenum = 0x88E0;
+pub(crate) const GL_STREAM_READ: GLenum = 0x88E1;
+pub(crate) const GL_READ_ONLY: GLenum = 0x88B8;
+
+pub(crate) const GL_VERTEX_SHADER: GLenum = 0x8B31;
+pub(crate) const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
+pub(crate) const GL_COMPILE_STATUS: GLenum = 0x8B81;
+pub(crate) const GL_LINK_STATUS: GLenum = 0x8B82;
+pub(crate) const GL_INFO_LOG_LENGTH: GLenum = 0x8B84;
+
+pub(crate) const GL_FRAMEBUFFER: GLenum = 0x8D40;
+pub(crate) const GL_READ_FRAMEBUFFER: GLenum = 0x8CA8;
+pub(crate) const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
+pub(crate) const GL_COLOR_ATTACHMENT1: GLenum = 0x8CE1;
+pub(crate) const GL_COLOR_ATTACHMENT2: GLenum = 0x8CE2;
+pub(crate) const GL_COLOR_ATTACHMENT3: GLenum = 0x8CE3;
+pub(crate) const GL_COLOR_ATTACHMENT4: GLenum = 0x8CE4;
+pub(crate) const GL_COLOR_ATTACHMENT5: GLenum = 0x8CE5;
+pub(crate) const GL_DEPTH_ATTACHMENT: GLenum = 0x8D00;
+pub(crate) const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
+
+pub(crate) struct Gl {
+    get_error: unsafe extern "system" fn() -> GLenum,
+    get_integerv: unsafe extern "system" fn(GLenum, *mut GLint),
+    get_string: unsafe extern "system" fn(GLenum) -> *const GLubyte,
+    flush: unsafe extern "system" fn(),
+    finish: unsafe extern "system" fn(),
+    viewport: unsafe extern "system" fn(GLint, GLint, GLsizei, GLsizei),
+    enable: unsafe extern "system" fn(GLenum),
+    disable: unsafe extern "system" fn(GLenum),
+    depth_func: unsafe extern "system" fn(GLenum),
+    depth_mask: unsafe extern "system" fn(GLboolean),
+    blend_func_separate: unsafe extern "system" fn(GLenum, GLenum, GLenum, GLenum),
+    blend_equation: unsafe extern "system" fn(GLenum),
+    cull_face: unsafe extern "system" fn(GLenum),
+    front_face: unsafe extern "system" fn(GLenum),
+    color_mask: unsafe extern "system" fn(GLboolean, GLboolean, GLboolean, GLboolean),
+    pixel_store_i: unsafe extern "system" fn(GLenum, GLint),
+    clear_color: unsafe extern "system" fn(GLfloat, GLfloat, GLfloat, GLfloat),
+    clear_depth: unsafe extern "system" fn(GLdouble),
+    clear: unsafe extern "system" fn(GLbitfield),
+    draw_arrays: unsafe extern "system" fn(GLenum, GLint, GLsizei),
+    draw_elements: unsafe extern "system" fn(GLenum, GLsizei, GLenum, *const c_void),
+    draw_buffers: unsafe extern "system" fn(GLsizei, *const GLenum),
+    gen_buffers: unsafe extern "system" fn(GLsizei, *mut GLuint),
+    delete_buffers: unsafe extern "system" fn(GLsizei, *const GLuint),
+    bind_buffer: unsafe extern "system" fn(GLenum, GLuint),
+    buffer_data: unsafe extern "system" fn(GLenum, GLsizeiptr, *const c_void, GLenum),
+    buffer_sub_data: unsafe extern "system" fn(GLenum, GLintptr, GLsizeiptr, *const c_void),
+    get_buffer_sub_data: unsafe extern "system" fn(GLenum, GLintptr, GLsizeiptr, *mut c_void),
+    gen_vertex_arrays: unsafe extern "system" fn(GLsizei, *mut GLuint),
+    delete_vertex_arrays: unsafe extern "system" fn(GLsizei, *const GLuint),
+    bind_vertex_array: unsafe extern "system" fn(GLuint),
+    vertex_attrib_pointer:
+        unsafe extern "system" fn(GLuint, GLint, GLenum, GLboolean, GLsizei, *const c_void),
+    vertex_attrib_i_pointer:
+        unsafe extern "system" fn(GLuint, GLint, GLenum, GLsizei, *const c_void),
+    enable_vertex_attrib_array: unsafe extern "system" fn(GLuint),
+    create_shader: unsafe extern "system" fn(GLenum) -> GLuint,
+    delete_shader: unsafe extern "system" fn(GLuint),
+    shader_source: unsafe extern "system" fn(GLuint, GLsizei, *const *const c_char, *const GLint),
+    compile_shader: unsafe extern "system" fn(GLuint),
+    get_shader_iv: unsafe extern "system" fn(GLuint, GLenum, *mut GLint),
+    get_shader_info_log: unsafe extern "system" fn(GLuint, GLsizei, *mut GLsizei, *mut c_char),
+    create_program: unsafe extern "system" fn() -> GLuint,
+    delete_program: unsafe extern "system" fn(GLuint),
+    attach_shader: unsafe extern "system" fn(GLuint, GLuint),
+    link_program: unsafe extern "system" fn(GLuint),
+    get_program_iv: unsafe extern "system" fn(GLuint, GLenum, *mut GLint),
+    get_program_info_log: unsafe extern "system" fn(GLuint, GLsizei, *mut GLsizei, *mut c_char),
+    use_program: unsafe extern "system" fn(GLuint),
+    get_uniform_location: unsafe extern "system" fn(GLuint, *const c_char) -> GLint,
+    uniform_1i: unsafe extern "system" fn(GLint, GLint),
+    uniform_1ui: unsafe extern "system" fn(GLint, GLuint),
+    uniform_4i: unsafe extern "system" fn(GLint, GLint, GLint, GLint, GLint),
+    uniform_1iv: unsafe extern "system" fn(GLint, GLsizei, *const GLint),
+    uniform_1f: unsafe extern "system" fn(GLint, GLfloat),
+    uniform_2f: unsafe extern "system" fn(GLint, GLfloat, GLfloat),
+    uniform_3f: unsafe extern "system" fn(GLint, GLfloat, GLfloat, GLfloat),
+    uniform_4f: unsafe extern "system" fn(GLint, GLfloat, GLfloat, GLfloat, GLfloat),
+    uniform_1fv: unsafe extern "system" fn(GLint, GLsizei, *const GLfloat),
+    uniform_3fv: unsafe extern "system" fn(GLint, GLsizei, *const GLfloat),
+    uniform_4fv: unsafe extern "system" fn(GLint, GLsizei, *const GLfloat),
+    uniform_matrix_4fv: unsafe extern "system" fn(GLint, GLsizei, GLboolean, *const GLfloat),
+    gen_textures: unsafe extern "system" fn(GLsizei, *mut GLuint),
+    delete_textures: unsafe extern "system" fn(GLsizei, *const GLuint),
+    active_texture: unsafe extern "system" fn(GLenum),
+    bind_texture: unsafe extern "system" fn(GLenum, GLuint),
+    tex_image_2d: unsafe extern "system" fn(
+        GLenum,
+        GLint,
+        GLint,
+        GLsizei,
+        GLsizei,
+        GLint,
+        GLenum,
+        GLenum,
+        *const c_void,
+    ),
+    tex_sub_image_2d: unsafe extern "system" fn(
+        GLenum,
+        GLint,
+        GLint,
+        GLint,
+        GLsizei,
+        GLsizei,
+        GLenum,
+        GLenum,
+        *const c_void,
+    ),
+    tex_image_3d: unsafe extern "system" fn(
+        GLenum,
+        GLint,
+        GLint,
+        GLsizei,
+        GLsizei,
+        GLsizei,
+        GLint,
+        GLenum,
+        GLenum,
+        *const c_void,
+    ),
+    tex_sub_image_3d: unsafe extern "system" fn(
+        GLenum,
+        GLint,
+        GLint,
+        GLint,
+        GLint,
+        GLsizei,
+        GLsizei,
+        GLsizei,
+        GLenum,
+        GLenum,
+        *const c_void,
+    ),
+    tex_parameter_i: unsafe extern "system" fn(GLenum, GLenum, GLint),
+    tex_parameter_f: unsafe extern "system" fn(GLenum, GLenum, GLfloat),
+    generate_mipmap: unsafe extern "system" fn(GLenum),
+    gen_framebuffers: unsafe extern "system" fn(GLsizei, *mut GLuint),
+    delete_framebuffers: unsafe extern "system" fn(GLsizei, *const GLuint),
+    bind_framebuffer: unsafe extern "system" fn(GLenum, GLuint),
+    framebuffer_texture_2d: unsafe extern "system" fn(GLenum, GLenum, GLenum, GLuint, GLint),
+    framebuffer_texture_layer: unsafe extern "system" fn(GLenum, GLenum, GLuint, GLint, GLint),
+    check_framebuffer_status: unsafe extern "system" fn(GLenum) -> GLenum,
+    read_buffer: unsafe extern "system" fn(GLenum),
+    read_pixels:
+        unsafe extern "system" fn(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, *mut c_void),
+    uniform_cache: RefCell<HashMap<(GLuint, &'static str), GLint>>,
+}
+
+impl Gl {
+    pub(crate) fn load(mut get_proc: impl FnMut(&str) -> *const c_void) -> Result<Self, String> {
+        unsafe fn sym<T: Copy>(
+            get_proc: &mut impl FnMut(&str) -> *const c_void,
+            name: &str,
+        ) -> Result<T, String> {
+            let ptr = get_proc(name);
+            if ptr.is_null() {
+                return Err(format!("missing OpenGL symbol: {name}"));
+            }
+            Ok(unsafe { std::mem::transmute_copy(&ptr) })
+        }
+        unsafe {
+            Ok(Self {
+                get_error: sym(&mut get_proc, "glGetError")?,
+                get_integerv: sym(&mut get_proc, "glGetIntegerv")?,
+                get_string: sym(&mut get_proc, "glGetString")?,
+                flush: sym(&mut get_proc, "glFlush")?,
+                finish: sym(&mut get_proc, "glFinish")?,
+                viewport: sym(&mut get_proc, "glViewport")?,
+                enable: sym(&mut get_proc, "glEnable")?,
+                disable: sym(&mut get_proc, "glDisable")?,
+                depth_func: sym(&mut get_proc, "glDepthFunc")?,
+                depth_mask: sym(&mut get_proc, "glDepthMask")?,
+                blend_func_separate: sym(&mut get_proc, "glBlendFuncSeparate")?,
+                blend_equation: sym(&mut get_proc, "glBlendEquation")?,
+                cull_face: sym(&mut get_proc, "glCullFace")?,
+                front_face: sym(&mut get_proc, "glFrontFace")?,
+                color_mask: sym(&mut get_proc, "glColorMask")?,
+                pixel_store_i: sym(&mut get_proc, "glPixelStorei")?,
+                clear_color: sym(&mut get_proc, "glClearColor")?,
+                clear_depth: sym(&mut get_proc, "glClearDepth")?,
+                clear: sym(&mut get_proc, "glClear")?,
+                draw_arrays: sym(&mut get_proc, "glDrawArrays")?,
+                draw_elements: sym(&mut get_proc, "glDrawElements")?,
+                draw_buffers: sym(&mut get_proc, "glDrawBuffers")?,
+                gen_buffers: sym(&mut get_proc, "glGenBuffers")?,
+                delete_buffers: sym(&mut get_proc, "glDeleteBuffers")?,
+                bind_buffer: sym(&mut get_proc, "glBindBuffer")?,
+                buffer_data: sym(&mut get_proc, "glBufferData")?,
+                buffer_sub_data: sym(&mut get_proc, "glBufferSubData")?,
+                get_buffer_sub_data: sym(&mut get_proc, "glGetBufferSubData")?,
+                gen_vertex_arrays: sym(&mut get_proc, "glGenVertexArrays")?,
+                delete_vertex_arrays: sym(&mut get_proc, "glDeleteVertexArrays")?,
+                bind_vertex_array: sym(&mut get_proc, "glBindVertexArray")?,
+                vertex_attrib_pointer: sym(&mut get_proc, "glVertexAttribPointer")?,
+                vertex_attrib_i_pointer: sym(&mut get_proc, "glVertexAttribIPointer")?,
+                enable_vertex_attrib_array: sym(&mut get_proc, "glEnableVertexAttribArray")?,
+                create_shader: sym(&mut get_proc, "glCreateShader")?,
+                delete_shader: sym(&mut get_proc, "glDeleteShader")?,
+                shader_source: sym(&mut get_proc, "glShaderSource")?,
+                compile_shader: sym(&mut get_proc, "glCompileShader")?,
+                get_shader_iv: sym(&mut get_proc, "glGetShaderiv")?,
+                get_shader_info_log: sym(&mut get_proc, "glGetShaderInfoLog")?,
+                create_program: sym(&mut get_proc, "glCreateProgram")?,
+                delete_program: sym(&mut get_proc, "glDeleteProgram")?,
+                attach_shader: sym(&mut get_proc, "glAttachShader")?,
+                link_program: sym(&mut get_proc, "glLinkProgram")?,
+                get_program_iv: sym(&mut get_proc, "glGetProgramiv")?,
+                get_program_info_log: sym(&mut get_proc, "glGetProgramInfoLog")?,
+                use_program: sym(&mut get_proc, "glUseProgram")?,
+                get_uniform_location: sym(&mut get_proc, "glGetUniformLocation")?,
+                uniform_1i: sym(&mut get_proc, "glUniform1i")?,
+                uniform_1ui: sym(&mut get_proc, "glUniform1ui")?,
+                uniform_4i: sym(&mut get_proc, "glUniform4i")?,
+                uniform_1iv: sym(&mut get_proc, "glUniform1iv")?,
+                uniform_1f: sym(&mut get_proc, "glUniform1f")?,
+                uniform_2f: sym(&mut get_proc, "glUniform2f")?,
+                uniform_3f: sym(&mut get_proc, "glUniform3f")?,
+                uniform_4f: sym(&mut get_proc, "glUniform4f")?,
+                uniform_1fv: sym(&mut get_proc, "glUniform1fv")?,
+                uniform_3fv: sym(&mut get_proc, "glUniform3fv")?,
+                uniform_4fv: sym(&mut get_proc, "glUniform4fv")?,
+                uniform_matrix_4fv: sym(&mut get_proc, "glUniformMatrix4fv")?,
+                gen_textures: sym(&mut get_proc, "glGenTextures")?,
+                delete_textures: sym(&mut get_proc, "glDeleteTextures")?,
+                active_texture: sym(&mut get_proc, "glActiveTexture")?,
+                bind_texture: sym(&mut get_proc, "glBindTexture")?,
+                tex_image_2d: sym(&mut get_proc, "glTexImage2D")?,
+                tex_sub_image_2d: sym(&mut get_proc, "glTexSubImage2D")?,
+                tex_image_3d: sym(&mut get_proc, "glTexImage3D")?,
+                tex_sub_image_3d: sym(&mut get_proc, "glTexSubImage3D")?,
+                tex_parameter_i: sym(&mut get_proc, "glTexParameteri")?,
+                tex_parameter_f: sym(&mut get_proc, "glTexParameterf")?,
+                generate_mipmap: sym(&mut get_proc, "glGenerateMipmap")?,
+                gen_framebuffers: sym(&mut get_proc, "glGenFramebuffers")?,
+                delete_framebuffers: sym(&mut get_proc, "glDeleteFramebuffers")?,
+                bind_framebuffer: sym(&mut get_proc, "glBindFramebuffer")?,
+                framebuffer_texture_2d: sym(&mut get_proc, "glFramebufferTexture2D")?,
+                framebuffer_texture_layer: sym(&mut get_proc, "glFramebufferTextureLayer")?,
+                check_framebuffer_status: sym(&mut get_proc, "glCheckFramebufferStatus")?,
+                read_buffer: sym(&mut get_proc, "glReadBuffer")?,
+                read_pixels: sym(&mut get_proc, "glReadPixels")?,
+                uniform_cache: RefCell::new(HashMap::new()),
+            })
+        }
+    }
+
+    pub(crate) fn get_error(&self) -> GLenum {
+        unsafe { (self.get_error)() }
+    }
+    pub(crate) fn get_integer(&self, pname: GLenum) -> GLint {
+        let mut val = 0;
+        unsafe { (self.get_integerv)(pname, &mut val) };
+        val
+    }
+    pub(crate) fn get_string(&self, pname: GLenum) -> String {
+        unsafe {
+            let p = (self.get_string)(pname);
+            if p.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(p.cast()).to_string_lossy().into_owned()
+            }
+        }
+    }
+    pub(crate) fn flush(&self) {
+        unsafe { (self.flush)() };
+    }
+    pub(crate) fn finish(&self) {
+        unsafe { (self.finish)() };
+    }
+    pub(crate) fn viewport(&self, x: i32, y: i32, w: i32, h: i32) {
+        unsafe { (self.viewport)(x, y, w, h) };
+    }
+    pub(crate) fn enable(&self, cap: GLenum) {
+        unsafe { (self.enable)(cap) };
+    }
+    pub(crate) fn disable(&self, cap: GLenum) {
+        unsafe { (self.disable)(cap) };
+    }
+    pub(crate) fn depth_func(&self, func: GLenum) {
+        unsafe { (self.depth_func)(func) };
+    }
+    pub(crate) fn depth_mask(&self, write: bool) {
+        unsafe { (self.depth_mask)(u8::from(write)) };
+    }
+    pub(crate) fn blend_func_separate(&self, srgb: GLenum, drgb: GLenum, sa: GLenum, da: GLenum) {
+        unsafe { (self.blend_func_separate)(srgb, drgb, sa, da) };
+    }
+    pub(crate) fn blend_equation(&self, mode: GLenum) {
+        unsafe { (self.blend_equation)(mode) };
+    }
+    pub(crate) fn cull_face(&self, mode: GLenum) {
+        unsafe { (self.cull_face)(mode) };
+    }
+    pub(crate) fn front_face(&self, mode: GLenum) {
+        unsafe { (self.front_face)(mode) };
+    }
+    pub(crate) fn color_mask(&self, r: bool, g: bool, b: bool, a: bool) {
+        unsafe { (self.color_mask)(u8::from(r), u8::from(g), u8::from(b), u8::from(a)) };
+    }
+    pub(crate) fn pixel_store_i(&self, pname: GLenum, param: GLint) {
+        unsafe { (self.pixel_store_i)(pname, param) };
+    }
+    pub(crate) fn clear_color(&self, r: f32, g: f32, b: f32, a: f32) {
+        unsafe { (self.clear_color)(r, g, b, a) };
+    }
+    pub(crate) fn clear_depth(&self, depth: f64) {
+        unsafe { (self.clear_depth)(depth) };
+    }
+    pub(crate) fn clear(&self, mask: GLbitfield) {
+        unsafe { (self.clear)(mask) };
+    }
+    pub(crate) fn draw_arrays(&self, mode: GLenum, first: GLint, count: GLsizei) {
+        unsafe { (self.draw_arrays)(mode, first, count) };
+    }
+    pub(crate) fn draw_elements_u32(&self, mode: GLenum, count: GLsizei) {
+        unsafe { (self.draw_elements)(mode, count, GL_UNSIGNED_INT, null()) };
+    }
+    pub(crate) fn draw_buffers(&self, bufs: &[GLenum]) {
+        unsafe { (self.draw_buffers)(bufs.len() as GLsizei, bufs.as_ptr()) };
+    }
+
+    pub(crate) fn gen_buffer(&self) -> GLuint {
+        let mut id = 0;
+        unsafe { (self.gen_buffers)(1, &mut id) };
+        id
+    }
+    pub(crate) fn delete_buffer(&self, id: GLuint) {
+        if id != 0 {
+            unsafe { (self.delete_buffers)(1, &id) };
+        }
+    }
+    pub(crate) fn bind_buffer(&self, target: GLenum, id: GLuint) {
+        unsafe { (self.bind_buffer)(target, id) };
+    }
+    pub(crate) fn buffer_data_empty(&self, target: GLenum, size: usize, usage: GLenum) {
+        unsafe { (self.buffer_data)(target, size as GLsizeiptr, null(), usage) };
+    }
+    pub(crate) fn buffer_data_slice<T>(&self, target: GLenum, data: &[T], usage: GLenum) {
+        let bytes = std::mem::size_of_val(data);
+        unsafe { (self.buffer_data)(target, bytes as GLsizeiptr, data.as_ptr().cast(), usage) };
+    }
+    pub(crate) fn buffer_sub_data_slice<T>(&self, target: GLenum, offset: usize, data: &[T]) {
+        let bytes = std::mem::size_of_val(data);
+        unsafe {
+            (self.buffer_sub_data)(
+                target,
+                offset as GLintptr,
+                bytes as GLsizeiptr,
+                data.as_ptr().cast(),
+            )
+        };
+    }
+    pub(crate) fn get_buffer_sub_data(&self, target: GLenum, offset: usize, dst: &mut [u8]) {
+        unsafe {
+            (self.get_buffer_sub_data)(
+                target,
+                offset as GLintptr,
+                dst.len() as GLsizeiptr,
+                dst.as_mut_ptr().cast(),
+            )
+        };
+    }
+
+    pub(crate) fn gen_vao(&self) -> GLuint {
+        let mut id = 0;
+        unsafe { (self.gen_vertex_arrays)(1, &mut id) };
+        id
+    }
+    pub(crate) fn delete_vao(&self, id: GLuint) {
+        if id != 0 {
+            unsafe { (self.delete_vertex_arrays)(1, &id) };
+        }
+    }
+    pub(crate) fn bind_vao(&self, id: GLuint) {
+        unsafe { (self.bind_vertex_array)(id) };
+    }
+    pub(crate) fn vertex_attrib_f32(
+        &self,
+        idx: GLuint,
+        size: GLint,
+        stride: GLsizei,
+        offset: usize,
+    ) {
+        unsafe {
+            (self.enable_vertex_attrib_array)(idx);
+            (self.vertex_attrib_pointer)(
+                idx,
+                size,
+                GL_FLOAT,
+                GL_FALSE,
+                stride,
+                offset as *const c_void,
+            );
+        }
+    }
+    pub(crate) fn vertex_attrib_i32(
+        &self,
+        idx: GLuint,
+        size: GLint,
+        stride: GLsizei,
+        offset: usize,
+    ) {
+        unsafe {
+            (self.enable_vertex_attrib_array)(idx);
+            (self.vertex_attrib_i_pointer)(idx, size, GL_INT, stride, offset as *const c_void);
+        }
+    }
+
+    pub(crate) fn compile_program(&self, vs_src: &str, fs_src: &str) -> Result<GLuint, String> {
+        let vs = self.compile_shader(GL_VERTEX_SHADER, vs_src)?;
+        let fs = match self.compile_shader(GL_FRAGMENT_SHADER, fs_src) {
+            Ok(id) => id,
+            Err(e) => {
+                unsafe { (self.delete_shader)(vs) };
+                return Err(e);
+            }
+        };
+        unsafe {
+            let prog = (self.create_program)();
+            (self.attach_shader)(prog, vs);
+            (self.attach_shader)(prog, fs);
+            (self.link_program)(prog);
+            (self.delete_shader)(vs);
+            (self.delete_shader)(fs);
+            let mut ok = 0;
+            (self.get_program_iv)(prog, GL_LINK_STATUS, &mut ok);
+            if ok == 0 {
+                let mut len = 0;
+                (self.get_program_iv)(prog, GL_INFO_LOG_LENGTH, &mut len);
+                let mut buf = vec![0u8; (len.max(1)) as usize];
+                let mut written = 0;
+                (self.get_program_info_log)(prog, len, &mut written, buf.as_mut_ptr().cast());
+                (self.delete_program)(prog);
+                let msg = String::from_utf8_lossy(&buf[..written.max(0) as usize]);
+                return Err(format!("GL program link failed: {msg}"));
+            }
+            Ok(prog)
+        }
+    }
+    fn compile_shader(&self, kind: GLenum, src: &str) -> Result<GLuint, String> {
+        let c_src = CString::new(src).map_err(|_| "NUL byte in GLSL source".to_string())?;
+        unsafe {
+            let sh = (self.create_shader)(kind);
+            let ptr = c_src.as_ptr();
+            let len = src.len() as GLint;
+            (self.shader_source)(sh, 1, &ptr, &len);
+            (self.compile_shader)(sh);
+            let mut ok = 0;
+            (self.get_shader_iv)(sh, GL_COMPILE_STATUS, &mut ok);
+            if ok == 0 {
+                let mut log_len = 0;
+                (self.get_shader_iv)(sh, GL_INFO_LOG_LENGTH, &mut log_len);
+                let mut buf = vec![0u8; (log_len.max(1)) as usize];
+                let mut written = 0;
+                (self.get_shader_info_log)(sh, log_len, &mut written, buf.as_mut_ptr().cast());
+                (self.delete_shader)(sh);
+                let msg = String::from_utf8_lossy(&buf[..written.max(0) as usize]);
+                let tag = if kind == GL_VERTEX_SHADER { "VS" } else { "FS" };
+                return Err(format!("GLSL {tag} compile failed: {msg}"));
+            }
+            Ok(sh)
+        }
+    }
+    pub(crate) fn delete_program(&self, id: GLuint) {
+        if id != 0 {
+            unsafe { (self.delete_program)(id) };
+        }
+    }
+    pub(crate) fn use_program(&self, id: GLuint) {
+        unsafe { (self.use_program)(id) };
+    }
+    pub(crate) fn uniform_loc(&self, prog: GLuint, name: &'static str) -> GLint {
+        if let Some(&loc) = self.uniform_cache.borrow().get(&(prog, name)) {
+            return loc;
+        }
+        let loc = CString::new(name)
+            .map(|c| unsafe { (self.get_uniform_location)(prog, c.as_ptr()) })
+            .unwrap_or(-1);
+        self.uniform_cache.borrow_mut().insert((prog, name), loc);
+        loc
+    }
+    pub(crate) fn u1i(&self, prog: GLuint, name: &'static str, v: GLint) {
+        let loc = self.uniform_loc(prog, name);
+        if loc >= 0 {
+            unsafe { (self.uniform_1i)(loc, v) };
+        }
+    }
+    pub(crate) fn u1ui(&self, prog: GLuint, name: &'static str, v: GLuint) {
+        let loc = self.uniform_loc(prog, name);
+        if loc >= 0 {
+            unsafe { (self.uniform_1ui)(loc, v) };
+        }
+    }
+    pub(crate) fn u4i(&self, prog: GLuint, name: &'static str, v: [GLint; 4]) {
+        let loc = self.uniform_loc(prog, name);
+        if loc >= 0 {
+            unsafe { (self.uniform_4i)(loc, v[0], v[1], v[2], v[3]) };
+        }
+    }
+    pub(crate) fn u1iv(&self, prog: GLuint, name: &'static str, v: &[GLint]) {
+        let loc = self.uniform_loc(prog, name);
+        if loc >= 0 && !v.is_empty() {
+            unsafe { (self.uniform_1iv)(loc, v.len() as GLsizei, v.as_ptr()) };
+        }
+    }
+    pub(crate) fn u1f(&self, prog: GLuint, name: &'static str, v: f32) {
+        let loc = self.uniform_loc(prog, name);
+        if loc >= 0 {
+            unsafe { (self.uniform_1f)(loc, v) };
+        }
+    }
+    pub(crate) fn u2f(&self, prog: GLuint, name: &'static str, v: [f32; 2]) {
+        let loc = self.uniform_loc(prog, name);
+        if loc >= 0 {
+            unsafe { (self.uniform_2f)(loc, v[0], v[1]) };
+        }
+    }
+    pub(crate) fn u3f(&self, prog: GLuint, name: &'static str, v: [f32; 3]) {
+        let loc = self.uniform_loc(prog, name);
+        if loc >= 0 {
+            unsafe { (self.uniform_3f)(loc, v[0], v[1], v[2]) };
+        }
+    }
+    pub(crate) fn u4f(&self, prog: GLuint, name: &'static str, v: [f32; 4]) {
+        let loc = self.uniform_loc(prog, name);
+        if loc >= 0 {
+            unsafe { (self.uniform_4f)(loc, v[0], v[1], v[2], v[3]) };
+        }
+    }
+    pub(crate) fn u1fv(&self, prog: GLuint, name: &'static str, v: &[f32]) {
+        let loc = self.uniform_loc(prog, name);
+        if loc >= 0 && !v.is_empty() {
+            unsafe { (self.uniform_1fv)(loc, v.len() as GLsizei, v.as_ptr()) };
+        }
+    }
+    pub(crate) fn u3fv(&self, prog: GLuint, name: &'static str, v: &[[f32; 3]]) {
+        let loc = self.uniform_loc(prog, name);
+        if loc >= 0 && !v.is_empty() {
+            unsafe { (self.uniform_3fv)(loc, v.len() as GLsizei, v.as_ptr().cast()) };
+        }
+    }
+    pub(crate) fn u4fv(&self, prog: GLuint, name: &'static str, v: &[[f32; 4]]) {
+        let loc = self.uniform_loc(prog, name);
+        if loc >= 0 && !v.is_empty() {
+            unsafe { (self.uniform_4fv)(loc, v.len() as GLsizei, v.as_ptr().cast()) };
+        }
+    }
+    pub(crate) fn umat4(&self, prog: GLuint, name: &'static str, m: &[f32; 16]) {
+        let loc = self.uniform_loc(prog, name);
+        if loc >= 0 {
+            unsafe { (self.uniform_matrix_4fv)(loc, 1, GL_FALSE, m.as_ptr()) };
+        }
+    }
+
+    pub(crate) fn gen_texture(&self) -> GLuint {
+        let mut id = 0;
+        unsafe { (self.gen_textures)(1, &mut id) };
+        id
+    }
+    pub(crate) fn delete_texture(&self, id: GLuint) {
+        if id != 0 {
+            unsafe { (self.delete_textures)(1, &id) };
+        }
+    }
+    pub(crate) fn active_texture(&self, unit: u32) {
+        unsafe { (self.active_texture)(GL_TEXTURE0 + unit) };
+    }
+    pub(crate) fn bind_texture(&self, target: GLenum, id: GLuint) {
+        unsafe { (self.bind_texture)(target, id) };
+    }
+    pub(crate) fn tex_image_2d(
+        &self,
+        target: GLenum,
+        level: i32,
+        internal: GLenum,
+        w: usize,
+        h: usize,
+        format: GLenum,
+        ty: GLenum,
+        data: *const c_void,
+    ) {
+        unsafe {
+            (self.tex_image_2d)(
+                target,
+                level,
+                internal as GLint,
+                w as GLsizei,
+                h as GLsizei,
+                0,
+                format,
+                ty,
+                data,
+            )
+        };
+    }
+    pub(crate) fn tex_sub_image_2d(
+        &self,
+        target: GLenum,
+        level: i32,
+        x: i32,
+        y: i32,
+        w: usize,
+        h: usize,
+        format: GLenum,
+        ty: GLenum,
+        data: *const c_void,
+    ) {
+        unsafe {
+            (self.tex_sub_image_2d)(
+                target,
+                level,
+                x,
+                y,
+                w as GLsizei,
+                h as GLsizei,
+                format,
+                ty,
+                data,
+            )
+        };
+    }
+    pub(crate) fn tex_image_3d(
+        &self,
+        target: GLenum,
+        level: i32,
+        internal: GLenum,
+        w: usize,
+        h: usize,
+        d: usize,
+        format: GLenum,
+        ty: GLenum,
+        data: *const c_void,
+    ) {
+        unsafe {
+            (self.tex_image_3d)(
+                target,
+                level,
+                internal as GLint,
+                w as GLsizei,
+                h as GLsizei,
+                d as GLsizei,
+                0,
+                format,
+                ty,
+                data,
+            )
+        };
+    }
+    pub(crate) fn tex_param_i(&self, target: GLenum, pname: GLenum, param: GLenum) {
+        unsafe { (self.tex_parameter_i)(target, pname, param as GLint) };
+    }
+    pub(crate) fn generate_mipmap(&self, target: GLenum) {
+        unsafe { (self.generate_mipmap)(target) };
+    }
+
+    pub(crate) fn gen_framebuffer(&self) -> GLuint {
+        let mut id = 0;
+        unsafe { (self.gen_framebuffers)(1, &mut id) };
+        id
+    }
+    pub(crate) fn delete_framebuffer(&self, id: GLuint) {
+        if id != 0 {
+            unsafe { (self.delete_framebuffers)(1, &id) };
+        }
+    }
+    pub(crate) fn bind_framebuffer(&self, id: GLuint) {
+        unsafe { (self.bind_framebuffer)(GL_FRAMEBUFFER, id) };
+    }
+    pub(crate) fn fbo_tex_2d(&self, att: GLenum, tex: GLuint) {
+        unsafe { (self.framebuffer_texture_2d)(GL_FRAMEBUFFER, att, GL_TEXTURE_2D, tex, 0) };
+    }
+    pub(crate) fn fbo_tex_layer(&self, att: GLenum, tex: GLuint, layer: i32) {
+        unsafe { (self.framebuffer_texture_layer)(GL_FRAMEBUFFER, att, tex, 0, layer) };
+    }
+    pub(crate) fn check_framebuffer(&self) -> Result<(), String> {
+        let status = unsafe { (self.check_framebuffer_status)(GL_FRAMEBUFFER) };
+        if status == GL_FRAMEBUFFER_COMPLETE {
+            Ok(())
+        } else {
+            Err(format!("incomplete OpenGL framebuffer: 0x{status:04x}"))
+        }
+    }
+    pub(crate) fn read_buffer(&self, att: GLenum) {
+        unsafe { (self.read_buffer)(att) };
+    }
+    pub(crate) fn read_pixels_offset(
+        &self,
+        w: usize,
+        h: usize,
+        format: GLenum,
+        ty: GLenum,
+        offset: usize,
+    ) {
+        unsafe {
+            (self.read_pixels)(
+                0,
+                0,
+                w as GLsizei,
+                h as GLsizei,
+                format,
+                ty,
+                offset as *mut c_void,
+            )
+        };
+    }
+    pub(crate) fn read_pixels_slice(
+        &self,
+        w: usize,
+        h: usize,
+        format: GLenum,
+        ty: GLenum,
+        dst: &mut [u8],
+    ) {
+        unsafe {
+            (self.read_pixels)(
+                0,
+                0,
+                w as GLsizei,
+                h as GLsizei,
+                format,
+                ty,
+                dst.as_mut_ptr().cast(),
+            )
+        };
+    }
+}

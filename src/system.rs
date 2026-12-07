@@ -80,6 +80,15 @@ pub fn publish(tmp: &Path, path: &Path) -> R<()> {
     }
     Ok(())
 }
+pub fn publish_replace(tmp: &Path, path: &Path) -> R<()> {
+    check_canceled()?;
+    #[cfg(windows)]
+    if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
 pub fn keep_receipt(files: &[PathBuf], receipt: &Path) {
     if let Some(c) = context() {
         let committed = files
@@ -268,7 +277,7 @@ mod win {
                 {
                     for core in topology.iter().filter(|c| c.relationship == 0) {
                         let available = core.mask & allowed;
-                        preferred |= available & available.wrapping_neg();
+                        preferred |= available.isolate_lowest_one();
                     }
                 }
                 let mut mask = 0usize;
@@ -276,7 +285,7 @@ mod win {
                 for candidates in [preferred, allowed & !preferred] {
                     let mut candidates = candidates.rotate_right(start);
                     while candidates != 0 && (mask.count_ones() as usize) < threads {
-                        let bit = candidates & candidates.wrapping_neg();
+                        let bit = candidates.isolate_lowest_one();
                         mask |= bit.rotate_left(start);
                         candidates ^= bit;
                     }
@@ -536,8 +545,28 @@ impl WorkerContext {
         with_context(self.0, f)
     }
 }
+static DEFAULT_RENDERER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub fn set_default_renderer(mode: &str) -> R<()> {
+    let code = match mode {
+        "cpu" => 0,
+        "gpu" => 1,
+        "auto" => 2,
+        _ => return fail("--renderer / FORMFRAME_RENDERER must be cpu, gpu, or auto"),
+    };
+    DEFAULT_RENDERER.store(code, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+pub fn default_renderer() -> &'static str {
+    match DEFAULT_RENDERER.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => "gpu",
+        2 => "auto",
+        _ => "cpu",
+    }
+}
+
 struct Meter {
     png_times: Option<(f64, f64)>,
+    visual_readability: Option<J>,
     children: ChildMeters,
     child_ram: usize,
     start: Instant,
@@ -548,13 +577,28 @@ struct Meter {
     ram: usize,
     os_peak: usize,
     gpu: bool,
+    gpu_active: bool,
     gpu_peak: Option<usize>,
 }
 thread_local! {static M:RefCell<Option<Meter>>=const{RefCell::new(None)};}
+pub fn mark_gpu_active() {
+    M.with(|v| {
+        if let Some(meter) = v.borrow_mut().as_mut() {
+            meter.gpu_active = true;
+        }
+    });
+}
 pub fn png_times(write_worker_s: f64, publish_s: f64) {
     M.with(|v| {
         if let Some(meter) = v.borrow_mut().as_mut() {
             meter.png_times = Some((write_worker_s, publish_s));
+        }
+    });
+}
+pub fn set_visual_readability(report: J) {
+    M.with(|v| {
+        if let Some(meter) = v.borrow_mut().as_mut() {
+            meter.visual_readability = Some(report);
         }
     });
 }
@@ -574,6 +618,7 @@ pub fn begin(full: bool) {
     M.with(|v| {
         *v.borrow_mut() = Some(Meter {
             png_times: None,
+            visual_readability: None,
             children: Default::default(),
             child_ram: 0,
             start: t,
@@ -584,6 +629,7 @@ pub fn begin(full: bool) {
             ram: 0,
             os_peak: 0,
             gpu: full,
+            gpu_active: false,
             gpu_peak: None,
         })
     });
@@ -634,6 +680,16 @@ fn total_cpu(m: &Meter) -> f64 {
         unix::cpu()
     }
 }
+#[cfg(windows)]
+fn force_gpu_sample() -> bool {
+    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCE.get_or_init(|| {
+        std::env::var("FORMFRAME_GPU_SAMPLE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 fn sample(m: &mut Meter, last: bool) {
     let dt = m.previous.elapsed().as_secs_f64();
     if !last && dt < 0.1 {
@@ -661,10 +717,15 @@ fn sample(m: &mut Meter, last: bool) {
                 }
             }
         }
-        if m.gpu
-            && let Some(n) = win::gpu_sample(&m.children.lock().unwrap())
-        {
-            m.gpu_peak = Some(n.max(m.gpu_peak.unwrap_or(0)))
+        if m.gpu {
+            let children = m.children.lock().unwrap();
+            if m.gpu_active || force_gpu_sample() || !children.is_empty() {
+                if let Some(n) = win::gpu_sample(&children) {
+                    m.gpu_peak = Some(n.max(m.gpu_peak.unwrap_or(0)))
+                }
+            } else {
+                m.gpu_peak.get_or_insert(0);
+            }
         }
     }
     #[cfg(unix)]
@@ -743,6 +804,9 @@ pub fn end() -> J {
         if let Some((write, publish)) = m.png_times {
             metrics["png_encode_write_worker_s"] = J::Num(write);
             metrics["png_publish_s"] = J::Num(publish);
+        }
+        if let Some(vr) = m.visual_readability {
+            metrics["visual_readability"] = vr;
         }
         metrics
     })

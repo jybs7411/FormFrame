@@ -70,7 +70,12 @@ impl Image {
             .zip(alpha.rgb.chunks_exact(self.w * 3))
         {
             png.pending.push(0);
-            for (c, a) in row.chunks_exact(3).zip(mask.chunks_exact(3)) {
+            for (c, a) in row
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(mask.as_chunks::<3>().0.iter())
+            {
                 for &v in c {
                     png.pending.push(if a[0] == 0 {
                         0
@@ -215,7 +220,7 @@ mod tests {
             for (i, value) in image.rgb.iter_mut().enumerate() {
                 *value = i as u8;
             }
-            for (i, pixel) in mask.rgb.chunks_exact_mut(3).enumerate() {
+            for (i, pixel) in mask.rgb.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 pixel[0] = i as u8;
             }
             for rgba in [false, true] {

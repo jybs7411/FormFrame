@@ -1,14 +1,14 @@
 # FormFrame
 
-Windows x64 · macOS(Apple Silicon/Intel) · Linux 지원 순수 Rust(외부 크레이트 0, GPU 0%) 헤드리스 3D 통합 CLI다(33개 명령). Windows는 즉시 실행 가능한 `bin/formframe.exe`가 포함되어 있으며, macOS·Linux에서는 `cargo build --release --offline`으로 바로 빌드해 Unix 도메인 소켓 데몬·macOS CoreText 한글 자막·`h264_videotoolbox`까지 그대로 사용할 수 있다. 프로시저럴 모델링(Forma v0.4.4 연동)·리토폴로지·맵 베이킹, 멀티뷰·실루엣 모션 캡처·리타기팅, 120Hz 2차 물리, 로컬 HDR 조명·AgX/ACES CPU 렌더, 범용 게임 VFX, 멀티샷 컷신 편집을 단일 JSON 인터페이스로 처리한다. 동영상과 시작 이미지의 인코딩·디코딩에는 PATH에 설치된 ffmpeg와 ffprobe를 사용한다.
+Windows x64 · macOS(Apple Silicon/Intel) · Linux 지원 순수 Rust(외부 크레이트 0개, 기본 CPU GPU 0% · 선택적 무의존성 OpenGL 4.3/3.3+ GPU 가속 지원) 헤드리스 3D 통합 CLI다(37개 명령). Windows는 즉시 실행 가능한 `bin/formframe.exe`가 포함되어 있으며, macOS·Linux에서는 `cargo build --release --offline`으로 바로 빌드해 Unix 도메인 소켓 데몬·macOS CoreText 한글 자막·`h264_videotoolbox`까지 그대로 사용할 수 있다. 프로시저럴 모델링(Forma v0.4.4 연동)·**자동 리깅/복셀 측지선 스키닝(`rig`)**·리토폴로지·맵 베이킹, 멀티뷰·실루엣 모션 캡처·리타기팅, 120Hz 2차 물리, 로컬 HDR 조명·AgX/ACES CPU/GPU 렌더, 범용 게임 VFX, 멀티샷 컷신 편집을 단일 JSON 인터페이스로 처리한다. 동영상과 시작 이미지의 인코딩·디코딩에는 PATH에 설치된 ffmpeg와 ffprobe를 사용한다.
 
 > **문서 맵**: [English (README.md)](README.md) · [AI 에이전트 빠른 시작 · 13종 레시피 (AGENTS.md)](AGENTS.md) · [아키텍처 · 크로스플랫폼 지원표 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) · [기여 가이드 (CONTRIBUTING.md)](CONTRIBUTING.md) · [서드파티 고지 (THIRD_PARTY_NOTICES.md)](THIRD_PARTY_NOTICES.md)
 
-## 문서/명령 맵 (33개)
+## 문서/명령 맵 (37개)
 
 | 작업 | 명령 | 사용 예와 입력 형식 |
 | --- | --- | --- |
-| 모델링·지오메트리 (4) | `forma`, `retopo`, `bake-maps`, `assemble` | [Forma 모델링](#forma-모델링) · [메시 단순화와 베이킹](#메시-단순화-텍스처-베이킹과-얼굴-애니메이션) |
+| 모델링·지오메트리·리깅 (5) | `forma`, `rig`, `retopo`, `bake-maps`, `assemble` | [Forma 모델링](#forma-모델링) · [정적 메시 자동 리깅](#정적-메시-자동-리깅과-복셀-측지선-스키닝-rig) · [메시 단순화와 베이킹](#메시-단순화-텍스처-베이킹과-얼굴-애니메이션) |
 | 모션·캡처·오디오 (12) | `triangulate`, `sync-check`, `contact-detect`, `mirror-fix`, `root-motion`, `game-timing`, `beat-detect`, `retarget`, `align`, `clip-edit`, `calibrate-camera`, `silhouette-fit` | [관절·영상·보간 입력](#관절영상보간-입력) · [클립 마무리 편집](#클립-마무리-편집) · [실루엣 포즈 보정/캡처](#영상-실루엣으로-포즈-보정하기) |
 | 렌더·VFX·컷신 (8) | `start`, `shot`, `edit`, `compare`, `sheet`, `trails`, `reference`, `overlay` | [조립과 촬영](#조립과-촬영) · [CPU 렌더 품질](#cpu-렌더-품질) · [비트·물리·직교 카메라](#비트-타임라인2차-물리직교-카메라) · [VFX와 컷신 edit](#액션-이펙트vfx와-멀티샷-컷신edit) |
 | 검사·배치·비동기 (9) | `inspect`, `sample`, `score`, `diff`, `batch`, `job-status`, `job-wait`, `job-cancel`, `job-list` | [모션 편집과 검수](#모션-편집과-검수) · [AI에서 호출](#ai에서-호출) · [비동기·병렬 배치](#비동기-작업과-병렬-배치) |
@@ -45,11 +45,13 @@ FormFrame에서 모델링 엔진 Forma v0.4.4를 바로 호출한다. 전체 명
 
 Forma의 기본 출력은 `assets/<id>.glb`다. OBJ는 `eval`, PNG는 `render`, SVG는 `draw`와 해당 `out_format`을 쓴다. `assemble`은 부모 로컬 공간의 `offset`, XYZ 순서의 `rot_deg`, 축별 `scale`을 적용한다. 의상에는 `mode: "weight_transfer"`와 선택적 `source_mesh`를 지정한다. 가장 가까운 원본 정점에서 가중치를 가져오므로 얇게 겹친 부위는 원본 메시를 지정하는 편이 좋다. 여러 스킨을 가진 캐릭터는 `source_mesh`로 의상의 기준 스킨을 선택한다. 모프 타깃이 있는 파트는 rigid 모드를 사용한다.
 
-`formframe inspect --compact JOB.json` 또는 `{"op":"inspect","model":"hero.glb","compact":true}`로 크기, 본 ID, 메시와 클립 길이를 확인한다. `shot`에는 단일 모델과 추가 `actors`, 수직 화각 `fov_deg`, 프레임별 `camera_keys`, 첫 배우의 `follow_bone`과 `shake`를 쓸 수 있다. `frame`은 PNG 한 장을, `start_frame`과 `end_frame`은 양 끝을 포함하는 영상을 출력한다. 첫 패스는 `output`, 나머지는 같은 이름에 패스 접미사를 붙인다. `format: "png_seq"`에서는 `output`이 디렉터리이며 각 파일명은 `<pass>_<frame:04>.png`다. 깊이는 가까울수록 밝고 법선은 카메라 공간 RGB다. MP4는 기본 H.264이며 사용 가능한 인코더를 `libx264`, `h264_mf`(Windows), `h264_videotoolbox`(macOS), `mpeg4` 순으로 자동 선택한다. 응답의 `encoder`로 실제 인코더를 확인한다. 첫 패스에 `audio`와 `audio_offset_s`를 적용할 수 있다. 비교 영상은 기존 MPEG-4가 기본이며 `codec: "h264"`로 바꿀 수 있다.
+`formframe inspect --compact JOB.json` 또는 `{"op":"inspect","model":"hero.glb","compact":true}`로 크기, 본 ID, 메시와 클립 길이를 확인한다. `shot`에는 단일 모델과 추가 `actors`, 수직 화각 `fov_deg`, 프레임별 `camera_keys`, 첫 배우의 `follow_bone`과 `shake`를 쓸 수 있다. 또한 `shot_size`(`extreme_closeup`·`closeup`·`medium`·`full`·`wide`·`low_angle_hero`·`over_shoulder`), 삼분할 `screen_offset`, 일정 거리 `orbit_arc`, 피사체 크기를 고정하는 `dolly_zoom`, 저주파 결정론적 Perlin 노이즈 `handheld_drift` 시네마틱 카메라 리그(원시 `[x,y,z]` 좌표 병용 및 `camera_out` `gltf`/`unity` 익스포트 지원)와 무렌더 초고속 구도 검증 `framing-qa`(`out_of_frame_spans`·`mesh_penetration_spans`·180° 시선축 역전 검출 및 `suggested_patches`)를 지원한다. `frame`은 PNG 한 장을, `start_frame`과 `end_frame`은 양 끝을 포함하는 영상을 출력한다. 첫 패스는 `output`, 나머지는 같은 이름에 패스 접미사를 붙인다. `format: "png_seq"`에서는 `output`이 디렉터리이며 각 파일명은 `<pass>_<frame:04>.png`다. 깊이는 가까울수록 밝고 법선은 카메라 공간 RGB다. MP4는 기본 H.264이며 GPU 모드에서는 `h264_nvenc`, `h264_mf`, `h264_videotoolbox`, `libx264`, `mpeg4` 순으로(CPU 모드는 `libx264`, `h264_mf`, `h264_videotoolbox`, `mpeg4` 순) 자동 선택한다. 응답의 `encoder`와 `renderer`/`gpu_device`로 실제 백엔드를 확인한다. 첫 패스에 `audio`와 `audio_offset_s`를 적용할 수 있다. 비교 영상은 기존 MPEG-4가 기본이며 `codec: "h264"`로 바꿀 수 있다.
 
-### CPU 렌더 품질
+### CPU / GPU 렌더 품질 (`--renderer cpu|gpu|auto`)
 
 `shot`, `start`, `compare`, `sheet`에서 `quality`를 선택할 수 있다. 기본값과 `fast`는 기존 조명 경로와 원래 해상도를 사용한다. `balanced`는 선형 HDR PBR, ACES, 카메라 주변에 맞춘 512² 방향광 그림자와 Poisson PCF를 사용한다. `high`는 1024² 그림자, 접촉 그림자, 깊이·법선 기반 SSAO, 2×2 슈퍼샘플링과 블룸을 적용한다. `contact_shadows`로 화면 공간 접촉 그림자를 켜거나 끈다. `ssaa: 2`에서는 가로·세로를 각각 두 배로 키운 작업 화면이 8,388,608픽셀을 넘으면 요청을 거부한다.
+
+`shot`은 기본적으로 CPU 소프트웨어 렌더러(`renderer: "cpu"`, GPU VRAM 0B · 비트 결정론)를 사용하며, `--renderer gpu` / `--renderer auto` CLI 플래그, `FORMFRAME_RENDERER` 환경변수, 또는 요청 JSON의 `"renderer": "gpu" | "auto"`로 **외부 크레이트 0개 OpenGL 4.3/3.3+ GPU 렌더러**(Windows `WGL` / Linux `EGL`, macOS·노GPU 환경은 자동 CPU 폴백)와 하드웨어 H.264 우선순위(`h264_nvenc` → `h264_mf` → `h264_videotoolbox` → `libx264` → `mpeg4`)를 켤 수 있다. RTX 4070 `540×960` 120프레임 MP4 실측 기준 단독 실행 `8.941s → 1.619s`(5.52×), 상주 데몬 `high` 컷 `1.981s → 0.608s`(3.26×) / `SSR+SSGI` 컷 `2.469s → 0.619s`(3.99×), 시스템 RAM 4.8×~6.1× 절감, CPU 대비 RGB MAE `0.17/255`(마스크 차이 `0.0000`)를 기록했다.
 
 `appearance: "material"`은 glTF의 base color, normal(scale), metallic-roughness(G/B), occlusion(R, strength), emissive 텍스처와 각 맵의 UV 세트·래핑을 사용한다. 색상 맵은 선형화한 뒤 보간하고 데이터 맵은 원래 값으로 보간한다. `texture_max` 기본값은 512이며 한 변당 최대 2048이다. `shadows`, `ssao`, `floor`, `tonemap`은 개별 전환할 수 있다. 스튜디오·드라마틱 그림자는 바닥을 자동으로 켜며 `floor_y`를 생략하면 현재 자세의 최저점을 사용한다.
 
@@ -67,7 +69,7 @@ Forma의 기본 출력은 `assets/<id>.glb`다. OBJ는 `eval`, PNG는 `render`, 
 
 `attach_actor`는 0부터 시작하며 최상위 `model`이 있으면 그 모델이 0번이다. `attach_bone`만 주면 0번 배우를 사용한다. 부착한 광원의 `pos + offset`과 `dir`은 배우 또는 본의 로컬 좌표다. `light_keys` 안의 광원 배열은 같은 종류의 기본 광원을 `id`로 찾고, ID가 없으면 배열 순서로 찾는다. `pos`, `color`, `intensity`, `range`와 방향 기반 스폿의 `dir`을 보간한다. `light_track_out`은 부착과 보간을 적용한 위치와 방향을 저장한다.
 
-`material_overrides`는 재질·노드·메시 이름의 대소문자를 무시하고 부분 문자열 또는 `*`, `?` 패턴으로 찾는다. `wood_plank`, `plaster`, `fabric`, `glass`, `mirror`, `concrete`, `wet_concrete`, `weathered_wall`, `brushed_metal`, `painted_metal`, `building_facade` 셰이더와 함께 12종 `preset`(`concrete_dry`, `concrete_wet`, `weathered_plaster`, `plaster_clean`, `brushed_steel`, `painted_steel`, `warm_wood`, `dark_wood`, `clear_glass`, `frosted_glass`, `mirror`, `matte_fabric`) 및 `look_preset`(`studio_pbr`, `cinematic_agx`, `night_interior`, `daylight_exterior`, `clay_turntable`, `preview_fast`) 단축 설정을 지원해 입력 JSON을 크게 줄일 수 있으며(개별 필드로 덮어쓰기 가능, 렌더 오버헤드 0%), `ssr`·`ssgi`·`ao_strength`를 함께 쓸 수 있다. 모든 불투명 지오메트리는 16행 수평 스트립 Visibility Buffer와 병렬 그림자 맵 빌더로 CPU 멀티코어를 탄력 분배(단독 작업 시 전체 코어, `K`개 동시 작업 시 공정 분배)해 결정론적으로 렌더링한다.
+`material_overrides`는 재질·노드·메시 이름의 대소문자를 무시하고 부분 문자열 또는 `*`, `?` 패턴으로 찾는다. `wood_plank`, `plaster`, `fabric`, `glass`, `mirror`, `concrete`, `wet_concrete`, `weathered_wall`, `brushed_metal`, `painted_metal`, `building_facade` 셰이더와 12종 `preset`을 지원하며, 비실사(NPR) 쉐이딩(`cel_ramp`, `ink_wash`, `rim_light`, `sss_wrap`)·가변 AOV 외곽선/수묵 갈필(`outline`: `mode`, `dry_brush`, `ink_noise`)·색분리 공기원근(`aerial_fog`)·화면 공간 빛내림(`god_rays`) 및 분위기 프리셋 `look_preset`(`studio_pbr`/`cinematic_agx`/`night_interior`/`daylight_exterior`/`clay_turntable`/`preview_fast` + NPR 3종 `ink_wash_drama`/`stylized_cel`/`dark_fantasy_rim`)으로 JSON 입력을 압축할 수 있다(미사용 시 렌더 오버헤드 0%, 1스레드 vs 멀티스레드 픽셀 SHA-256 완전 일치). 또한 `vfx_particles`(`smoke`/`ink_puff` 알파 침식 및 소프트 뎁스 페이드)·`ghost_trail`(스키닝 잔상)·`impact_frames`(`impact_flash`/`shockwave_warp`)와 모션/물리 이벤트 `trigger`(`on_contact`/`on_hitstop`/`bone_speed_above`), 그리고 무음 보정 없이 실루엣 대비·VFX 차폐·하이라이트 백화를 리포트하는 `metrics.visual_readability` 센서를 지원한다. `ssr`·`ssgi`·`ao_strength`도 함께 쓸 수 있으며 모든 불투명 지오메트리는 16행 수평 스트립 Visibility Buffer와 병렬 그림자 맵 빌더로 결정론적으로 렌더링한다.
 
 ```json
 {"op":"shot","model":"robot_vacuum.glb","frame":0,"output":"led.png","quality":"high","tonemap_mode":"agx","bloom":{"threshold":1.4,"radius":8,"intensity":0.3},"point_lights":[{"id":"led","attach_actor":0,"offset":[0.1,0.08,0.06],"color":[0.03,1,0.05],"intensity":0.04,"range":0.7}],"material_overrides":[{"match":"vacuum_led","emissive":[0.2,8,0.3]},{"match":"chassis","roughness":0.22,"metallic":0.45}]}
@@ -112,7 +114,8 @@ auto는 이름과 좌우 표기, 대칭 팔다리의 공통 조상, 관절 위�
 - 3D 방향 오차는 `tracks`, 2D 픽셀 오차는 `views2d`와 `cameras`를 함께 주어 측정한다. `mapping`을 생략하면 자동 추론한다. `source_frames`, `retime`, `keys` 중 하나로 원본과 클립을 대응시킨다. 부위 정확도는 `100 / (1 + mean(사용 가능한 정규화 오차))`이다. 정규화 오차는 평균 픽셀 오차 / `error_threshold_px`(기본 6)와 평균 방향 오차 / `error_threshold_deg`(기본 15)다. 전체 점수는 측정된 부위 점수의 산술평균이다. `samples`는 유효한 오차가 있는 프레임 수이며 참조가 없으면 전체 프레임 수다.
 - 최대 오차는 임계값 대비 비율로 고른다. `timeline: true`는 매 프레임의 최악 부위와 측정된 최대 오차를 추가한다. `source_peak_speed_frame`과 `source_peak_speed_time_s`는 클립 시간축으로 샘플링한 원본의 최대 이동 구간 끝을 원본 프레임과 초로 표시한다. 3D 참조가 없으면 패널의 픽셀 이동량을 사용한다. `timing_delta_ms`는 두 피크의 **클립 시간축** 차이로, 양수면 클립이 늦다. `color_mode: "error"`는 오차 0, 임계값, 임계값 2배를 각각 녹색, 노랑, 빨강으로 표시한다. 참조가 없으면 시간색을 쓴다. `time_ticks: true`는 주 마커에 시간·히트·최대 오차를 표시하며 간격은 `tick_interval_s`로 정한다. 정확도가 있으면 기본 HUD가 점수가 낮은 부위부터 보여 준다.
 - AI 편집 예시로 `parts.back_left.worst_windows`에서 `from_frame: 3, to_frame: 5`를 읽었다면 같은 fps의 `clip-edit`에 `"deltas":[{"bone":"LeftCalf","from_frame":3,"to_frame":5,"rot_deg":[0,0,-8]}]`처럼 클립 프레임 범위를 복사한다. 회전축과 각도는 해당 자세를 보고 정한 뒤 같은 참조로 다시 측정한다.
-- diff는 clips의 첫 클립을 기준으로 나머지 최대 15개와 비교한다. score는 입력 접지 마스크 길이가 다르면 자동 검출하고 warnings에 이유를 기록한다. 기본 휴머노이드 QA 템플릿은 `profiles/humanoid-qa.json`, 임계값 기본값은 `profiles/thresholds.json`에 있다.
+- diff는 clips의 첫 클립을 기준으로 나머지 최대 15개와 비교한다. score는 입력 접지 마스크 길이가 다르면 자동 검출하고 warnings에 이유를 기록한다.
+- **`score` · `trails` 물리 역학 & 장노출 미분기하 진단**: FormFrame은 AI 모션을 뒤에서 몰래 스무딩·클램핑하지 않으며, 수치 진단과 실행 가능한 `suggested_patches`(`clip-edit` · `game-timing` · `retarget`)를 생성한다. 스키닝 메시 체적 및 부착 소품(`assemble`)에서 부위별 질량·관성을 자동 추정(비폐쇄 메시는 캡슐 폴백)하며 `mass_preset`(`unarmed`/`light_blade`/`heavy_weapon`/`quadruped_beast`)과 `density_overrides`를 지원한다. `hitstops`와 `impact_frames`(±`impact_margin_frames`, 기본 2프레임)는 저크·킹크 감점에서 자동 면제한다. 결과의 `arc_metrics`는 곡률/비틀림 킹크(`kink_frames`), PCA 평면성(`planarity_rms_m`), 가감속 간격비(`peak_to_median_spacing`, `uniformity_index`, `robotic_linear`)를, `dynamics`는 저크 스파이크·CoM 지지 다각형/대시 기울기·운동 사슬 피크 시차(ms)·모멘텀 대비 자문용 `style_hint`(`snappy_light`/`balanced`/`heavy_follow_through_deficit`)를 보고한다. `inspect`는 본별 로컬 회전축 힌트(`twist`, `flexion`, `limb_axes`)를 출력하며, `silhouette-fit`은 `views2d` 제공 시 신뢰도 가중(`keypoint_confidence_min`) + 폐색 보강 소프트 앵커로 관절 이탈과 좌우 반전을 막는다. 기본 휴머노이드 QA 템플릿은 `profiles/humanoid-qa.json`, 임계값 기본값은 `profiles/thresholds.json`에 있다.
 
 AI용 전체 JSON 스키마와 내장 레시피는 다음 명령으로 확인한다.
 
@@ -149,6 +152,10 @@ tool describe가 반환하는 JSON의 oneOf는 작업 입력, $defs의 result_<�
 3. 단위·바닥 높이·발 접지·팔 관절 한계·히트 관측 마커·의상과 몸을 지정한 QA 설정(`profiles/humanoid-qa.json` 참고)을 만든다. 무기 끝은 본 로컬 `offset` 또는 `mesh_tip`으로 지정한다. `mesh_tip`은 강체 무기 메시에서 손 본으로부터 가장 먼 정점을 사용한다. 몸이 닫힌 메시이면 `apparel`의 `body_mesh`로 스킨 변형된 삼각면을 검사한다. 몸이 분리되지 않은 모델은 `body_from`/`body_to`/`radius`의 캡슐을 쓴다.
 4. score의 metrics마다 단위, value, frame, status를 읽는다. thresholds.json에서 항목별 warn/fail/direction을 조정할 수 있다. 조건이 부족한 unmeasured, 기준이 없는 unrated를 확인한다. 전체 점수는 측정된 항목만 반영하므로 measured_metrics와 함께 읽는다. diff로 본별 회전 차이·마커 궤적·타이밍을 비교한다.
 
+## 정적 메시 자동 리깅과 복셀 측지선 스키닝 (`rig`)
+
+`rig`는 스켈레톤 없는 정적 GLB(`forma` 또는 외부 3D 생성물)에 대칭면·중심축(Medial Axis) 추출과 선택적 `landmarks`로 휴머노이드(`humanoid`)·4족(`quadruped`)·사용자 지정(`custom`) 골격을 자동 생성하고 표준 glTF 2.0 LBS(`skins` + `inverseBindMatrices` + 선택 `twist_bones`)로 바인딩한다. 기본 `binding: "geodesic"`은 메시 내부 복셀 격자 최단 경로(26-이웃 다익스트라)를 사용해 허벅지 안쪽·겨드랑이의 좌우 웨이트 번짐(Cross-bleed)을 차단하며, AI가 선언적으로 제어하는 `weight_edit`(`isolate_branches`, `falloff_curve` `sharpen`/`smooth`, `max_influences: 4`)과 파일 변형 없이 ±90°~120° 극단 굽힘/비틀림을 스트레스 테스트해 부피 붕괴율·반대 사지 끌림·웨이트 스파이크를 진단하는 `rig_qa`·`suggested_patches`를 제공한다.
+
 ## 관절·영상·보간 입력
 
 - sync-check는 각도별 손목 극점·접지 프레임과 편차, triangulate는 카메라와 2D 관절로 복원한 3D 좌표·관절별 재투영 오차·문제 프레임을 반환한다. 각 카메라 관절은 패널 왼쪽 위를 원점으로 한 픽셀이다. views에는 각도 이름별 JSON 객체나 파일 경로를 준다. 기존 MediaPipe의 numpy.savez 저장식 NPZ(img_c, vis_c, fps)를 직접 받을 수 있다. 동물 검출값은 키포인트 이름을 넣은 JSON으로 준다. 영상에서 사람·동물 관절을 처음 검출하는 모델은 기존 MediaPipe·동물 검출기를 사용한다.
@@ -159,7 +166,7 @@ tool describe가 반환하는 JSON의 oneOf는 작업 입력, $defs의 result_<�
 
 ## 실행 범위와 재검증
 
-- 입력은 glTF 2.0 GLB/glTF, 출력은 스킨·기존 클립을 포함한 GLB다. FBX 단독 파일은 앞 단계에서 glTF로 변환한다. 압축 지오메트리는 먼저 압축을 해제한다. 모프 타깃의 위치·노멀 변화량과 가중치 애니메이션은 아래 얼굴 애니메이션 예제처럼 사용할 수 있다. GPU 드라이버나 GPU 렌더링 라이브러리가 필요하지 않다.
+- 입력은 glTF 2.0 GLB/glTF, 출력은 스킨·기존 클립을 포함한 GLB다. FBX 단독 파일은 앞 단계에서 glTF로 변환한다. 압축 지오메트리는 먼저 압축을 해제한다. 모프 타깃의 위치·노멀 변화량과 가중치 애니메이션은 아래 얼굴 애니메이션 예제처럼 사용할 수 있다. 기본 CPU 모드(`--renderer cpu`)에서는 GPU 드라이버나 그래픽 라이브러리가 전혀 필요 없으며, `--renderer gpu`/`auto` 사용 시 OS 기본 OpenGL 라이브러리만 동적 로드한다.
 - 서버는 렌더 중에도 조회·작업 제어·드라이런·비동기 제출을 처리한다. 영상 프레임은 순서대로 CPU 인코더로 보내고, 같은 배치의 모델을 재사용한다. 서버 종료 시 Job Object가 ffmpeg 자식을 종료한다. 기본 QA 지표의 경고 기준은 RAM 500 MB와 GPU 1 GB이며, 대규모 병렬 작업 시 `--mem-mb`(256~65,536 MiB)로 작업 메모리 예산을 확장할 수 있다. 모델 파일 128 MiB, 정점 750,000개 등 입력 상한도 적용한다. 개별 모델이나 동시 작업 조합의 최대 RAM은 서버 로그로 확인한다.
 - 빌드와 테스트는 Windows · macOS(Apple Silicon/Intel) · Linux의 Rust 2024 지원 도구 체인, Python 3 및 PATH의 ffmpeg/ffprobe로 실행한다. macOS·Linux에서 `op: "forma"`를 쓰려면 Forma CLI를 `PATH`에 두거나 `FORMFRAME_FORMA_BIN` 환경변수로 지정한다. Python은 테스트 입력을 만드는 용도다.
 
@@ -170,21 +177,21 @@ cargo build --release --offline
 ~~~
 
 
-## 클립 마무리 편집
+## 클립 마무리 편집·무비디오 합성·물리 베이크 (`clip-edit`)
 
-`clip-edit`는 `model`의 `source_clip`을 기본 30 fps로 읽고, 결과를 `output` GLB의 `clip`에 저장한다. 같은 이름의 클립은 교체한다. 배치에서는 `output`을 생략하면 `clip/<id>.glb`에 저장한다.
+`clip-edit`는 `model`의 `source_clip`을 읽거나 원본 영상 없이 `keyposes`(`frames` 지정)로부터 직접 전신 클립을 합성해 `output` GLB의 `clip`에 저장한다. 같은 이름의 클립은 교체한다. 배치에서는 `output`을 생략하면 `clip/<id>.glb`에 저장한다.
 
 ```json
-{"op":"clip-edit","model":"actor.glb","source_clip":"Run","clip":"RunAttack","output":"run-attack.glb","layer":{"model":"attack.glb","clip":"Attack","bones":["Spine"],"include_children":true},"deltas":[{"bone":"RightHand","from_frame":4,"to_frame":12,"rot_deg":[0,8,0],"ease_in_f":2,"ease_out_f":2}],"hand_poses":[{"side":"R","preset":"grip","strength":0.8}],"compress_tol_deg":0.2}
+{"op":"clip-edit","model":"actor.glb","source_clip":"Run","clip":"RunAttack","output":"run-attack.glb","layer":{"model":"attack.glb","clip":"Attack","bones":["Spine"],"include_children":true},"deltas":[{"bone":"RightHand","from_frame":4,"to_frame":12,"rot_deg":[0,8,0],"ease_in_f":2,"ease_out_f":2}],"hand_poses":[{"side":"R","preset":"grip","strength":0.8}],"breathing":{"chest_deg":2.0,"loop_safe":true},"look_at":{"target":[0,1.5,2],"lag_s":0.14},"bake_physics":{"spring_chains":[{"Bones":["cape_01","cape_02"]}],"wind":[0,0,-1]},"compress_tol_deg":0.2}
 ```
 
-- 편집 순서는 레이어, 로컬 회전·이동, 손가락 프리셋, YZ 평면 좌우 반전(`mirror`), 루프, 키 압축이다. 프레임 구간은 양 끝을 포함한다. `loop_blend_frames`는 마지막 자세를 첫 자세에 맞추므로 제자리 루프에 적합하다. `compress_tol_deg`와 `compress_tol_m`는 출력 프레임의 회전·이동 허용 오차다. `keyframes_before`와 `keyframes_after`로 압축 효과를 확인한다.
+- 편집 순서는 `source_clip`/`keyposes`(3~5개 키포즈 + `anticipation`/`overshoot`/`settle` 액션 커브 + `tip_offset` 무기 끝 IK) → 레이어(`layer`) → 로컬 회전·이동(`deltas`) → 손가락 프리셋(`hand_poses`) → 애디티브 마이크로 모션(`breathing`·`idle_sway`·목→머리 위상 지연 `look_at`) → YZ 평면 좌우 반전(`mirror`) → 루프(`loop_blend_frames`) → 120Hz 2차 물리 GLB 베이킹(`bake_physics`) → 키 압축(`compress_tol_deg`/`compress_tol_m`)이다. 모든 모션 변경 응답에는 `checkpoint_id`(메쉬 복제 없는 델타 스냅샷, `op: "undo"`로 즉시 롤백 및 `NaN`/비단위 쿼터니언/본 계층 손상 자동 차단)와 캐릭터 월드 기준 `motion_diff`(핵심 6본 변위·속도·저크 및 `ground_penetration`/`foot_sliding`/`balance_instability`/`self_collision_or_hyperextension` 경고)가 포함되며, 필요 시 `op: "motion-sheet"`로 `800×800` 2×2 다각도 트레일·어니언 스키닝 PNG를 온디맨드로 렌더링할 수 있다. `bake_physics`로 구운 결과는 Unity/Unreal 등 외부 엔진에서도 `shot`과 동일하게 재생된다. `shot`에서는 `hitstops`와 함께 연속 시간 스케일 커브 `time_scale_keys`(`1.0x → 0.15x → 1.25x`)를 지정해 캐릭터·120Hz 물리·VFX·카메라를 단일 적분 시간축에 동기화할 수 있다.
 - `retarget`에서 `clamp_limits`는 `config.limits`를 적용하고, `resolve_apparel`은 설정된 몸체와 옷 사이의 관통을 줄인다. 의상 체인은 매핑의 `chains`로 지정할 수 있다. 한 프레임당 보정 횟수와 회전량에 상한이 있어 관통이 남을 수 있다. 독립적인 두 손 그립은 `ik_targets`에 팔의 연속된 본 세 개, 반대 손의 `target_bone`, 그 본 좌표계의 `target_offset`을 준다. 고정 월드 목표는 `target_pos`를 쓴다. 그립과 관절 한계가 충돌하면 내보낼 때 관절 한계를 적용하므로 그립 오차가 남을 수 있다.
 - 히트 시각과 접지 구간은 해당 데이터가 있는 경우 결과의 `events`와 GLB 애니메이션의 `extras.formframe_events`에서 읽는다. 접지 구간의 본 키는 `#index`다. `score.suggested_patches`의 `op`, `patch`, `reason`을 읽어 해당 작업 입력에 병합하고 재실행한다. `formframe tool describe --json`의 `x-cli.recipes`에 루프와 그립 예제가 있다.
 
 ### 메시 단순화, 텍스처 베이킹과 얼굴 애니메이션
 
-`retopo`는 삼각형 수를 줄인 모델을 GLB로 저장한다. 기본 모드인 `skin_aware`는 프리미티브마다 이차 오차를 기준으로 에지를 병합하고 접평면에서 정점을 평활화한다. 관절 가중치가 섞인 영역과 경계·이음새·날카로운 모서리를 보호하므로 목표 면 수에 도달하기 전에 멈출 수 있다. `target_faces`는 목표 삼각형 수, `ratio`는 남길 비율(기본 0.5)이다. `joint_protect`의 기본값은 4, `smooth_iters`는 1이다. `mode: "voxel"`은 동봉된 Forma로 형상을 복구하고 UV를 생성한다. `instant_meshes` 모드에서는 `tool_path`로 실행 파일을 지정할 수 있다. 외부 도구로 재구성한 메시에는 같은 프리미티브에서 가장 가까운 원본 정점의 속성을 옮긴다. `preserve_skin`의 기본값은 `true`다.
+`retopo`는 삼각형 수를 줄인 모델을 GLB로 저장한다. 기본 모드인 `skin_aware`는 프리미티브마다 이차 오차를 기준으로 에지를 병합하며, `align_joint_loops`로 관절 본 축에 직교하는 변형 링을 우선 유지하고 `crease_angle_deg`로 하드서피스 모서리·분리 노멀을 보존한다. QEM 이후에는 UV 심(Seam)·Crease·경계·비다양체·스킨 웨이트를 보호하는 Delaunay 조건 기반 위상 Edge-Flip(`purify_slivers`, `edge_flip_iters`)과 체적 보존 Taubin($\lambda/\mu$) 스무딩으로 바늘형 삼각형을 정화하며, 전후 결과를 `purify_stats`와 `mesh_health_before`/`mesh_health`로 출력한다(`inspect`에서도 `mesh_health` 및 `compact: true` 이상 경고 `mesh_health_warnings`를 제공). `target_faces`는 목표 삼각형 수, `ratio`는 남길 비율(기본 0.5)이다. `joint_protect`의 기본값은 4, `smooth_iters`는 1이다. `mode: "voxel"`은 동봉된 Forma로 형상을 복구하고 UV를 생성한다. `instant_meshes` 모드에서는 `tool_path`로 실행 파일을 지정할 수 있다. 외부 도구로 재구성한 메시에는 같은 프리미티브에서 가장 가까운 원본 정점의 속성을 옮긴다. `preserve_skin`의 기본값은 `true`다.
 
 `bake-maps`는 바인드 자세에서 정렬한 고해상도 모델을 저해상도 모델의 겹치지 않는 `TEXCOORD_0` 아틀라스에 투영한다. 기본색·접선 공간 노멀·주변광 차폐 맵을 PNG로 만들어 저해상도 GLB에 넣는다. `maps`로 맵을 고르고 `size`로 해상도(기본 512), `cage_distance`로 최대 투영 거리, `pad_px`로 경계를 확장할 픽셀 수를 정한다. `export_pngs: true`이면 PNG도 따로 저장한다. 두 작업을 잇는 배치 예제는 `tool describe --json`의 `x-cli.recipes.retopo_bake`에 있다.
 

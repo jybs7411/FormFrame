@@ -351,7 +351,8 @@ impl Registry {
             let completed: Vec<_> = targets
                 .iter()
                 .zip(&ids)
-                .filter_map(|(t, id)| t.held().elapsed.is_some().then(|| st(id)))
+                .filter(|(t, _)| t.held().elapsed.is_some())
+                .map(|(_, id)| st(id))
                 .collect();
             let all_done = completed.len() == targets.len();
             let timed_out = if any { completed.is_empty() } else { !all_done };

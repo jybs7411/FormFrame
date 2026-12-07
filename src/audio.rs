@@ -68,8 +68,11 @@ fn analyze(mut reader: impl Read, j: &J) -> R<J> {
         }
         samples.copy_within(HOP.., 0);
         let mut power = 0.;
-        for (dst, b) in samples[HOP..].iter_mut().zip(bytes.chunks_exact(4)) {
-            *dst = f32::from_le_bytes(b.try_into()?) as f64;
+        for (dst, &b) in samples[HOP..]
+            .iter_mut()
+            .zip(bytes.as_chunks::<4>().0.iter())
+        {
+            *dst = f32::from_le_bytes(b) as f64;
             if !dst.is_finite() {
                 return fail("nonfinite PCM");
             }

@@ -70,17 +70,15 @@ impl Sky {
         }
     }
 
-    pub(super) fn render_rows(
-        self,
-        [a, b]: [[u8; 3]; 2],
-        w: usize,
-        h: usize,
-        mut put: impl FnMut(usize, [u8; 3]),
-    ) {
+    pub(super) fn render_rgb(self, [a, b]: [[u8; 3]; 2], w: usize, h: usize) -> Vec<u8> {
+        let mut rgb_out = vec![0u8; w * h * 3];
+        if w == 0 || h == 0 {
+            return rgb_out;
+        }
         let hor = self.horizon.unwrap_or(b);
         let inv_h = 1. / (h - 1).max(1) as f64;
         let inv_w = 1. / (w - 1).max(1) as f64;
-        for y in 0..h {
+        crate::parallel::rows(&mut rgb_out, w * 3, |y, row| {
             let ty = y as f64 * inv_h;
             let dh = ty - self.horizon_y;
             let band = if dh < 0. { 0.24 } else { 0.18 };
@@ -92,7 +90,7 @@ impl Sky {
             let fade_hor = ((self.horizon_y - ty) / 0.14).clamp(0., 1.);
             let star_fade = ((self.horizon_y - ty) / 0.35).clamp(0., 1.);
             let py = (self.horizon_y + 0.08 - ty).max(0.04);
-            for x in 0..w {
+            for (x, dst) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 let tx = x as f64 * inv_w;
                 let mut rgb = std::array::from_fn(|k| {
                     let base = a[k] as f64 * (1. - ty) + b[k] as f64 * ty;
@@ -139,8 +137,9 @@ impl Sky {
                         }
                     }
                 }
-                put(y * w + x, rgb.map(|v| v.clamp(0., 255.).round() as u8));
+                *dst = rgb.map(|v| v.clamp(0., 255.).round() as u8);
             }
-        }
+        });
+        rgb_out
     }
 }

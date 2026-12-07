@@ -12,7 +12,8 @@ use crate::{
 mod camera;
 mod screen_fx;
 pub use camera::tracks_only;
-use camera::{View, camera, light_track, track_vec};
+pub(crate) use camera::{SubjectFrame, View, evaluate_camera, track_vec};
+use camera::{camera, light_track};
 use std::{
     fs,
     io::Write,
@@ -37,7 +38,7 @@ struct Vertex {
     p: V,
     bary: V,
 }
-pub(super) const NEAR: f64 = 0.001;
+pub(crate) const NEAR: f64 = 0.001;
 struct Frame {
     images: Vec<(String, Image)>,
     pub(super) hdr: Vec<[f32; 3]>,
@@ -50,15 +51,22 @@ struct Frame {
     pub(super) normals: Vec<[i8; 3]>,
     pub(super) ssr_surf: Vec<[u8; 2]>,
     pub(super) albedo: Vec<[u8; 3]>,
+    pub(super) mask_id: Vec<u16>,
+    pub(super) hero_mask: Vec<u8>,
+    pub(super) vfx_cover: Vec<u8>,
+    readability: Option<crate::readability::FrameReadability>,
 }
 impl Frame {
     fn new(names: &[String], w: usize, h: usize, film: &Film) -> Self {
-        let hdr = if film.pbr && names.iter().any(|n| n == "rgb") {
+        let has_rgb = names.iter().any(|n| n == "rgb");
+        let hdr = if film.pbr && has_rgb {
             film.hdr_backdrop(w, h)
         } else {
             Vec::new()
         };
-        let need_n = film.ao || ((film.ssr.is_some() || film.ssgi.is_some()) && !hdr.is_empty());
+        let need_n = film.ao
+            || ((film.ssr.is_some() || film.ssgi.is_some() || film.outline.is_some())
+                && !hdr.is_empty());
         let ssr_surf = if film.ssr.is_some() && !hdr.is_empty() {
             vec![[255, 0]; w * h]
         } else {
@@ -69,6 +77,13 @@ impl Frame {
         } else {
             Vec::new()
         };
+        let mask_id = if film.outline.is_some() && !hdr.is_empty() {
+            vec![0; w * h]
+        } else {
+            Vec::new()
+        };
+        let hero_mask = if has_rgb { vec![0; w * h] } else { Vec::new() };
+        let vfx_cover = if has_rgb { vec![0; w * h] } else { Vec::new() };
         Self {
             images: names
                 .iter()
@@ -91,6 +106,10 @@ impl Frame {
                 .collect(),
             ssr_surf,
             albedo,
+            mask_id,
+            hero_mask,
+            vfx_cover,
+            readability: None,
             hdr,
             has_emitter: false,
             emission: Vec::new(),
@@ -161,9 +180,33 @@ impl Frame {
                     let uv = (0..3).fold(V::default(), |acc, k| {
                         acc + tri[k].1 * (weights[k] * if view.ortho { 1. } else { depth[k] / d })
                     });
-                    let (color, alpha, dst) = sprite.shade(uv.0, uv.1);
+                    let (color, mut alpha, mut dst) = sprite.shade(uv.0, uv.1);
                     if alpha <= 0. {
                         continue;
+                    }
+                    let sd = sprite.soft_depth();
+                    if sd > 0. && opaque > 0. {
+                        let scene_d = 1. / f64::from(opaque);
+                        let frag_d = if view.ortho { d } else { 1. / d };
+                        let t = ((scene_d - frag_d).max(0.) / sd).clamp(0., 1.);
+                        let fade = t * t * (3. - 2. * t);
+                        alpha *= fade;
+                        if !sprite.is_add() {
+                            dst = 1. - (1. - dst) * fade;
+                        }
+                        if alpha <= 1e-6 {
+                            continue;
+                        }
+                    }
+                    if !self.vfx_cover.is_empty() && self.hero_mask[idx] == 1 {
+                        let cov = if sprite.is_add() {
+                            ((0.2126 * color.0 + 0.7152 * color.1 + 0.0722 * color.2) * alpha)
+                                .clamp(0., 1.)
+                        } else {
+                            (1. - dst).clamp(0., 1.)
+                        };
+                        self.vfx_cover[idx] = self.vfx_cover[idx]
+                            .saturating_add((cov * 255.).round().clamp(0., 255.) as u8);
                     }
                     for (k, src) in color.a().into_iter().enumerate() {
                         if let Some(pixel) = self.hdr.get_mut(idx) {
@@ -187,6 +230,7 @@ impl Frame {
             self.environment = Some(Environment::new(rig, film.environment_colors()));
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn mesh(
         &mut self,
         mesh: &crate::model::Mesh,
@@ -205,6 +249,44 @@ impl Frame {
         shadow: Option<&Shadow>,
     ) {
         let camera: Vec<_> = verts.iter().map(|&p| view.space(p)).collect();
+        self.mesh_with_camera(
+            mesh,
+            triangles,
+            paint,
+            verts,
+            ns,
+            view,
+            style,
+            node_offset,
+            winding,
+            mid,
+            ground,
+            radius,
+            film,
+            shadow,
+            &camera,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mesh_with_camera(
+        &mut self,
+        mesh: &crate::model::Mesh,
+        triangles: &[[usize; 3]],
+        paint: Option<&Materials>,
+        verts: &[V],
+        ns: &[V],
+        view: View,
+        style: Style,
+        node_offset: usize,
+        winding: f64,
+        mid: usize,
+        ground: f64,
+        radius: f64,
+        film: &Film,
+        shadow: Option<&Shadow>,
+        camera: &[V],
+    ) {
         let emitter =
             film.occludes() && !self.hdr.is_empty() && paint.is_some_and(|m| m.emits(mid));
         let replay = !self.emission.is_empty();
@@ -373,6 +455,9 @@ impl Frame {
                             if wn.dot(eye) < 0. {
                                 wn = -wn
                             }
+                            if film.npr.active() {
+                                surface.npr = film.npr;
+                            }
                             if paint.is_some_and(|m| m.procedural(mid, p, &mut surface, &mut wn)) {
                                 normal = view.normal(wn);
                             }
@@ -471,6 +556,12 @@ impl Frame {
                         if !blend && !self.albedo.is_empty() {
                             self.albedo[i] = albedo_sample;
                         }
+                        if !blend && !self.mask_id.is_empty() {
+                            self.mask_id[i] = (((node_offset + mesh.node) % 65534) + 1) as u16;
+                        }
+                        if !blend && !self.hero_mask.is_empty() {
+                            self.hero_mask[i] = u8::from(node_offset == 0);
+                        }
                         if !blend {
                             self.z[i] = if emitter {
                                 self.has_emitter = true;
@@ -528,6 +619,7 @@ impl Frame {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn floor(
         &mut self,
         view: View,
@@ -742,6 +834,407 @@ impl Frame {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ghost_trails(
+        &mut self,
+        actors: &[Actor],
+        effects: &crate::vfx::Effects,
+        view: View,
+        frame: usize,
+        start: usize,
+        fps: f64,
+        clock: &crate::vfx::Clock,
+    ) {
+        if effects.ghost_trails.is_empty()
+            || (self.hdr.is_empty() && !self.images.iter().any(|(n, _)| n == "rgb"))
+        {
+            return;
+        }
+        let w = view.w;
+        let h = view.h;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let mut ghost_z = vec![0.0_f32; w * h];
+        let mut ghost_rim = vec![0u8; w * h];
+        let edge = |p: V, q: V| p.0 * q.1 - p.1 * q.0;
+
+        for gt in &effects.ghost_trails {
+            let Some(actor) = actors.get(gt.actor) else {
+                continue;
+            };
+            for k in (1..=gt.count).rev() {
+                let Some(gf) = frame.checked_sub(k * gt.step_frames) else {
+                    continue;
+                };
+                let gvfx_t = if clock.has_speed_ramp() {
+                    clock.at(gf as f64 / fps)
+                } else {
+                    gf as f64 / fps
+                };
+                if !gt.active_at(gf, start, gvfx_t) {
+                    continue;
+                }
+                let (mut world, place) = actor.timeline.at(&actor.model, clock.at(gf as f64 / fps));
+                if gf >= start
+                    && let Some(state) = actor.snapshots.get(gf - start)
+                {
+                    actor.physics.pose(state, &mut world, place);
+                }
+
+                ghost_z.fill(0.0);
+                ghost_rim.fill(0);
+
+                for (mid, mesh) in actor.model.meshes.iter().enumerate() {
+                    if !gt.match_meshes.is_empty() {
+                        let mname = actor
+                            .model
+                            .names
+                            .get(mesh.node)
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        if !gt.match_meshes.iter().any(|pat| mname.contains(pat)) {
+                            continue;
+                        }
+                    }
+                    let mut positions: Vec<V> =
+                        mesh.skin(&world).into_iter().map(|p| place.pt(p)).collect();
+                    if gf >= start
+                        && let Some(state) = actor.snapshots.get(gf - start)
+                    {
+                        actor
+                            .physics
+                            .cloth(state, mid, &world, place, &mut positions);
+                    }
+                    let norms: Vec<V> = mesh
+                        .skin_normals(&world)
+                        .into_iter()
+                        .map(|n| view.normal(place.normal(n)))
+                        .collect();
+                    let cam: Vec<V> = positions.iter().map(|&p| view.space(p)).collect();
+                    let winding = place.winding() * mesh.winding(&world);
+
+                    for &tri in &mesh.triangles {
+                        let [a, b, c] = tri.map(|i| cam[i]);
+                        if [a, b, c].iter().all(|p| p.2 < NEAR) {
+                            continue;
+                        }
+                        let face = view
+                            .normal(
+                                (positions[tri[1]] - positions[tri[0]])
+                                    .cross(positions[tri[2]] - positions[tri[0]]),
+                            )
+                            .unit()
+                            * winding;
+                        let input = [(a, norms[tri[0]]), (b, norms[tri[1]]), (c, norms[tri[2]])];
+                        let mut poly = [(V::default(), V::default()); 4];
+                        let mut n = 0usize;
+                        for i in 0..3 {
+                            let l = input[(i + 2) % 3];
+                            let r = input[i];
+                            if (l.0.2 < NEAR) != (r.0.2 < NEAR) {
+                                let t = (NEAR - l.0.2) / (r.0.2 - l.0.2);
+                                poly[n] = (l.0.lerp(r.0, t), l.1.lerp(r.1, t));
+                                n += 1;
+                            }
+                            if r.0.2 >= NEAR {
+                                poly[n] = r;
+                                n += 1;
+                            }
+                        }
+                        for t in 1..n.saturating_sub(1) {
+                            let clip = [poly[0], poly[t], poly[t + 1]];
+                            let proj = clip.map(|(p, _)| view.project(p));
+                            let [pa, pb, pc] = proj;
+                            let area = edge(pb - pa, pc - pa);
+                            if area.abs() < 1e-10 || (!mesh.double_sided && area * winding >= 0.) {
+                                continue;
+                            }
+                            let edges = [(pb, pc), (pc, pa), (pa, pb)].map(|(l, r)| {
+                                crate::material::includes_edge(r.0 - l.0, r.1 - l.1, area)
+                            });
+                            let x0 = pa.0.min(pb.0).min(pc.0).floor().max(0.) as usize;
+                            let x1 = pa.0.max(pb.0).max(pc.0).ceil().min(w as f64) as usize;
+                            let y0 = pa.1.min(pb.1).min(pc.1).floor().max(0.) as usize;
+                            let y1 = pa.1.max(pb.1).max(pc.1).ceil().min(h as f64) as usize;
+                            for y in y0..y1 {
+                                for x in x0..x1 {
+                                    let p = V(x as f64 + 0.5, y as f64 + 0.5, 0.);
+                                    let w0 = edge(pb - p, pc - p) / area;
+                                    let w1 = edge(pc - p, pa - p) / area;
+                                    let w2 = edge(pa - p, pb - p) / area;
+                                    let ws = [w0, w1, w2];
+                                    if ws
+                                        .iter()
+                                        .zip(edges)
+                                        .any(|(&wt, inc)| wt < 0. || wt == 0. && !inc)
+                                    {
+                                        continue;
+                                    }
+                                    let d = w0 * pa.2 + w1 * pb.2 + w2 * pc.2;
+                                    let iz = if view.ortho { 1. / d } else { d };
+                                    let depth = iz as f32;
+                                    let idx = y * w + x;
+                                    if depth <= self.z[idx].abs() || depth <= ghost_z[idx] {
+                                        continue;
+                                    }
+                                    let interp_n = if !norms.is_empty() {
+                                        let mut nn = if view.ortho {
+                                            clip[0].1 * w0 + clip[1].1 * w1 + clip[2].1 * w2
+                                        } else {
+                                            (clip[0].1 * (w0 * pa.2)
+                                                + clip[1].1 * (w1 * pb.2)
+                                                + clip[2].1 * (w2 * pc.2))
+                                                * (1. / iz)
+                                        };
+                                        if nn.len() < 1e-6 {
+                                            nn = face;
+                                        }
+                                        nn.unit()
+                                    } else {
+                                        face
+                                    };
+                                    let fres = (1. - interp_n.2.abs().clamp(0., 1.)).powi(2);
+                                    ghost_z[idx] = depth;
+                                    ghost_rim[idx] = (fres * 255.).round().clamp(0., 255.) as u8;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let age_u = k as f64 / (gt.count + 1) as f64;
+                let base_a = gt.opacity * (1. - age_u).powf(gt.fade_power);
+                let tint = gt.tint.lerp(gt.end_tint, age_u) * gt.intensity;
+                let tint_f = [tint.0 as f32, tint.1 as f32, tint.2 as f32];
+                let gz_ref = &ghost_z;
+                let gr_ref = &ghost_rim;
+                let rim_boost = gt.rim_boost;
+                let add = gt.add;
+
+                if !self.hdr.is_empty() {
+                    crate::parallel::rows(&mut self.hdr, w, |y, row| {
+                        let base = y * w;
+                        for (x, px) in row.iter_mut().enumerate() {
+                            let idx = base + x;
+                            if gz_ref[idx] <= 0. {
+                                continue;
+                            }
+                            let rim = gr_ref[idx] as f64 / 255.;
+                            let a = (base_a * (0.65 + rim_boost * rim)).clamp(0., 1.) as f32;
+                            if add {
+                                for c in 0..3 {
+                                    px[c] += tint_f[c] * a;
+                                }
+                            } else {
+                                for c in 0..3 {
+                                    px[c] = px[c] * (1. - a) + tint_f[c] * a;
+                                }
+                            }
+                        }
+                    });
+                } else if let Some((_, rgb)) = self.images.iter_mut().find(|(n, _)| n == "rgb") {
+                    crate::parallel::rows(&mut rgb.rgb, w * 3, |y, row| {
+                        let base = y * w;
+                        for x in 0..w {
+                            let idx = base + x;
+                            if gz_ref[idx] <= 0. {
+                                continue;
+                            }
+                            let rim = gr_ref[idx] as f64 / 255.;
+                            let a = (base_a * (0.65 + rim_boost * rim)).clamp(0., 1.);
+                            for c in 0..3 {
+                                let cur = row[3 * x + c] as f64;
+                                let val = if add {
+                                    cur + 255. * f64::from(tint_f[c]) * a
+                                } else {
+                                    cur * (1. - a) + 255. * f64::from(tint_f[c]) * a
+                                };
+                                row[3 * x + c] = val.round().clamp(0., 255.) as u8;
+                            }
+                        }
+                    });
+                }
+
+                if !self.vfx_cover.is_empty() && !self.hero_mask.is_empty() {
+                    for idx in 0..w * h {
+                        if gz_ref[idx] > 0. && self.hero_mask[idx] == 1 {
+                            let rim = gr_ref[idx] as f64 / 255.;
+                            let a = (base_a * (0.65 + rim_boost * rim)).clamp(0., 1.);
+                            let cov = if add {
+                                ((0.2126 * f64::from(tint_f[0])
+                                    + 0.7152 * f64::from(tint_f[1])
+                                    + 0.0722 * f64::from(tint_f[2]))
+                                    * a)
+                                    .clamp(0., 1.)
+                            } else {
+                                a
+                            };
+                            self.vfx_cover[idx] = self.vfx_cover[idx]
+                                .saturating_add((cov * 255.).round().clamp(0., 255.) as u8);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_impact_frames(
+        rgb: &mut Image,
+        hero_mask: &[u8],
+        impacts: &[crate::vfx::ImpactInstance],
+        frame: usize,
+        view: View,
+        ss: usize,
+    ) -> bool {
+        let w = rgb.w;
+        let h = rgb.h;
+        if w < 2 || h < 2 || impacts.is_empty() {
+            return false;
+        }
+        let mut is_flash = false;
+        for imp in impacts {
+            if frame < imp.start_frame || frame >= imp.start_frame + imp.duration_frames {
+                continue;
+            }
+            let u = (frame - imp.start_frame) as f64 / imp.duration_frames.max(1) as f64;
+            match &imp.kind {
+                crate::vfx::ImpactKind::Flash {
+                    mode,
+                    strength,
+                    threshold,
+                    contrast,
+                    tint,
+                    hero_invert,
+                } => {
+                    is_flash = true;
+                    let strength = strength.clamp(0., 1.);
+                    let has_hm = hero_mask.len() == w * h;
+                    let tint = *tint;
+                    crate::parallel::rows(&mut rgb.rgb, w * 3, |y, row| {
+                        let base = y * w;
+                        for x in 0..w {
+                            let px = &mut row[3 * x..3 * x + 3];
+                            let lum = (0.2126 * px[0] as f64
+                                + 0.7152 * px[1] as f64
+                                + 0.0722 * px[2] as f64)
+                                / 255.;
+                            let mono = match mode {
+                                crate::vfx::FlashMode::Invert => {
+                                    let c = ((lum - 0.5) * *contrast + 0.5).clamp(0., 1.);
+                                    1. - c
+                                }
+                                crate::vfx::FlashMode::Flash => {
+                                    if lum >= *threshold {
+                                        ((lum - *threshold) * *contrast + 0.75).clamp(0., 1.)
+                                    } else {
+                                        (lum * 0.25 / (*contrast).max(0.5)).clamp(0., 1.)
+                                    }
+                                }
+                                crate::vfx::FlashMode::BwSilhouette => {
+                                    let is_hero = has_hm && hero_mask[base + x] == 1;
+                                    let hi = if *hero_invert { is_hero } else { !is_hero };
+                                    if hi { 1. } else { 0.02 }
+                                }
+                            };
+                            let target = if let Some(t) = tint {
+                                [mono * t.0, mono * t.1, mono * t.2]
+                            } else {
+                                [mono; 3]
+                            };
+                            for c in 0..3 {
+                                let v = (px[c] as f64 / 255.) * (1. - strength)
+                                    + target[c].clamp(0., 1.) * strength;
+                                px[c] = (v * 255.).round().clamp(0., 255.) as u8;
+                            }
+                        }
+                    });
+                }
+                crate::vfx::ImpactKind::Shockwave {
+                    center,
+                    resolved_pos,
+                    strength,
+                    radius_start,
+                    radius_end,
+                    ring_width,
+                    ca,
+                } => {
+                    let [cx, cy] = if let Some(c) = center {
+                        *c
+                    } else if let Some(p3) = resolved_pos {
+                        let sp = view.space(*p3);
+                        if sp.2 >= NEAR {
+                            let pr = view.project(sp);
+                            [
+                                (pr.0 / ss.max(1) as f64 / w as f64).clamp(0.0, 1.0),
+                                (pr.1 / ss.max(1) as f64 / h as f64).clamp(0.0, 1.0),
+                            ]
+                        } else {
+                            [0.5, 0.5]
+                        }
+                    } else {
+                        [0.5, 0.5]
+                    };
+                    let src = rgb.rgb.clone();
+                    let sample = |fx: f64, fy: f64, ch: usize| -> u8 {
+                        let sx = fx.clamp(0., (w - 1) as f64);
+                        let sy = fy.clamp(0., (h - 1) as f64);
+                        let x0 = sx.floor() as usize;
+                        let y0 = sy.floor() as usize;
+                        let x1 = (x0 + 1).min(w - 1);
+                        let y1 = (y0 + 1).min(h - 1);
+                        let tx = sx - x0 as f64;
+                        let ty = sy - y0 as f64;
+                        let c00 = src[(y0 * w + x0) * 3 + ch] as f64;
+                        let c10 = src[(y0 * w + x1) * 3 + ch] as f64;
+                        let c01 = src[(y1 * w + x0) * 3 + ch] as f64;
+                        let c11 = src[(y1 * w + x1) * 3 + ch] as f64;
+                        ((c00 * (1. - tx) + c10 * tx) * (1. - ty)
+                            + (c01 * (1. - tx) + c11 * tx) * ty)
+                            .round()
+                            .clamp(0., 255.) as u8
+                    };
+                    let cx_px = cx * w as f64;
+                    let cy_px = cy * h as f64;
+                    let r_curr = radius_start + (radius_end - radius_start) * u;
+                    let rw = ring_width.max(1e-3);
+                    let amp = *strength * h as f64 * (1. - 0.65 * u);
+                    let ca = *ca;
+                    crate::parallel::rows(&mut rgb.rgb, w * 3, |y, row| {
+                        let dy = y as f64 + 0.5 - cy_px;
+                        for x in 0..w {
+                            let dx = x as f64 + 0.5 - cx_px;
+                            let dist_px = dx.hypot(dy);
+                            if dist_px < 1e-6 {
+                                continue;
+                            }
+                            let dist_norm = dist_px / h as f64;
+                            let band = (-((dist_norm - r_curr) / rw).powi(2)).exp();
+                            if band <= 1e-4 {
+                                continue;
+                            }
+                            let nx = dx / dist_px;
+                            let ny = dy / dist_px;
+                            let disp = amp * band;
+                            row[3 * x] = sample(
+                                x as f64 - nx * disp * (1. + ca),
+                                y as f64 - ny * disp * (1. + ca),
+                                0,
+                            );
+                            row[3 * x + 1] = sample(x as f64 - nx * disp, y as f64 - ny * disp, 1);
+                            row[3 * x + 2] = sample(
+                                x as f64 - nx * disp * (1. - ca),
+                                y as f64 - ny * disp * (1. - ca),
+                                2,
+                            );
+                        }
+                    });
+                }
+            }
+        }
+        is_flash
+    }
+
     fn resolve(
         &mut self,
         film: &Film,
@@ -749,6 +1242,7 @@ impl Frame {
         frame: usize,
         geometry: &[Geometry],
         style: Style,
+        impacts: &[crate::vfx::ImpactInstance],
     ) {
         let ss = film.ss;
         let w = view.w / ss;
@@ -767,6 +1261,21 @@ impl Frame {
             };
             let mut albedo = if !self.albedo.is_empty() {
                 vec![[0; 3]; w * h]
+            } else {
+                vec![]
+            };
+            let mut mask_id = if !self.mask_id.is_empty() {
+                vec![0; w * h]
+            } else {
+                vec![]
+            };
+            let mut hero_mask = if !self.hero_mask.is_empty() {
+                vec![0; w * h]
+            } else {
+                vec![]
+            };
+            let mut vfx_cover = if !self.vfx_cover.is_empty() {
+                vec![0; w * h]
             } else {
                 vec![]
             };
@@ -805,6 +1314,29 @@ impl Frame {
                     }
                 });
             }
+            if !mask_id.is_empty() {
+                crate::parallel::rows(&mut mask_id, w, |y, row| {
+                    for (x, m) in row.iter_mut().enumerate() {
+                        *m = self.mask_id[closest(samples(y * w + x))];
+                    }
+                });
+            }
+            if !hero_mask.is_empty() {
+                crate::parallel::rows(&mut hero_mask, w, |y, row| {
+                    for (x, m) in row.iter_mut().enumerate() {
+                        *m = self.hero_mask[closest(samples(y * w + x))];
+                    }
+                });
+            }
+            if !vfx_cover.is_empty() {
+                crate::parallel::rows(&mut vfx_cover, w, |y, row| {
+                    for (x, c) in row.iter_mut().enumerate() {
+                        let s = samples(y * w + x);
+                        *c = ((s.iter().map(|&j| self.vfx_cover[j] as u16).sum::<u16>() + 2) / 4)
+                            as u8;
+                    }
+                });
+            }
             for (name, img) in &mut self.images {
                 img.w = w;
                 img.h = h;
@@ -839,6 +1371,9 @@ impl Frame {
             self.normals = normals;
             self.ssr_surf = ssr_surf;
             self.albedo = albedo;
+            self.mask_id = mask_id;
+            self.hero_mask = hero_mask;
+            self.vfx_cover = vfx_cover;
             if !self.hdr.is_empty() {
                 for i in 0..w * h {
                     let [a, b, c, d] = samples(i);
@@ -888,12 +1423,14 @@ impl Frame {
         self.add_screen_space_gi(view, film, w, h, ss);
         self.add_screen_space_reflections(view, film, w, h, ss);
         self.add_volumetric_scatter(view, film, w, h, ss);
+        self.add_god_rays(view, film, w, h, ss);
         if let Some((_, rgb)) = self.images.iter_mut().find(|(n, _)| n == "rgb") {
             film.post(
                 rgb,
                 &mut self.hdr,
                 &self.z,
                 &self.normals,
+                &self.mask_id,
                 &self.emission,
                 crate::film::FilmView {
                     focus: view.focus,
@@ -903,11 +1440,23 @@ impl Frame {
                     exposure: view.lights.map_or(film.exposure, |l| l.exposure),
                     frame,
                 },
-            )
+            );
+            let is_impact_flash =
+                Self::apply_impact_frames(rgb, &self.hero_mask, impacts, frame, view, ss);
+            self.readability = Some(crate::readability::analyze_frame(
+                frame,
+                rgb,
+                &self.hero_mask,
+                &self.vfx_cover,
+                &self.z,
+                film.backdrop_near_white(),
+                is_impact_flash,
+            ));
         }
         self.emission = Vec::new();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_opaque_parallel(
         &mut self,
         geometry: &[Geometry],
@@ -1055,8 +1604,10 @@ impl Frame {
                         ymin,
                         ymax,
                     });
-                    for s in (ymin / STRIP_H)..=((ymax - 1) / STRIP_H) {
-                        bins[s].push(slot);
+                    let s_lo = ymin / STRIP_H;
+                    let s_hi = (ymax - 1) / STRIP_H;
+                    for bin in bins.iter_mut().take(s_hi + 1).skip(s_lo) {
+                        bin.push(slot);
                     }
                 }
             }
@@ -1070,6 +1621,8 @@ impl Frame {
         let use_normals = !self.normals.is_empty();
         let use_ssr = !self.ssr_surf.is_empty();
         let use_albedo = !self.albedo.is_empty();
+        let use_mask_id = !self.mask_id.is_empty();
+        let use_hero_mask = !self.hero_mask.is_empty();
 
         let mut z_bands: Vec<&mut [f32]> = self.z.chunks_mut(strip_elems).collect();
         let mut hdr_bands: Vec<&mut [[f32; 3]]> = if use_hdr {
@@ -1089,6 +1642,16 @@ impl Frame {
         };
         let mut alb_bands: Vec<&mut [[u8; 3]]> = if use_albedo {
             self.albedo.chunks_mut(strip_elems).collect()
+        } else {
+            Vec::new()
+        };
+        let mut mask_bands: Vec<&mut [u16]> = if use_mask_id {
+            self.mask_id.chunks_mut(strip_elems).collect()
+        } else {
+            Vec::new()
+        };
+        let mut hero_bands: Vec<&mut [u8]> = if use_hero_mask {
+            self.hero_mask.chunks_mut(strip_elems).collect()
         } else {
             Vec::new()
         };
@@ -1115,6 +1678,8 @@ impl Frame {
             normals: Option<&'a mut [[i8; 3]]>,
             ssr_surf: Option<&'a mut [[u8; 2]]>,
             albedo: Option<&'a mut [[u8; 3]]>,
+            mask_id: Option<&'a mut [u16]>,
+            hero_mask: Option<&'a mut [u8]>,
             imgs: Vec<(ImgPass, &'a mut [u8])>,
         }
 
@@ -1132,6 +1697,12 @@ impl Frame {
             let n_slice = if use_normals { n_bands.pop() } else { None };
             let ssr_slice = if use_ssr { ssr_bands.pop() } else { None };
             let alb_slice = if use_albedo { alb_bands.pop() } else { None };
+            let mask_slice = if use_mask_id { mask_bands.pop() } else { None };
+            let hero_slice = if use_hero_mask {
+                hero_bands.pop()
+            } else {
+                None
+            };
             if !bins[s].is_empty() {
                 works.push(StripWork {
                     y0: s * STRIP_H,
@@ -1142,6 +1713,8 @@ impl Frame {
                     normals: n_slice,
                     ssr_surf: ssr_slice,
                     albedo: alb_slice,
+                    mask_id: mask_slice,
+                    hero_mask: hero_slice,
                     imgs,
                 });
             }
@@ -1276,6 +1849,9 @@ impl Frame {
                     if wn.dot(eye) < 0. {
                         wn = -wn;
                     }
+                    if film.npr.active() {
+                        surface.npr = film.npr;
+                    }
                     if paint.is_some_and(|m| m.procedural(mid, p, &mut surface, &mut wn)) {
                         normal = view.normal(wn);
                     }
@@ -1360,6 +1936,12 @@ impl Frame {
                 }
                 if let Some(alb_buf) = sw.albedo.as_deref_mut() {
                     alb_buf[li] = albedo_sample;
+                }
+                if let Some(m_buf) = sw.mask_id.as_deref_mut() {
+                    m_buf[li] = (((g.offset + g.mesh.node) % 65534) + 1) as u16;
+                }
+                if let Some(h_buf) = sw.hero_mask.as_deref_mut() {
+                    h_buf[li] = u8::from(g.offset == 0);
                 }
                 if ct.emitter {
                     sw.z[li] = -sw.z[li];
@@ -1474,6 +2056,7 @@ struct Geometry<'a> {
     offset: usize,
     winding: f64,
 }
+#[allow(clippy::too_many_arguments)]
 fn draw(
     frame: &mut Frame,
     geometry: &[Geometry],
@@ -1599,15 +2182,15 @@ fn draw(
 
     let mut opaque_indices = Vec::with_capacity(geometry.len());
     let mut blended = Vec::new();
+    let mut blended_camera: Vec<Option<Vec<V>>> = vec![None; geometry.len()];
     for (index, g) in geometry.iter().enumerate() {
         if g.paint.is_some_and(|p| p.is_blend(g.mid)) {
+            let cam_verts: Vec<V> = g.positions.iter().map(|&p| view.space(p)).collect();
             for (k, tri) in g.mesh.triangles.iter().enumerate() {
-                let depth = tri
-                    .iter()
-                    .map(|&i| view.space(g.positions[i]).2)
-                    .sum::<f64>();
+                let depth = tri.iter().map(|&i| cam_verts[i].2).sum::<f64>();
                 blended.push((depth, index, k));
             }
+            blended_camera[index] = Some(cam_verts);
         } else {
             opaque_indices.push(index);
         }
@@ -1629,7 +2212,8 @@ fn draw(
             return;
         }
         let g = &geometry[index];
-        frame.mesh(
+        let cam_verts = blended_camera[index].as_deref().unwrap();
+        frame.mesh_with_camera(
             g.mesh,
             &g.mesh.triangles[k..=k],
             g.paint,
@@ -1644,9 +2228,11 @@ fn draw(
             radius,
             film,
             shadows.as_ref(),
+            cam_verts,
         );
     }
 }
+#[allow(clippy::too_many_arguments)]
 pub fn panel(
     m: &Model,
     points: &[Vec<V>],
@@ -1707,7 +2293,7 @@ pub fn panel(
     draw(
         &mut frame, &geometry, view, style, film, cam.center, radius, ground,
     );
-    frame.resolve(film, view, frame_index, &geometry, style);
+    frame.resolve(film, view, frame_index, &geometry, style, &[]);
     frame.images.pop().unwrap().1
 }
 pub fn batch_path(j: &J, folder: &Path, id: &str) -> PathBuf {
@@ -1863,8 +2449,14 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let camera_keys = j["camera_keys"].list()?;
     let complete =
         |key: &J| key["target"] != J::Null && (key["pos"] != J::Null || key["distance"] != J::Null);
-    let explicit_camera = (complete(&j["camera"])
-        || (!camera_keys.is_empty() && camera_keys.iter().all(complete)))
+    let has_rig = j["camera"]["shot_size"] != J::Null
+        || j["camera"]["orbit_arc"] != J::Null
+        || j["camera"]["dolly_zoom"] != J::Null
+        || camera_keys.iter().any(|k| k["shot_size"] != J::Null);
+    let explicit_camera = !has_rig
+        && j["framing_qa"] != J::Bool(true)
+        && (complete(&j["camera"])
+            || (!camera_keys.is_empty() && camera_keys.iter().all(complete)))
         && std::iter::once(&j["camera"]).chain(camera_keys).all(|k| {
             k["projection"].s().ok() != Some("ortho")
                 || k["ortho_scale"] != J::Null
@@ -1994,8 +2586,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         .iter()
         .map(|a| a.timeline.duration())
         .fold(0., f64::max);
-    let clock = crate::vfx::Clock::new(&j["hitstops"])?;
-    let duration = clock.duration(duration);
+    let clock = crate::vfx::Clock::from_job(j)?;
+    let duration = clock.duration_checked(duration)?;
+    let has_ramp = clock.has_speed_ramp();
     let single = j["frame"].u().ok();
     let start = single.unwrap_or(j["start_frame"].opt_u(0)?);
     let end = single.unwrap_or(j["end_frame"].opt_u((duration * fps).ceil() as usize)?);
@@ -2037,8 +2630,60 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     if paths.iter().any(|p| p.exists()) {
         return fail("shot output already exists");
     }
+    let requested_renderer = j["renderer"]
+        .s()
+        .ok()
+        .unwrap_or_else(|| crate::system::default_renderer());
+    let renderer_mode = crate::gpu::parse_renderer_mode(requested_renderer)?;
+    let mut renderer_fallback: Option<String> = None;
+    let gpu_caps: Option<crate::gpu::GpuCaps> = if zero {
+        None
+    } else {
+        match renderer_mode {
+            crate::gpu::RendererMode::Cpu => None,
+            crate::gpu::RendererMode::Auto => match crate::gpu::probe() {
+                Ok(caps) => {
+                    if sw.max(sh) > caps.max_tex_size {
+                        renderer_fallback = Some(format!(
+                            "render size {sw}x{sh} exceeds GPU max texture size {}",
+                            caps.max_tex_size
+                        ));
+                        None
+                    } else {
+                        Some(caps)
+                    }
+                }
+                Err(reason) => {
+                    renderer_fallback = Some(reason);
+                    None
+                }
+            },
+            crate::gpu::RendererMode::Gpu => {
+                let caps = crate::gpu::probe().map_err(
+                    |e| -> Box<dyn std::error::Error + Send + Sync> {
+                        format!("GPU renderer unavailable: {e}").into()
+                    },
+                )?;
+                if sw.max(sh) > caps.max_tex_size {
+                    return fail(&format!(
+                        "render size {sw}x{sh} exceeds GPU max texture size {}",
+                        caps.max_tex_size
+                    ));
+                }
+                Some(caps)
+            }
+        }
+    };
+    let use_gpu = gpu_caps.is_some();
+    if use_gpu {
+        crate::system::mark_gpu_active();
+    }
     let codec = if video {
-        crate::render_types::codec(j["codec"].s().unwrap_or("h264"))?
+        crate::render_types::codec_for(
+            j["codec"].s().unwrap_or("h264"),
+            use_gpu,
+            gpu_caps.as_ref().is_some_and(|c| c.is_nvidia),
+        )?
     } else {
         &[if zero { "none" } else { "png" }]
     };
@@ -2091,7 +2736,57 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         None
     };
     let mut remaining = mem_limit - budget;
-    let mut effects = crate::vfx::Effects::new(j, start, end, fps, &mut remaining, resolve_bone)?;
+    let sample_world = |actor: usize, bone: Option<usize>, offset: V, sim_t: f64| -> V {
+        let Some(a) = actors.get(actor) else {
+            return offset;
+        };
+        let (world, place) = a.timeline.at(&a.model, sim_t);
+        place.pt(bone.map_or(offset, |b| world[b].pt(offset)))
+    };
+    let auto_bones = |actor: usize| -> Vec<usize> {
+        let Some(a) = actors.get(actor) else {
+            return Vec::new();
+        };
+        let feet: Vec<usize> = a
+            .model
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                let l = n.to_ascii_lowercase();
+                l.contains("ankle")
+                    || l.contains("foot")
+                    || l.contains("paw")
+                    || l.contains("toe")
+                    || l.contains("heel")
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if !feet.is_empty() {
+            return feet;
+        }
+        a.model
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                let l = n.to_ascii_lowercase();
+                l.contains("hand") || l.contains("wrist")
+            })
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let mut effects = crate::vfx::Effects::new(
+        j,
+        start,
+        end,
+        fps,
+        &clock,
+        &mut remaining,
+        resolve_bone,
+        sample_world,
+        auto_bones,
+    )?;
     if video && mem_limit - remaining + names.len() * (w * h * 12 + (12 << 20)) > video_limit {
         return fail("VFX and encoder exceed working memory estimate");
     }
@@ -2109,10 +2804,16 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         let mut tick = 0usize;
         while frame.is_some() || next.peek().is_some() {
             crate::tick()?;
-            let ft = frame.map_or(f64::INFINITY, |f| f as f64 / fps);
+            let ft = frame.map_or(f64::INFINITY, |f| {
+                if has_ramp {
+                    clock.at(f as f64 / fps)
+                } else {
+                    f as f64 / fps
+                }
+            });
             let pt = next.peek().map_or(f64::INFINITY, |&i| effects.points[i].t);
             let t = ft.min(pt);
-            let actor_time = clock.at(t);
+            let actor_time = if has_ramp { t } else { clock.at(t) };
             if active {
                 let last = (actor_time * 120. + 1e-10).floor() as usize;
                 while tick <= last {
@@ -2143,7 +2844,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             }
         }
     }
-    effects.simulate(start, end, fps)?;
+    effects.simulate(start, end, fps, &clock)?;
     let keys = j["light_keys"].list()?;
     for field in ["camera_keys", "light_keys"] {
         let mut previous = None;
@@ -2194,6 +2895,27 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         })
     };
     let mut views = Vec::with_capacity(end - start + 1);
+    let mut qa_samples = Vec::with_capacity(end - start + 1);
+    let mut prev_dir: Option<V> = None;
+    let lo_v = V::from(lo);
+    let hi_v = V::from(hi);
+    let subj_idx = j["camera"]["subject_actor"].opt_u(0)?;
+    if subj_idx >= actors.len() {
+        return fail("camera.subject_actor out of range");
+    }
+    let sh_idx_opt = if j["camera"]["shoulder_actor"] != J::Null {
+        let idx = j["camera"]["shoulder_actor"].u()?;
+        if idx >= actors.len() {
+            return fail("camera.shoulder_actor out of range");
+        }
+        Some(idx)
+    } else if actors.len() > 1 && subj_idx == 0 {
+        Some(1)
+    } else if actors.len() > 1 {
+        Some(0)
+    } else {
+        None
+    };
     let mut fov_range = [f64::INFINITY, f64::NEG_INFINITY];
     let tracked = &actors[actor_index];
     let position = |f: usize| {
@@ -2204,19 +2926,34 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     };
     let origin = if following { position(0) } else { V::default() };
     let follow_reference = if *tracking != J::Null {
-        camera(j, 0, center, radius, V::default(), sw, sh)?.target
+        camera(j, 0.0, center, radius, V::default(), sw, sh)?.target
     } else {
         origin
     };
     let mut damped = origin;
     for f in (if following && !legacy { 0 } else { start })..=end {
         crate::system::check_canceled()?;
+        let eval_f = if has_ramp {
+            clock.at(f as f64 / fps) * fps
+        } else {
+            f as f64
+        };
+        let alpha_f = if has_ramp && f > 0 {
+            let dt_sim = (clock.at(f as f64 / fps) - clock.at((f - 1) as f64 / fps)).max(0.0);
+            if damping == 0. {
+                1.
+            } else {
+                -(-dt_sim / damping).exp_m1()
+            }
+        } else {
+            alpha
+        };
         let follow = if legacy {
             (position(f.saturating_sub(1)) + position(f) * 2. + position(f.saturating_add(1)))
                 * 0.25
                 - origin
         } else if following {
-            damped = damped.lerp(position(f), alpha);
+            damped = damped.lerp(position(f), alpha_f);
             let delta = (damped - follow_reference).a();
             V::from(std::array::from_fn(|k| if axes[k] { delta[k] } else { 0. })) + offset
         } else {
@@ -2225,7 +2962,40 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         if f < start {
             continue;
         }
-        let mut view = camera(j, f, center, radius, follow, sw, sh)?;
+        let mut view = if !explicit_camera {
+            let sim_t = clock.at(f as f64 / fps);
+            let (ws, ps) = actors[subj_idx].timeline.at(&actors[subj_idx].model, sim_t);
+            let sec = if let Some(s_idx) = sh_idx_opt {
+                let (w_sh, p_sh) = actors[s_idx].timeline.at(&actors[s_idx].model, sim_t);
+                let sb_sh =
+                    SubjectFrame::from_actor(&actors[s_idx].model, &w_sh, p_sh, lo_v, hi_v, None);
+                let r_s = V::Y.cross(sb_sh.forward).unit();
+                let sp = sb_sh.chest + r_s * (0.16 * (hi_v.1 - lo_v.1).max(0.25));
+                let sb_tgt =
+                    SubjectFrame::from_actor(&actors[subj_idx].model, &ws, ps, lo_v, hi_v, None);
+                Some((sp, sb_tgt.head))
+            } else {
+                None
+            };
+            let subj = SubjectFrame::from_actor(&actors[subj_idx].model, &ws, ps, lo_v, hi_v, sec);
+            evaluate_camera(j, eval_f, fps, &subj, follow, sw, sh)?
+        } else {
+            camera(j, eval_f, center, radius, follow, sw, sh)?
+        };
+        let step_cut = camera_keys
+            .iter()
+            .any(|k| k["frame"].u().ok() == Some(f) && k["curve"].s().ok() == Some("step"))
+            || camera_keys.windows(2).any(|kw| {
+                kw[0]["curve"].s().ok() == Some("step") && kw[1]["frame"].u().ok() == Some(f)
+            });
+        let cur_dir = (view.target - view.eye).unit();
+        let angle_cut = prev_dir.is_some_and(|pd| pd.dot(cur_dir).clamp(-1.0, 1.0).acos() > 0.61);
+        prev_dir = Some(cur_dir);
+        qa_samples.push(crate::framing::FrameCameraSample {
+            frame: f,
+            view,
+            cut_before: f > start && (step_cut || angle_cut),
+        });
 
         if let Some((id, bone)) = focus {
             let a = &actors[id];
@@ -2238,7 +3008,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 .2
                 .max(NEAR);
         }
-        let rig = Lights::preset(style, film.exposure, view.basis(), film.pbr).evaluate(keys, f)?;
+        let light_f = if has_ramp { eval_f.round() as usize } else { f };
+        let rig =
+            Lights::preset(style, film.exposure, view.basis(), film.pbr).evaluate(keys, light_f)?;
         if !keys.is_empty() {
             view.lights = Some(rig);
         }
@@ -2291,10 +3063,178 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let mut files = vec![];
     let mut publish_s = 0.;
     let png_write_us = std::sync::atomic::AtomicU64::new(0);
+    let mut readabilities = Vec::new();
     let render = (|| -> R<()> {
         let mut pending = Vec::new();
         let count = end - start + 1;
-        if !zero {
+        if !zero && use_gpu {
+            let (setup, mesh_static_ids) = build_gpu_shot_setup(
+                w,
+                h,
+                sw,
+                sh,
+                video,
+                seq,
+                &render_names,
+                &film,
+                style,
+                &actors,
+                &effects,
+                center,
+                radius,
+                lo[1],
+            );
+            let mut session = crate::gpu::GpuSession::start(setup)?;
+            let frame_workspace = 1usize;
+            let completed = std::sync::Mutex::new(0usize);
+            let mut flush_gpu_output = |gpu_out: crate::gpu::GpuFrameOutput,
+                                        pose2d: Option<Image>|
+             -> R<()> {
+                let gpu_out = gpu_out.unpack();
+                let out_frame = gpu_out.frame;
+                let time = out_frame as f64 / fps;
+                if gpu_out.is_impact_flash || !gpu_out.hero_mask.is_empty() {
+                    let has_rgb_img = gpu_out
+                        .images
+                        .iter()
+                        .find(|(n, _)| n == "rgb")
+                        .map(|(_, im)| im);
+                    if let Some(rgb_im) = has_rgb_img {
+                        readabilities.push(crate::readability::analyze_frame(
+                            out_frame,
+                            rgb_im,
+                            &gpu_out.hero_mask,
+                            &gpu_out.vfx_cover,
+                            &gpu_out.z_nonzero,
+                            film.backdrop_near_white(),
+                            gpu_out.is_impact_flash,
+                        ));
+                    }
+                }
+                let mut map: std::collections::BTreeMap<String, Image> =
+                    gpu_out.images.into_iter().collect();
+                if let Some(p2d) = pose2d {
+                    map.insert("pose2d".into(), p2d);
+                }
+                let mut ordered_imgs: Vec<(String, Image)> = render_names
+                    .iter()
+                    .filter_map(|n| map.remove(n).map(|im| (n.clone(), im)))
+                    .collect();
+                if !chapters.is_empty() {
+                    for (name, image) in &mut ordered_imgs {
+                        if name == "rgb" || (film.transparent && name == "alpha") {
+                            for chapter in &chapters {
+                                chapter.paint(image, time, name == "alpha");
+                            }
+                        }
+                    }
+                }
+                let alpha = if film.transparent {
+                    ordered_imgs
+                        .iter()
+                        .find(|(n, _)| n == "alpha")
+                        .map(|(_, im)| im)
+                } else {
+                    None
+                };
+                if seq {
+                    let begin = std::time::Instant::now();
+                    for (name, image) in ordered_imgs.iter().take(names.len()) {
+                        let p = out.join(format!("{name}_{out_frame:04}.png"));
+                        pending.push(
+                            image
+                                .staged(&p, alpha.filter(|_| name == "rgb"))?
+                                .seal_buffered()?,
+                        );
+                    }
+                    png_write_us.fetch_add(
+                        begin.elapsed().as_micros() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                } else {
+                    let mut still_passes = Vec::new();
+                    for (idx_p, (name, image)) in ordered_imgs.iter().take(names.len()).enumerate()
+                    {
+                        if video {
+                            movies[idx_p]
+                                .child
+                                .stdin
+                                .as_mut()
+                                .ok_or("encoder closed")?
+                                .write_all(&image.rgb)?
+                        } else {
+                            let output =
+                                image.staged(&paths[idx_p], alpha.filter(|_| name == "rgb"))?;
+                            if single.is_some() && names.len() > 1 {
+                                still_passes.push(output);
+                            } else {
+                                pending.push(output.seal()?);
+                            }
+                        }
+                    }
+                    if !still_passes.is_empty() {
+                        std::thread::scope(|scope| -> R<()> {
+                            let flushes = still_passes
+                                .into_iter()
+                                .map(|out| scope.spawn(move || out.seal()))
+                                .collect::<Vec<_>>();
+                            for flush in flushes {
+                                pending
+                                    .push(flush.join().map_err(|_| "PNG flush worker panicked")??);
+                            }
+                            Ok(())
+                        })?;
+                    }
+                }
+                let mut done = completed.lock().unwrap();
+                *done += 1;
+                crate::system::progress(*done, count);
+                Ok(())
+            };
+            let need_pose2d = names.iter().any(|n| n == "pose2d");
+            let mut queued_pose2d: std::collections::VecDeque<Option<Image>> =
+                std::collections::VecDeque::new();
+            crate::parallel::ordered(
+                count,
+                frame_workspace,
+                |i| {
+                    let f = start + i;
+                    let view = views[i];
+                    let local = resolved_lights(f)?;
+                    prepare_gpu_frame(
+                        f,
+                        i,
+                        start,
+                        fps,
+                        w,
+                        h,
+                        &film,
+                        style,
+                        view,
+                        local,
+                        &actors,
+                        &effects,
+                        &clock,
+                        has_ramp,
+                        &mesh_static_ids,
+                        need_pose2d,
+                    )
+                },
+                |_index, (gpu_in, pose2d)| {
+                    crate::system::check_canceled()?;
+                    queued_pose2d.push_back(pose2d);
+                    if let Some(gpu_out) = session.submit_frame(gpu_in)? {
+                        let p2d = queued_pose2d.pop_front().unwrap_or(None);
+                        flush_gpu_output(gpu_out, p2d)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            for trailing in session.finish()? {
+                let p2d = queued_pose2d.pop_front().unwrap_or(None);
+                flush_gpu_output(trailing, p2d)?;
+            }
+        } else if !zero {
             let render_frame = |i: usize| -> R<Frame> {
                 let f = start + i;
                 let time = f as f64 / fps;
@@ -2344,10 +3284,12 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                         &mut frame, &geometry, view, style, &film, center, radius, lo[1],
                     )
                 }
-                effects.draw(i, time, view.right, view.up, |quad, sprite| {
+                frame.draw_ghost_trails(&actors, &effects, view, f, start, fps, &clock);
+                let vfx_t = if has_ramp { clock.at(time) } else { time };
+                effects.draw(i, vfx_t, view.right, view.up, |quad, sprite| {
                     frame.effect_quad(quad, sprite, view)
                 });
-                frame.resolve(&film, view, f, &geometry, style);
+                frame.resolve(&film, view, f, &geometry, style, &effects.impacts);
                 if !chapters.is_empty() {
                     for (name, image) in &mut frame.images {
                         if name == "rgb" || (film.transparent && name == "alpha") {
@@ -2373,8 +3315,10 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             .max(1);
             if seq {
                 let completed = std::sync::Mutex::new(0);
-                for handles in crate::parallel::collect(count, frame_workspace, |i| {
-                    let images = render_frame(i)?.images;
+                for (handles, vr) in crate::parallel::collect(count, frame_workspace, |i| {
+                    let rendered = render_frame(i)?;
+                    let vr = rendered.readability;
+                    let images = rendered.images;
                     let begin = std::time::Instant::now();
                     let alpha = images
                         .iter()
@@ -2396,13 +3340,19 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                     let mut done = completed.lock().unwrap();
                     *done += 1;
                     crate::system::progress(*done, count);
-                    Ok(handles)
+                    Ok((handles, vr))
                 })? {
                     pending.extend(handles);
+                    if let Some(vr) = vr {
+                        readabilities.push(vr);
+                    }
                 }
             } else {
                 crate::parallel::ordered(count, frame_workspace, render_frame, |index, frame| {
                     crate::system::check_canceled()?;
+                    if let Some(vr) = frame.readability {
+                        readabilities.push(vr);
+                    }
                     let alpha = if film.transparent {
                         Some(&frame.images.iter().find(|(n, _)| n == "alpha").unwrap().1)
                     } else {
@@ -2479,6 +3429,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let mut result = obj([
         ("frames", num(end - start + 1)),
         ("encoder", st(codec[0])),
+        ("renderer", st(if use_gpu { "gpu" } else { "cpu" })),
         ("width", num(w)),
         ("height", num(h)),
         ("passes", arr(names.iter().map(|n| st(n)))),
@@ -2491,13 +3442,602 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             },
         ),
     ]);
+    if let Some(ref caps) = gpu_caps {
+        result["gpu_device"] = st(&format!("{} ({})", caps.renderer, caps.version));
+    }
+    if let Some(ref reason) = renderer_fallback {
+        result["renderer_fallback"] = st(reason);
+    }
     if seq {
         crate::system::png_times(png_write_us.into_inner() as f64 / 1e6, publish_s);
+    }
+    if has_ramp {
+        let (min_s, max_s) = clock.scale_bounds();
+        result["time_warp"] = obj([
+            ("integrated_duration_s", J::Num(clock.at(end as f64 / fps))),
+            ("min_scale", J::Num(min_s)),
+            ("max_scale", J::Num(max_s)),
+        ]);
+    }
+    if !readabilities.is_empty() {
+        let vr = crate::readability::summarize(&readabilities);
+        crate::system::set_visual_readability(vr.clone());
+        result["visual_readability"] = vr;
+    }
+    if let Some(tr) = effects.trigger_summary() {
+        result["vfx_triggers"] = tr;
+    }
+    if j["framing_qa"] == J::Bool(true) {
+        let floor_y = if film.floor || j["floor_y"] != J::Null {
+            Some(film.floor_y.unwrap_or(lo[1]))
+        } else {
+            None
+        };
+        let actor_refs: Vec<(&Model, &crate::shot_beats::Timeline)> = actors
+            .iter()
+            .map(|a| (a.model.as_ref(), &a.timeline))
+            .collect();
+        result["framing_qa"] =
+            crate::framing::analyze_shot(&actor_refs, &qa_samples, fps, &clock, floor_y, j)?;
     }
     for (k, v) in track_result.obj()? {
         result[k.as_str()] = v.clone();
     }
     Ok(result)
+}
+#[allow(clippy::too_many_arguments)]
+fn build_gpu_shot_setup(
+    w: usize,
+    h: usize,
+    sw: usize,
+    sh: usize,
+    video: bool,
+    seq: bool,
+    render_names: &[String],
+    film: &Film,
+    style: Style,
+    actors: &[Actor],
+    effects: &crate::vfx::Effects,
+    center: V,
+    radius: f64,
+    default_floor_y: f64,
+) -> (crate::gpu::GpuShotSetup, Vec<Vec<usize>>) {
+    let passes: Vec<String> = render_names
+        .iter()
+        .filter(|n| n.as_str() != "pose2d")
+        .cloned()
+        .collect();
+    let has_rgb = passes.iter().any(|n| n == "rgb");
+    let stream_readback = video && !seq && passes.len() == 1 && has_rgb && !film.transparent;
+
+    let backdrop_rgba = if has_rgb && !film.transparent {
+        if film.pbr {
+            let data: Vec<f32> = film
+                .hdr_backdrop(sw, sh)
+                .into_iter()
+                .flat_map(|c| c.into_iter())
+                .collect();
+            Some((sw, sh, data))
+        } else {
+            let mut img = Image::new(sw, sh);
+            film.backdrop(&mut img);
+            let data: Vec<f32> = img.rgb.into_iter().map(|b| b as f32 / 255.0).collect();
+            Some((sw, sh, data))
+        }
+    } else {
+        None
+    };
+
+    let mut meshes = Vec::new();
+    let mut mesh_static_ids = Vec::with_capacity(actors.len());
+    let mut gltf_textures = Vec::new();
+    for (actor_idx, a) in actors.iter().enumerate() {
+        let mut actor_ids = Vec::with_capacity(a.model.meshes.len());
+        if let Some(ref p) = a.paint {
+            for (tex_id, tex) in p.image_entries() {
+                let (tw, th, rgba) = tex.dims_rgba();
+                gltf_textures.push((actor_idx, tex_id, tw, th, rgba.to_vec()));
+            }
+        }
+        for (mid, m) in a.model.meshes.iter().enumerate() {
+            actor_ids.push(meshes.len());
+            let paint_desc = a.paint.as_ref().map(|p| p.paint_desc(mid));
+            let uv0 = a
+                .paint
+                .as_ref()
+                .and_then(|p| p.uv_set(mid, 0))
+                .map(|s| s.iter().map(|uv| [uv[0] as f32, uv[1] as f32]).collect())
+                .unwrap_or_default();
+            let uv1 = a
+                .paint
+                .as_ref()
+                .and_then(|p| p.uv_set(mid, 1))
+                .map(|s| s.iter().map(|uv| [uv[0] as f32, uv[1] as f32]).collect())
+                .unwrap_or_default();
+            let indices: Vec<u32> = m
+                .triangles
+                .iter()
+                .flat_map(|tri| tri.iter().map(|&i| i as u32))
+                .collect();
+            meshes.push(crate::gpu::GpuMeshStatic {
+                actor_idx,
+                paint: paint_desc,
+                double_sided: m.double_sided,
+                node: m.node,
+                vertex_count: m.verts.len(),
+                indices,
+                uv0,
+                uv1,
+            });
+        }
+        mesh_static_ids.push(actor_ids);
+    }
+
+    let vfx_textures = effects
+        .textures()
+        .iter()
+        .enumerate()
+        .map(|(i, tex)| {
+            let (tw, th, rgba) = tex.dims_rgba();
+            (i, tw, th, rgba.to_vec())
+        })
+        .collect();
+
+    let gpu_film = crate::gpu::GpuFilmConfig {
+        shadow: film.shadow,
+        ao: film.ao,
+        ao_strength: film.ao_strength() as f32,
+        contact: film.contact(),
+        floor: film.floor,
+        floor_y: film.floor_y.map(|v| v as f32),
+        pbr: film.pbr,
+        tone: film.tone,
+        agx: film.agx(),
+        transparent: film.transparent,
+        ssr: film.ssr.map(|v| v as f32),
+        ssgi: film.ssgi.map(|v| v as f32),
+        npr: film.npr,
+        outline: film
+            .outline
+            .as_ref()
+            .map(|ol| crate::gpu::GpuOutlineConfig {
+                ink: ol.ink,
+                color: ol.color,
+                width_px: ol.width_px as f32,
+                depth_threshold: ol.depth_threshold as f32,
+                normal_threshold: ol.normal_threshold as f32,
+                curvature_strength: ol.curvature_strength as f32,
+                distance_falloff: ol.distance_falloff as f32,
+                light_taper: ol.light_taper as f32,
+                dry_brush: ol.dry_brush as f32,
+                ink_noise: ol.ink_noise as f32,
+                opacity: ol.opacity as f32,
+            }),
+        aerial_fog: film
+            .aerial_fog
+            .as_ref()
+            .map(|af| crate::gpu::GpuAerialFogConfig {
+                near_start: af.near_start as f32,
+                mid_dist: af.mid_dist as f32,
+                far_end: af.far_end as f32,
+                near_color: af.near_color,
+                mid_color: af.mid_color,
+                far_color: af.far_color,
+                density: af.density as f32,
+                desaturate_mid: af.desaturate_mid as f32,
+                desaturate_far: af.desaturate_far as f32,
+                height_falloff: af.height_falloff as f32,
+            }),
+        god_rays: film
+            .god_rays
+            .as_ref()
+            .map(|gr| crate::gpu::GpuGodRaysConfig {
+                intensity: gr.intensity as f32,
+                decay: gr.decay as f32,
+                density: gr.density as f32,
+                samples: gr.samples as i32,
+                threshold: gr.threshold as f32,
+                color: gr.color,
+                light_pos: gr.light_pos.map(|[x, y]| [x as f32, y as f32]),
+            }),
+        ca: film.ca().map(|v| v as f32),
+        sharpen: film.sharpen().map(|v| v as f32),
+        fog: film.fog().map(|(c, a, b, d)| {
+            let lin = c.map(|v| {
+                let s = v as f64 / 255.0;
+                crate::material::decode(s) as f32
+            });
+            (lin, a as f32, b as f32, d as f32)
+        }),
+        bloom: film.bloom().map(|(t, i, r)| (t as f32, i as f32, r)),
+        dof: film.dof().map(|(f, a)| (f.map(|v| v as f32), a as f32)),
+        balance: film.balance(),
+        vignette: film.vignette(),
+        grain: film.grain(),
+        shading_flat: style.shading == "flat",
+        shading_toon: style.shading == "toon" || style.lighting == "toon",
+        lighting_dramatic: style.lighting == "dramatic",
+        pbr_ambient_base: Lights::pbr_ambient(style) as f32,
+        backdrop_rgba,
+    };
+
+    (
+        crate::gpu::GpuShotSetup {
+            w,
+            h,
+            ss: film.ss,
+            sw,
+            sh,
+            passes,
+            has_rgb,
+            stream_readback,
+            film: gpu_film,
+            center: center.a().map(|v| v as f32),
+            radius: radius as f32,
+            default_floor_y: default_floor_y as f32,
+            meshes,
+            gltf_textures,
+            vfx_textures,
+        },
+        mesh_static_ids,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn prepare_gpu_frame(
+    f: usize,
+    i: usize,
+    start: usize,
+    fps: f64,
+    w: usize,
+    h: usize,
+    film: &Film,
+    style: Style,
+    view: View,
+    local: Vec<crate::render_types::LocalLight>,
+    actors: &[Actor],
+    effects: &crate::vfx::Effects,
+    clock: &crate::vfx::Clock,
+    has_ramp: bool,
+    mesh_static_ids: &[Vec<usize>],
+    need_pose2d: bool,
+) -> R<(crate::gpu::GpuFrameInput, Option<Image>)> {
+    let time = f as f64 / fps;
+    let rig = view
+        .lights
+        .unwrap_or_else(|| Lights::preset(style, film.exposure, view.basis(), film.pbr));
+    let lights = crate::gpu::GpuLightsConfig {
+        dir: rig.dir.map(|d| d.a().map(|v| v as f32)),
+        color: rig.color.map(|c| c.a().map(|v| v as f32)),
+        intensity: rig.intensity.map(|v| v as f32),
+        ambient: rig.ambient.a().map(|v| v as f32),
+        exposure: rig.exposure as f32,
+    };
+    let env_levels = if film.pbr {
+        Some(
+            Environment::new(rig, film.environment_colors())
+                .levels()
+                .to_vec(),
+        )
+    } else {
+        None
+    };
+    let local_lights = local
+        .iter()
+        .map(|l| crate::gpu::GpuLocalLightConfig {
+            pos: l.pos().a().map(|v| v as f32),
+            color: l.color().a().map(|v| v as f32),
+            intensity: l.intensity() as f32,
+            range: l.range() as f32,
+            dir: l.dir().a().map(|v| v as f32),
+            cone: l.cone().map(|[a, b]| [a as f32, b as f32]),
+            axis: l.axis().a().map(|v| v as f32),
+            length: l.length() as f32,
+            cast_shadows: l.cast_shadows(),
+            shadow_size: l.shadow_size(),
+            scatter: l.scatter() as f32,
+        })
+        .collect();
+
+    let mut meshes = Vec::new();
+    let mut pose2d_img = need_pose2d.then(|| Image {
+        w,
+        h,
+        rgb: vec![0; w * h * 3],
+    });
+    let mut node_offset = 0usize;
+    for (actor_idx, a) in actors.iter().enumerate() {
+        let (mut world, place) = a.timeline.at(&a.model, clock.at(time));
+        let state = a.snapshots.get(i);
+        if let Some(state) = state {
+            a.physics.pose(state, &mut world, place);
+        }
+        for (mid, mesh) in a.model.meshes.iter().enumerate() {
+            let mut positions: Vec<V> =
+                mesh.skin(&world).into_iter().map(|p| place.pt(p)).collect();
+            if let Some(state) = state {
+                a.physics.cloth(state, mid, &world, place, &mut positions);
+            }
+            let normals: Vec<V> = mesh
+                .skin_normals(&world)
+                .into_iter()
+                .map(|n| place.normal(n).unit())
+                .collect();
+            let pos_norms: Vec<[f32; 6]> = positions
+                .iter()
+                .zip(&normals)
+                .map(|(p, n)| {
+                    [
+                        p.0 as f32, p.1 as f32, p.2 as f32, n.0 as f32, n.1 as f32, n.2 as f32,
+                    ]
+                })
+                .collect();
+            let is_blend = a.paint.as_ref().is_some_and(|p| p.is_blend(mid));
+            let blended_indices = if is_blend {
+                let cam_verts: Vec<V> = positions.iter().map(|&p| view.space(p)).collect();
+                let mut sorted: Vec<(f64, usize)> = mesh
+                    .triangles
+                    .iter()
+                    .enumerate()
+                    .map(|(k, tri)| (tri.iter().map(|&vi| cam_verts[vi].2).sum::<f64>(), k))
+                    .collect();
+                sorted.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                Some(
+                    sorted
+                        .into_iter()
+                        .flat_map(|(_, k)| mesh.triangles[k].into_iter().map(|vi| vi as u32))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            meshes.push(crate::gpu::GpuMeshFrame {
+                static_id: mesh_static_ids[actor_idx][mid],
+                pos_norms,
+                winding: place.winding() * mesh.winding(&world),
+                blended_indices,
+                node_offset,
+            });
+        }
+        if let Some(ref mut im) = pose2d_img {
+            let ss_inv = 1.0 / film.ss.max(1) as f64;
+            let pos = |idx: usize| view.space(place.pt(world[idx].1));
+            for &(joint, parent) in &a.skeleton {
+                let p = pos(joint);
+                if p.2 < NEAR {
+                    continue;
+                }
+                let pt_a = view.project(p);
+                let ax = pt_a.0 * ss_inv;
+                let ay = pt_a.1 * ss_inv;
+                if let Some(parent) = parent {
+                    let q = pos(parent);
+                    if q.2 >= NEAR {
+                        let pt_b = view.project(q);
+                        im.line((ax, ay), (pt_b.0 * ss_inv, pt_b.1 * ss_inv), [80, 200, 255]);
+                    }
+                }
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        im.put(
+                            (ax.round() as i32).saturating_add(dx),
+                            (ay.round() as i32).saturating_add(dy),
+                            [255, 230, 110],
+                        );
+                    }
+                }
+            }
+        }
+        node_offset += a.model.names.len();
+    }
+
+    let mut ghosts = Vec::new();
+    for gt in &effects.ghost_trails {
+        let Some(actor) = actors.get(gt.actor) else {
+            continue;
+        };
+        for k in (1..=gt.count).rev() {
+            let Some(gf) = f.checked_sub(k * gt.step_frames) else {
+                continue;
+            };
+            let gvfx_t = if clock.has_speed_ramp() {
+                clock.at(gf as f64 / fps)
+            } else {
+                gf as f64 / fps
+            };
+            if !gt.active_at(gf, start, gvfx_t) {
+                continue;
+            }
+            let (mut world, place) = actor.timeline.at(&actor.model, clock.at(gf as f64 / fps));
+            if gf >= start
+                && let Some(state) = actor.snapshots.get(gf - start)
+            {
+                actor.physics.pose(state, &mut world, place);
+            }
+            let age_u = k as f64 / (gt.count + 1) as f64;
+            let base_a = gt.opacity * (1. - age_u).powf(gt.fade_power);
+            let tint = gt.tint.lerp(gt.end_tint, age_u) * gt.intensity;
+            let tint_f = [tint.0 as f32, tint.1 as f32, tint.2 as f32];
+            for (mid, mesh) in actor.model.meshes.iter().enumerate() {
+                if !gt.match_meshes.is_empty() {
+                    let mname = actor
+                        .model
+                        .names
+                        .get(mesh.node)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    if !gt.match_meshes.iter().any(|pat| mname.contains(pat)) {
+                        continue;
+                    }
+                }
+                let mut positions: Vec<V> =
+                    mesh.skin(&world).into_iter().map(|p| place.pt(p)).collect();
+                if gf >= start
+                    && let Some(state) = actor.snapshots.get(gf - start)
+                {
+                    actor
+                        .physics
+                        .cloth(state, mid, &world, place, &mut positions);
+                }
+                let norms: Vec<V> = mesh
+                    .skin_normals(&world)
+                    .into_iter()
+                    .map(|n| place.normal(n).unit())
+                    .collect();
+                let pos_norms: Vec<[f32; 6]> = positions
+                    .iter()
+                    .zip(&norms)
+                    .map(|(p, n)| {
+                        [
+                            p.0 as f32, p.1 as f32, p.2 as f32, n.0 as f32, n.1 as f32, n.2 as f32,
+                        ]
+                    })
+                    .collect();
+                ghosts.push(crate::gpu::GpuGhostFrame {
+                    static_id: mesh_static_ids[gt.actor][mid],
+                    pos_norms,
+                    winding: place.winding() * mesh.winding(&world),
+                    double_sided: mesh.double_sided,
+                    tint: tint_f,
+                    alpha: base_a as f32,
+                    rim_boost: gt.rim_boost as f32,
+                    add: gt.add,
+                });
+            }
+        }
+    }
+
+    let vfx_t = if has_ramp { clock.at(time) } else { time };
+    let mut vfx_quads = Vec::new();
+    let vfx_tex_list = effects.textures();
+    let vfx_tex_base = vfx_tex_list.as_ptr() as usize;
+    let vfx_tex_stride = std::mem::size_of::<crate::material::Texture>();
+    effects.draw(i, vfx_t, view.right, view.up, |quad, sprite| {
+        let d = sprite.gpu_desc();
+        let (kind_id, streak_r, erosion, ink_edge) = match d.kind {
+            crate::vfx::GpuSpriteKind::Ribbon => (0, 0.0f32, 0.0f32, 0.0f32),
+            crate::vfx::GpuSpriteKind::Ring => (1, 0.0, 0.0, 0.0),
+            crate::vfx::GpuSpriteKind::Disc => (2, 0.0, 0.0, 0.0),
+            crate::vfx::GpuSpriteKind::Smoke { alpha_erosion } => {
+                (3, 0.0, alpha_erosion as f32, 0.0)
+            }
+            crate::vfx::GpuSpriteKind::InkPuff {
+                alpha_erosion,
+                ink_edge,
+            } => (4, 0.0, alpha_erosion as f32, ink_edge as f32),
+            crate::vfx::GpuSpriteKind::Streak(r) => (5, r as f32, 0.0, 0.0),
+            crate::vfx::GpuSpriteKind::Beam => (6, 0.0, 0.0, 0.0),
+            crate::vfx::GpuSpriteKind::Decal => (7, 0.0, 0.0, 0.0),
+        };
+        let tex_idx = d.texture.and_then(|t| {
+            if vfx_tex_list.is_empty() {
+                None
+            } else {
+                let ptr = (t as *const crate::material::Texture) as usize;
+                (ptr >= vfx_tex_base
+                    && ptr < vfx_tex_base + std::mem::size_of_val(vfx_tex_list)
+                    && (ptr - vfx_tex_base).is_multiple_of(vfx_tex_stride))
+                .then_some((ptr - vfx_tex_base) / vfx_tex_stride)
+            }
+        });
+        vfx_quads.push(crate::gpu::GpuVfxQuad {
+            points: quad.map(|p| p.a().map(|v| v as f32)),
+            colors: d.colors.map(|c| c.a().map(|v| v as f32)),
+            add: d.add,
+            noise: d.noise as f32,
+            edge_color: d.edge_color.map(|c| c.a().map(|v| v as f32)),
+            alpha: d.alpha.map(|v| v as f32),
+            longitudinal: d.longitudinal.map(|v| v as f32),
+            age: d.age as f32,
+            seed: d.seed,
+            soft_depth: d.soft_depth as f32,
+            kind_id,
+            streak_r,
+            erosion,
+            ink_edge,
+            tex_idx,
+        });
+    });
+
+    let mut impact_flash = None;
+    let mut impact_shock = None;
+    for imp in &effects.impacts {
+        if f < imp.start_frame || f >= imp.start_frame + imp.duration_frames {
+            continue;
+        }
+        let u = (f - imp.start_frame) as f64 / imp.duration_frames.max(1) as f64;
+        match &imp.kind {
+            crate::vfx::ImpactKind::Flash {
+                mode,
+                strength,
+                threshold,
+                contrast,
+                tint,
+                hero_invert,
+            } => {
+                impact_flash = Some(crate::gpu::GpuImpactFlash {
+                    mode: match mode {
+                        crate::vfx::FlashMode::Invert => 0,
+                        crate::vfx::FlashMode::Flash => 1,
+                        crate::vfx::FlashMode::BwSilhouette => 2,
+                    },
+                    strength: *strength as f32,
+                    threshold: *threshold as f32,
+                    contrast: *contrast as f32,
+                    tint: tint.map(|t| [t.0 as f32, t.1 as f32, t.2 as f32]),
+                    hero_invert: *hero_invert,
+                });
+            }
+            crate::vfx::ImpactKind::Shockwave {
+                center,
+                resolved_pos,
+                strength,
+                radius_start,
+                radius_end,
+                ring_width,
+                ca,
+            } => {
+                let [cx, cy] = if let Some(c) = center {
+                    *c
+                } else if let Some(p3) = resolved_pos {
+                    let sp = view.space(*p3);
+                    if sp.2 >= NEAR {
+                        let pr = view.project(sp);
+                        [
+                            (pr.0 / film.ss.max(1) as f64 / w as f64).clamp(0.0, 1.0),
+                            (pr.1 / film.ss.max(1) as f64 / h as f64).clamp(0.0, 1.0),
+                        ]
+                    } else {
+                        [0.5, 0.5]
+                    }
+                } else {
+                    [0.5, 0.5]
+                };
+                impact_shock = Some(crate::gpu::GpuImpactShock {
+                    center_ff: [cx as f32, cy as f32],
+                    radius: (radius_start + (radius_end - radius_start) * u) as f32,
+                    ring_width: *ring_width as f32,
+                    amp_px: (*strength * h as f64 * (1.0 - 0.65 * u)) as f32,
+                    ca: *ca as f32,
+                });
+            }
+        }
+    }
+
+    Ok((
+        crate::gpu::GpuFrameInput {
+            frame: f,
+            view,
+            lights,
+            env_levels,
+            local_lights,
+            meshes,
+            ghosts,
+            vfx_quads,
+            impact_flash,
+            impact_shock,
+        },
+        pose2d_img,
+    ))
 }
 #[cfg(test)]
 mod tests {
@@ -2505,7 +4045,7 @@ mod tests {
     #[test]
     fn animated_ortho_scale() -> R<()> {
         let j=parse(br#"{"camera":{"projection":"ortho","distance":4},"camera_keys":[{"frame":0,"ortho_scale":2},{"frame":10,"ortho_scale":4}]}"#)?;
-        let view = camera(&j, 5, V::default(), 1., V::default(), 120, 90)?;
+        let view = camera(&j, 5.0, V::default(), 1., V::default(), 120, 90)?;
         assert!(view.ortho);
         assert_eq!(view.focal, 30.);
         assert_eq!(view.project(V(0., 1., 2.)).1, 15.);
@@ -2514,7 +4054,7 @@ mod tests {
     #[test]
     fn unity_handedness_conversion() -> R<()> {
         let j = parse(br#"{"camera":{"pos":[3,4,5],"target":[-2,1,0],"up":[0.2,1,0]}}"#)?;
-        let v = camera(&j, 0, V::default(), 1., V::default(), 320, 240)?;
+        let v = camera(&j, 0.0, V::default(), 1., V::default(), 320, 240)?;
         let row = v.track(0, 0., true);
         assert_eq!(row["pos"].numbers::<3>()?, [3., 4., -5.]);
         let q = Q::from(row["rot_quat"].numbers::<4>()?);
@@ -2527,7 +4067,7 @@ mod tests {
     fn ssr_reflects_bright_source_onto_glossy_floor() -> R<()> {
         let j = parse(br#"{"camera":{"pos":[0,1,3],"target":[0,1,0]},"ssr":0.9,"quality":"fast","tonemap":true}"#)?;
         let film = Film::new(&j, 16, 16)?;
-        let view = camera(&j, 0, V::default(), 5., V::default(), 16, 16)?;
+        let view = camera(&j, 0.0, V::default(), 5., V::default(), 16, 16)?;
         let mut frame = Frame::new(&["rgb".into()], 16, 16, &film);
         for y in 0..16 {
             for x in 0..16 {
@@ -2556,7 +4096,7 @@ mod tests {
     fn ssgi_bounces_green_floor_onto_matte_wall() -> R<()> {
         let j = parse(br#"{"camera":{"pos":[0,1,3],"target":[0,1,0]},"ssgi":1.0,"quality":"fast","tonemap":true}"#)?;
         let film = Film::new(&j, 16, 16)?;
-        let view = camera(&j, 0, V::default(), 5., V::default(), 16, 16)?;
+        let view = camera(&j, 0.0, V::default(), 5., V::default(), 16, 16)?;
         let mut frame = Frame::new(&["rgb".into()], 16, 16, &film);
         for y in 0..16 {
             for x in 0..16 {
@@ -2594,7 +4134,7 @@ mod tests {
         }"#,
         )?;
         let film = Film::new(&j, 64, 48)?;
-        let view = camera(&j, 0, V::default(), 5., V::default(), 64, 48)?;
+        let view = camera(&j, 0.0, V::default(), 5., V::default(), 64, 48)?;
         let mesh = crate::model::Mesh {
             targets: vec![],
             defaults: vec![],
@@ -2654,7 +4194,7 @@ mod tests {
             &film,
             None,
         );
-        seq_frame.resolve(&film, view, 0, &geom, Style::legacy());
+        seq_frame.resolve(&film, view, 0, &geom, Style::legacy(), &[]);
 
         let mut par_frame = Frame::new(&["rgb".into()], view.w, view.h, &film);
         par_frame.prepare_environment(view, Style::legacy(), &film);
@@ -2669,7 +4209,7 @@ mod tests {
             3.,
             0.,
         );
-        par_frame.resolve(&film, view, 0, &geom, Style::legacy());
+        par_frame.resolve(&film, view, 0, &geom, Style::legacy(), &[]);
 
         let seq_rgb = &seq_frame
             .images

@@ -169,6 +169,167 @@ pub fn apply_look_preset(j: &J) -> R<Cow<'_, J>> {
             set_default(&mut out, "tonemap", J::Bool(true));
             set_default(&mut out, "tonemap_mode", st("aces"));
         }
+        "ink_wash_drama" => {
+            set_default(&mut out, "quality", st("high"));
+            set_default(&mut out, "lighting", st("dramatic"));
+            set_default(&mut out, "shading", st("smooth"));
+            set_default(&mut out, "tonemap", J::Bool(true));
+            set_default(&mut out, "tonemap_mode", st("agx"));
+            set_default(&mut out, "shadows", J::Bool(true));
+            set_default(&mut out, "contact_shadows", J::Bool(true));
+            set_default(&mut out, "ssao", J::Bool(true));
+            set_default(&mut out, "ao_strength", J::Num(1.2));
+            set_default(&mut out, "exposure", J::Num(1.05));
+            set_default(
+                &mut out,
+                "ink_wash",
+                obj([
+                    ("bands", num(4)),
+                    ("bleed", J::Num(0.4)),
+                    ("paper_warmth", J::Num(0.16)),
+                ]),
+            );
+            set_default(&mut out, "sss_wrap", obj([("strength", J::Num(0.32))]));
+            set_default(
+                &mut out,
+                "outline",
+                obj([
+                    ("mode", st("ink")),
+                    ("width_px", J::Num(2.4)),
+                    ("light_taper", J::Num(0.55)),
+                    ("dry_brush", J::Num(0.45)),
+                    ("ink_noise", J::Num(0.38)),
+                    ("color", nums([14.0, 14.0, 18.0])),
+                ]),
+            );
+            set_default(
+                &mut out,
+                "aerial_fog",
+                obj([
+                    ("near_start", J::Num(4.0)),
+                    ("mid_dist", J::Num(16.0)),
+                    ("far_end", J::Num(52.0)),
+                    ("near_color", nums([238.0, 224.0, 198.0])),
+                    ("mid_color", nums([166.0, 174.0, 182.0])),
+                    ("far_color", nums([132.0, 142.0, 152.0])),
+                    ("density", J::Num(1.4)),
+                    ("desaturate_mid", J::Num(0.35)),
+                    ("desaturate_far", J::Num(0.8)),
+                ]),
+            );
+            set_default(&mut out, "bloom", J::Bool(false));
+            set_default(&mut out, "floor", J::Bool(false));
+        }
+        "stylized_cel" => {
+            set_default(&mut out, "quality", st("high"));
+            set_default(&mut out, "lighting", st("studio"));
+            set_default(&mut out, "shading", st("smooth"));
+            set_default(&mut out, "tonemap", J::Bool(true));
+            set_default(&mut out, "tonemap_mode", st("aces"));
+            set_default(&mut out, "shadows", J::Bool(true));
+            set_default(&mut out, "contact_shadows", J::Bool(true));
+            set_default(&mut out, "ssao", J::Bool(false));
+            set_default(&mut out, "exposure", J::Num(1.05));
+            set_default(
+                &mut out,
+                "cel_ramp",
+                obj([
+                    ("bands", num(3)),
+                    ("softness", J::Num(0.06)),
+                    ("shadow_tint", nums([0.44, 0.48, 0.68])),
+                ]),
+            );
+            set_default(
+                &mut out,
+                "rim_light",
+                obj([
+                    ("strength", J::Num(0.55)),
+                    ("power", J::Num(3.5)),
+                    ("color", nums([1.0, 0.96, 0.88])),
+                ]),
+            );
+            set_default(&mut out, "sss_wrap", obj([("strength", J::Num(0.25))]));
+            set_default(
+                &mut out,
+                "outline",
+                obj([
+                    ("mode", st("cel")),
+                    ("width_px", J::Num(1.5)),
+                    ("light_taper", J::Num(0.3)),
+                    ("color", nums([12.0, 14.0, 22.0])),
+                ]),
+            );
+            set_default(
+                &mut out,
+                "bloom",
+                obj([
+                    ("threshold", J::Num(1.2)),
+                    ("intensity", J::Num(0.14)),
+                    ("radius", num(5)),
+                ]),
+            );
+            set_default(&mut out, "floor", J::Bool(true));
+        }
+        "dark_fantasy_rim" => {
+            set_default(&mut out, "quality", st("high"));
+            set_default(&mut out, "lighting", st("dramatic"));
+            set_default(&mut out, "shading", st("smooth"));
+            set_default(&mut out, "tonemap", J::Bool(true));
+            set_default(&mut out, "tonemap_mode", st("agx"));
+            set_default(&mut out, "shadows", J::Bool(true));
+            set_default(&mut out, "contact_shadows", J::Bool(true));
+            set_default(&mut out, "ssao", J::Bool(true));
+            set_default(&mut out, "ao_strength", J::Num(1.35));
+            set_default(&mut out, "exposure", J::Num(1.0));
+            set_default(
+                &mut out,
+                "rim_light",
+                obj([
+                    ("strength", J::Num(1.6)),
+                    ("power", J::Num(2.6)),
+                    ("color", nums([0.65, 0.85, 1.35])),
+                    ("backlit", J::Num(0.65)),
+                ]),
+            );
+            set_default(&mut out, "sss_wrap", obj([("strength", J::Num(0.22))]));
+            set_default(
+                &mut out,
+                "aerial_fog",
+                obj([
+                    ("near_start", J::Num(3.5)),
+                    ("mid_dist", J::Num(15.0)),
+                    ("far_end", J::Num(48.0)),
+                    ("near_color", nums([42.0, 46.0, 58.0])),
+                    ("mid_color", nums([64.0, 76.0, 98.0])),
+                    ("far_color", nums([92.0, 112.0, 142.0])),
+                    ("density", J::Num(1.8)),
+                    ("desaturate_mid", J::Num(0.45)),
+                    ("desaturate_far", J::Num(0.8)),
+                ]),
+            );
+            set_default(
+                &mut out,
+                "god_rays",
+                obj([
+                    ("intensity", J::Num(0.55)),
+                    ("decay", J::Num(0.94)),
+                    ("density", J::Num(0.9)),
+                    ("samples", num(32)),
+                    ("threshold", J::Num(0.2)),
+                    ("color", nums([190.0, 215.0, 255.0])),
+                ]),
+            );
+            set_default(
+                &mut out,
+                "vignette",
+                obj([
+                    ("strength", J::Num(0.32)),
+                    ("radius", J::Num(0.6)),
+                    ("softness", J::Num(0.45)),
+                ]),
+            );
+            set_default(&mut out, "floor", J::Bool(false));
+        }
         _ => return fail("unknown look_preset; check tool describe"),
     }
     Ok(Cow::Owned(out))
@@ -195,6 +356,18 @@ mod tests {
         let expanded_sheet = apply_look_preset(&sheet).unwrap();
         assert_eq!(expanded_sheet["tonemap_mode"].s().unwrap(), "agx");
         assert_eq!(expanded_sheet["light_keys"], J::Null);
+
+        for name in ["ink_wash_drama", "stylized_cel", "dark_fantasy_rim"] {
+            let mut j = obj([("op", st("shot")), ("look_preset", st(name))]);
+            if name == "ink_wash_drama" {
+                j["outline"] = J::Bool(false);
+            }
+            let exp = apply_look_preset(&j).unwrap();
+            assert_eq!(exp["look_preset"], J::Null);
+            if name == "ink_wash_drama" {
+                assert_eq!(exp["outline"], J::Bool(false));
+            }
+        }
 
         let bad = parse(br#"{"op":"shot","look_preset":"nonexistent"}"#).unwrap();
         assert!(apply_look_preset(&bad).is_err());

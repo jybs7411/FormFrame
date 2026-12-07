@@ -1,14 +1,18 @@
 mod assemble;
 mod audio;
+mod autorig;
 mod autostart;
 mod bake;
 mod batch;
 mod buffers;
 mod clip_edit;
 mod constraints;
+mod dynamics;
 mod edit;
 mod film;
 mod forma;
+mod framing;
+mod gpu;
 mod image;
 mod jobs;
 mod json;
@@ -16,14 +20,20 @@ mod kinematics;
 mod landmarks;
 mod material;
 mod math;
+mod mesh_health;
+mod micro_motion;
 mod model;
 mod motion;
+mod motion_diff;
+mod motion_sheet;
 mod multiview;
 mod observation;
 mod ops;
 mod parallel;
 mod physics;
+mod pose_synth;
 mod quality;
+mod readability;
 mod reference;
 mod render;
 mod render_types;
@@ -43,6 +53,7 @@ mod text;
 mod timeline;
 mod tracks;
 mod trails;
+mod tx;
 mod validate;
 mod vfx;
 mod video;
@@ -93,7 +104,13 @@ impl Output {
         Self::staged(p, "part")
     }
     fn staged(p: &Path, extension: &str) -> R<Self> {
-        if p.exists() {
+        Self::staged_with(p, extension, false)
+    }
+    pub(crate) fn staged_replace(p: &Path, extension: &str) -> R<Self> {
+        Self::staged_with(p, extension, true)
+    }
+    fn staged_with(p: &Path, extension: &str, allow_existing: bool) -> R<Self> {
+        if !allow_existing && p.exists() {
             return fail(&format!("output already exists: {}", p.display()));
         }
         let name = p.file_name().ok_or("missing filename")?.to_string_lossy();
@@ -112,6 +129,9 @@ impl Output {
     }
     fn finish(self) -> R<()> {
         self.seal()?.publish()
+    }
+    pub(crate) fn finish_replace(self) -> R<()> {
+        self.seal()?.publish_replace()
     }
     fn seal(mut self) -> R<Sealed> {
         self.file.flush()?;
@@ -141,6 +161,9 @@ impl Sealed {
     fn publish(self) -> R<()> {
         system::publish(&self.tmp, &self.path)
     }
+    fn publish_replace(self) -> R<()> {
+        system::publish_replace(&self.tmp, &self.path)
+    }
 }
 impl Drop for Sealed {
     fn drop(&mut self) {
@@ -153,6 +176,7 @@ fn tick() -> R<()> {
 fn run(j: &J, m: &model::Model) -> R<J> {
     match j["op"].s()? {
         "retopo" => retopo::execute(m, j),
+        "rig" => autorig::execute(m, j),
         "align" => reference::align(m, j),
         "score" => quality::score(m, j),
         "diff" => quality::diff(m, j),
@@ -162,6 +186,7 @@ fn run(j: &J, m: &model::Model) -> R<J> {
         "calibrate-camera" => silhouette::calibrate(m, j),
         "silhouette-fit" => silhouette::fit(m, j),
         "clip-edit" => clip_edit::edit(m, j),
+        "motion-sheet" => motion_sheet::execute(m, j),
         "retarget" => motion::retarget(m, j),
         "start" | "compare" | "sheet" | "trails" => render::render(m, j),
         "sample" => {
@@ -293,6 +318,7 @@ fn entry() -> R<()> {
                     | "--pin"
                     | "--no-pin"
                     | "--mem-mb"
+                    | "--renderer"
             )
         )
     {
@@ -319,7 +345,7 @@ fn entry() -> R<()> {
             println!("{}", schema["x-cli"].dump())
         } else {
             println!(
-                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] JOB.json|-\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_CACHE_TTL_S (default 300, 0=off), FORMFRAME_FORMA_BIN, FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1\n  formframe <command> --help  |  formframe tool describe --json"
+                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] JOB.json|-\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto), FORMFRAME_CACHE_TTL_S (default 300, 0=off), FORMFRAME_FORMA_BIN, FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1\n  formframe <command> --help  |  formframe tool describe --json"
             );
             println!(
                 "Commands: {}",
@@ -342,6 +368,10 @@ fn entry() -> R<()> {
                 && std::env::var("FORMFRAME_NO_PIN").as_deref() != Ok("1"))
     };
     let pipe = setting(option(&mut args, "--pipe")?, "FORMFRAME_PIPE")?;
+    let renderer = setting(option(&mut args, "--renderer")?, "FORMFRAME_RENDERER")?;
+    if let Some(ref mode) = renderer {
+        system::set_default_renderer(mode)?;
+    }
     args.retain(|s| s != "--standalone");
     let local = standalone || args.first().is_some_and(|s| s == "serve");
     let auto_start = args.iter().any(|s| s == "--auto-start");
@@ -365,6 +395,7 @@ fn entry() -> R<()> {
         threads: None,
         renders: None,
         mem_mb,
+        renderer: renderer.as_deref(),
     };
     let limits = if local || auto_start {
         let cores = std::thread::available_parallelism()
@@ -445,7 +476,7 @@ fn entry() -> R<()> {
             server::print_response(&job, response)
         }
         _ => fail(
-            "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--pin|--no-pin] [--pipe NAME] | submit JOB.json|- | schema",
+            "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME] | submit JOB.json|- | schema",
         ),
     }
 }

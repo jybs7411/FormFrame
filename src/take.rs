@@ -71,10 +71,10 @@ impl Take {
                 for (i, n) in m.names.iter().enumerate() {
                     if same_tree {
                         map[i] = Some((i, inverse(source[i]).mul(base[i])))
-                    } else if !n.is_empty() {
-                        if let Ok(k) = foreign.id(n) {
-                            map[i] = Some((k, inverse(source[k]).mul(base[i])))
-                        }
+                    } else if !n.is_empty()
+                        && let Ok(k) = foreign.id(n)
+                    {
+                        map[i] = Some((k, inverse(source[k]).mul(base[i])))
                     }
                 }
                 if m.meshes

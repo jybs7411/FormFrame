@@ -92,7 +92,154 @@ fn at(j: &J, i: usize) -> R<&J> {
 fn index_ref(s: &str) -> Option<usize> {
     s.strip_prefix('#')?.parse().ok()
 }
+pub fn axis_name_from_vec(v: V, exclude: Option<usize>) -> (&'static str, usize) {
+    let a = v.a();
+    let mut best_i = if exclude == Some(0) { 1 } else { 0 };
+    for i in 0..3 {
+        if Some(i) == exclude {
+            continue;
+        }
+        if a[i].abs() > a[best_i].abs() {
+            best_i = i;
+        }
+    }
+    let sign = a[best_i] >= 0.0;
+    let label = match (best_i, sign) {
+        (0, true) => "+X",
+        (0, false) => "-X",
+        (1, true) => "+Y",
+        (1, false) => "-Y",
+        (2, true) => "+Z",
+        _ => "-Z",
+    };
+    (label, best_i)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AxisHint {
+    pub twist: &'static str,
+    pub flexion: &'static str,
+    pub twist_vec: [f64; 3],
+    pub flexion_vec: [f64; 3],
+}
+
 impl Model {
+    pub fn axis_hints(
+        &self,
+        world: &World,
+        front: V,
+    ) -> std::collections::BTreeMap<usize, AxisHint> {
+        let mut children = vec![Vec::new(); self.names.len()];
+        for &i in &self.order {
+            if let Some(p) = self.parent[i] {
+                children[p].push(i);
+            }
+        }
+        let mut skin = vec![false; self.names.len()];
+        for m in &self.meshes {
+            for &(j, _) in &m.binds {
+                skin[j] = true;
+            }
+        }
+        let forward = if V(front.0, 0., front.2).len() > 1e-6 {
+            V(front.0, 0., front.2).unit()
+        } else {
+            V(0., 0., 1.)
+        };
+        let lateral = V::Y.cross(forward).unit();
+
+        let mut out = std::collections::BTreeMap::new();
+        for &i in &self.order {
+            if !skin[i] {
+                continue;
+            }
+            let [mx, my, mz] = world[i].0;
+            if mx.dot(my.cross(mz)).abs() <= 1e-12 {
+                continue;
+            }
+            let same_side = side(&self.names[i]);
+            let primary_child = children[i]
+                .iter()
+                .copied()
+                .filter(|&c| (world[c].1 - world[i].1).len() > 1e-5)
+                .max_by(|&a, &b| {
+                    let key = |c: usize| {
+                        (
+                            skin[c] as u8,
+                            (side(&self.names[c]) == same_side) as u8,
+                            ((world[c].1 - world[i].1).len() * 1e6) as i64,
+                        )
+                    };
+                    key(a).cmp(&key(b))
+                });
+
+            let w_twist = if let Some(c) = primary_child {
+                (world[c].1 - world[i].1).unit()
+            } else if let Some(p) = self.parent[i]
+                && (world[i].1 - world[p].1).len() > 1e-5
+            {
+                (world[i].1 - world[p].1).unit()
+            } else {
+                V::Y
+            };
+
+            let w_flex = if let (Some(p), Some(c)) = (self.parent[i], primary_child) {
+                let d1 = world[i].1 - world[p].1;
+                let d2 = world[c].1 - world[i].1;
+                if d1.len() > 1e-5 && d2.len() > 1e-5 {
+                    let cross = d1.unit().cross(d2.unit());
+                    if cross.len() > 0.05 {
+                        let mut n = cross.unit();
+                        if n.dot(lateral) < -1e-4 {
+                            n = -n;
+                        }
+                        n
+                    } else if w_twist.dot(lateral).abs() > 0.85 {
+                        w_twist.cross(forward).unit()
+                    } else {
+                        let proj = lateral - w_twist * lateral.dot(w_twist);
+                        if proj.len() > 1e-5 {
+                            proj.unit()
+                        } else {
+                            w_twist.perp()
+                        }
+                    }
+                } else {
+                    let proj = lateral - w_twist * lateral.dot(w_twist);
+                    if proj.len() > 1e-5 {
+                        proj.unit()
+                    } else {
+                        w_twist.perp()
+                    }
+                }
+            } else if w_twist.dot(lateral).abs() > 0.85 {
+                w_twist.cross(forward).unit()
+            } else {
+                let proj = lateral - w_twist * lateral.dot(w_twist);
+                if proj.len() > 1e-5 {
+                    proj.unit()
+                } else {
+                    w_twist.perp()
+                }
+            };
+
+            let l_twist = world[i].inv_dir(w_twist).unit();
+            let l_flex = world[i].inv_dir(w_flex).unit();
+            let (twist, twist_idx) = axis_name_from_vec(l_twist, None);
+            let (flexion, _) = axis_name_from_vec(l_flex, Some(twist_idx));
+            out.insert(
+                i,
+                AxisHint {
+                    twist,
+                    flexion,
+                    twist_vec: l_twist.a(),
+                    flexion_vec: l_flex.a(),
+                },
+            );
+        }
+        out
+    }
+
     pub fn footprint(&self) -> usize {
         self.bin.capacity()
             + self.doc.footprint()
@@ -125,6 +272,8 @@ impl Model {
         } else {
             bounds(&points)?
         };
+        let front = facing(self, &world, &J::Null)?;
+        let hints = self.axis_hints(&world, front);
         let mut joints = std::collections::BTreeSet::new();
         for s in self.doc["skins"].list()? {
             for j in s["joints"].items()? {
@@ -132,9 +281,15 @@ impl Model {
             }
         }
         let mut bones = obj([]);
+        let mut limb_axes = obj([]);
+        let match_role = |name: &str, aliases: &[&str]| {
+            let n = name.to_lowercase();
+            aliases
+                .iter()
+                .any(|a| n.ends_with(a) || n.split(['.', '_', ':', '-']).any(|s| s == *a))
+        };
         for &i in &joints {
             let name = self.names.get(i).ok_or("invalid skin joint")?;
-            let n = name.to_lowercase();
             for (role, aliases) in [
                 ("pelvis", &["hips", "pelvis"][..]),
                 ("chest", &["chest", "spine2"]),
@@ -142,10 +297,7 @@ impl Model {
                 ("hand", &["hand", "wrist"]),
                 ("foot", &["foot", "ankle"]),
             ] {
-                if aliases
-                    .iter()
-                    .any(|a| n.ends_with(a) || n.split(['.', '_', ':', '-']).any(|s| s == *a))
-                {
+                if match_role(name, aliases) {
                     let role = if matches!(role, "hand" | "foot") {
                         match side(name) {
                             Some(true) => format!("{role}.L"),
@@ -156,7 +308,51 @@ impl Model {
                         role.into()
                     };
                     if bones[&role] == J::Null {
-                        bones[&role] = obj([("name", st(name)), ("id", st(&format!("#{i}")))]);
+                        let mut entry = obj([("name", st(name)), ("id", st(&format!("#{i}")))]);
+                        if let Some(h) = hints.get(&i) {
+                            entry["twist"] = st(h.twist);
+                            entry["flexion"] = st(h.flexion);
+                        }
+                        bones[&role] = entry;
+                    }
+                }
+            }
+            for (role, aliases, sided) in [
+                ("pelvis", &["hips", "pelvis"][..], false),
+                ("chest", &["chest", "spine2"][..], false),
+                ("head", &["head", "skull"][..], false),
+                (
+                    "upper_arm",
+                    &["upperarm", "upper_arm", "shoulder"][..],
+                    true,
+                ),
+                ("forearm", &["forearm", "lower_arm", "elbow"][..], true),
+                ("hand", &["hand", "wrist"][..], true),
+                ("thigh", &["thigh", "upleg", "upper_leg"][..], true),
+                ("shin", &["shin", "calf", "lower_leg", "knee"][..], true),
+                ("foot", &["foot", "ankle"][..], true),
+                ("front_paw", &["front_paw", "forepaw"][..], true),
+                ("back_paw", &["back_paw", "hindpaw"][..], true),
+            ] {
+                if match_role(name, aliases) {
+                    let key = if sided {
+                        match side(name) {
+                            Some(true) => format!("{role}.L"),
+                            Some(false) => format!("{role}.R"),
+                            None => continue,
+                        }
+                    } else {
+                        role.into()
+                    };
+                    if limb_axes[&key] == J::Null
+                        && let Some(h) = hints.get(&i)
+                    {
+                        limb_axes[&key] = obj([
+                            ("bone", st(name)),
+                            ("id", st(&format!("#{i}"))),
+                            ("twist", st(h.twist)),
+                            ("flexion", st(h.flexion)),
+                        ]);
                     }
                 }
             }
@@ -196,20 +392,27 @@ impl Model {
                 ("material", material),
             ])
         }));
-        Ok(obj([
+        let mut out = obj([
             ("bounds_min", nums(lo.a())),
             ("bounds_max", nums(hi.a())),
             ("height", J::Num(hi.1 - lo.1)),
-            ("estimated_front", nums(facing(self, &world, &J::Null)?.a())),
+            ("estimated_front", nums(front.a())),
             ("node_count", num(self.rest.len())),
             ("skin_joint_count", num(joints.len())),
             ("key_bones", bones),
+            ("limb_axes", limb_axes),
             ("mesh_nodes", meshes),
             ("clips", arr(clips)),
-        ]))
+        ]);
+        if let Some(warnings) = crate::mesh_health::analyze_model(self).compact_warnings_json() {
+            out["mesh_health_warnings"] = warnings;
+        }
+        Ok(out)
     }
     pub fn inspect(&self) -> R<J> {
         let ws = self.world(&self.rest);
+        let front = facing(self, &ws, &J::Null)?;
+        let hints = self.axis_hints(&ws, front);
         let mut skin = vec![false; self.names.len()];
         for m in &self.meshes {
             for &(j, _) in &m.binds {
@@ -217,7 +420,7 @@ impl Model {
             }
         }
         let nodes = arr(self.order.iter().map(|&i| {
-            obj([
+            let mut row = obj([
                 ("id", st(&format!("#{i}"))),
                 ("name", st(&self.names[i])),
                 (
@@ -226,17 +429,30 @@ impl Model {
                 ),
                 ("skin_joint", J::Bool(skin[i])),
                 ("world_rest", nums(ws[i].1.a())),
-            ])
+            ]);
+            if skin[i]
+                && let Some(h) = hints.get(&i)
+            {
+                row["axis_hints"] = obj([
+                    ("twist", st(h.twist)),
+                    ("flexion", st(h.flexion)),
+                    ("twist_vec", nums(h.twist_vec)),
+                    ("flexion_vec", nums(h.flexion_vec)),
+                ]);
+            }
+            row
         }));
         let clips = arr(self.doc["animations"]
             .list()?
             .iter()
             .enumerate()
             .map(|(i, a)| obj([("id", st(&format!("#{i}"))), ("name", a["name"].clone())])));
+        let health = crate::mesh_health::analyze_model(self);
         Ok(obj([
             ("nodes", nodes),
             ("clips", clips),
             ("primitives", num(self.meshes.len())),
+            ("mesh_health", health.to_json()),
         ]))
     }
 
@@ -290,10 +506,10 @@ impl Model {
         {
             return fail("unsupported required glTF extension");
         }
-        if let J::Arr(a) = &mut doc["buffers"] {
-            if let J::Obj(b) = &mut a[0] {
-                b.remove("uri");
-            }
+        if let J::Arr(a) = &mut doc["buffers"]
+            && let J::Obj(b) = &mut a[0]
+        {
+            b.remove("uri");
         }
         let ns = doc["nodes"].items()?;
         let mut names = vec![];
@@ -602,7 +818,12 @@ impl Model {
                     weights,
                     binds: binds.clone(),
                     triangles: match mode {
-                        4 => idx.chunks_exact(3).map(|v| [v[0], v[1], v[2]]).collect(),
+                        4 => idx
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
+                            .map(|v| [v[0], v[1], v[2]])
+                            .collect(),
                         5 => idx
                             .windows(3)
                             .enumerate()
@@ -1014,6 +1235,7 @@ pub fn export_animation(
     dst: &Path,
     options: AnimationOptions<'_>,
 ) -> R<(usize, usize)> {
+    crate::tx::validate_pose_integrity(m, poses)?;
     let AnimationOptions {
         qa,
         events,
@@ -1229,12 +1451,12 @@ pub fn export_animation(
     if let J::Arr(nodes) = &mut doc["nodes"] {
         for c in channels.items()? {
             let i = c["target"]["node"].u()?;
-            if let J::Obj(ref mut props) = nodes[i] {
-                if props.remove("matrix").is_some() {
-                    props.insert("translation".into(), nums(m.rest[i].t.a()));
-                    props.insert("rotation".into(), nums(m.rest[i].q.a()));
-                    props.insert("scale".into(), nums(m.rest[i].s.a()));
-                }
+            if let J::Obj(ref mut props) = nodes[i]
+                && props.remove("matrix").is_some()
+            {
+                props.insert("translation".into(), nums(m.rest[i].t.a()));
+                props.insert("rotation".into(), nums(m.rest[i].q.a()));
+                props.insert("scale".into(), nums(m.rest[i].s.a()));
             }
         }
     }
@@ -1243,10 +1465,10 @@ pub fn export_animation(
         ("samplers", samplers),
         ("channels", channels),
     ]);
-    if let Some(src) = source {
-        if src["extras"] != J::Null {
-            anim["extras"] = src["extras"].clone();
-        }
+    if let Some(src) = source
+        && src["extras"] != J::Null
+    {
+        anim["extras"] = src["extras"].clone();
     }
     if (*qa != J::Null || *events != J::Null) && !matches!(anim["extras"], J::Obj(_)) {
         anim["extras"] = obj([]);
@@ -1286,7 +1508,7 @@ pub fn export_animation(
     Ok((before, after))
 }
 
-pub fn write_glb(mut doc: J, bin: &[u8], extra: &[u8], dst: &Path) -> R<crate::Output> {
+fn write_glb_inner(mut doc: J, bin: &[u8], extra: &[u8], mut f: crate::Output) -> R<crate::Output> {
     let base = bin.len().next_multiple_of(4);
     if let J::Arr(a) = &mut doc["buffers"] {
         a[0]["byteLength"] = num(base + extra.len())
@@ -1294,7 +1516,6 @@ pub fn write_glb(mut doc: J, bin: &[u8], extra: &[u8], dst: &Path) -> R<crate::O
     let mut j = doc.dump().into_bytes();
     j.resize(j.len().next_multiple_of(4), b' ');
     let sz = base + extra.len();
-    let mut f = crate::Output::new(dst)?;
     let le = |n: usize| (n as u32).to_le_bytes();
     for part in [
         &b"glTF"[..],
@@ -1307,7 +1528,7 @@ pub fn write_glb(mut doc: J, bin: &[u8], extra: &[u8], dst: &Path) -> R<crate::O
         b"BIN\0",
         bin,
         &[0; 3][..base - bin.len()],
-        &extra,
+        extra,
     ] {
         f.file.write_all(part)?
     }
@@ -1315,6 +1536,14 @@ pub fn write_glb(mut doc: J, bin: &[u8], extra: &[u8], dst: &Path) -> R<crate::O
     drop(doc);
     drop(j);
     Ok(f)
+}
+
+pub fn write_glb(doc: J, bin: &[u8], extra: &[u8], dst: &Path) -> R<crate::Output> {
+    write_glb_inner(doc, bin, extra, crate::Output::new(dst)?)
+}
+
+pub fn write_glb_replace(doc: J, bin: &[u8], extra: &[u8], dst: &Path) -> R<crate::Output> {
+    write_glb_inner(doc, bin, extra, crate::Output::staged_replace(dst, "part")?)
 }
 
 pub fn bounds(points: &[Vec<V>]) -> R<(V, V)> {
@@ -1343,14 +1572,14 @@ pub fn facing(m: &Model, w: &World, j: &J) -> R<V> {
     let mut hips = vec![];
     for (i, name) in m.names.iter().enumerate() {
         let n = name.to_ascii_lowercase();
-        if n.contains("toe") {
-            if let Some(p) = std::iter::successors(m.parent[i], |p| m.parent[*p]).find(|&k| {
+        if n.contains("toe")
+            && let Some(p) = std::iter::successors(m.parent[i], |p| m.parent[*p]).find(|&k| {
                 let s = m.names[k].to_lowercase();
                 s.contains("foot") || s.contains("paw") || s.contains("ankle")
-            }) {
-                let d = w[i].1 - w[p].1;
-                toes = toes + V(d.0, 0., d.2).unit()
-            }
+            })
+        {
+            let d = w[i].1 - w[p].1;
+            toes = toes + V(d.0, 0., d.2).unit()
         }
         if n.contains("head") || n.contains("skull") {
             heads.push(i)

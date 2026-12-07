@@ -123,6 +123,36 @@ impl Surface {
             }
         }
     }
+    fn hits_signed(&self, p: V, d: V, out: &mut Vec<(f64, i32)>) {
+        if !self.bb.ray(p, d) {
+            return;
+        }
+        match &self.branch {
+            Branch::Split(a, b) => {
+                a.hits_signed(p, d, out);
+                b.hits_signed(p, d, out)
+            }
+            Branch::Leaf(ts) => {
+                for &[a, b, c] in ts {
+                    let e = b - a;
+                    let f = c - a;
+                    let h = d.cross(f);
+                    let det = e.dot(h);
+                    if det.abs() < 1e-14 {
+                        continue;
+                    }
+                    let s = p - a;
+                    let u = s.dot(h) / det;
+                    let q = s.cross(e);
+                    let v = d.dot(q) / det;
+                    let t = f.dot(q) / det;
+                    if u >= 0. && v >= 0. && u + v <= 1. && t > 1e-10 {
+                        out.push((t, if det < 0.0 { 1 } else { -1 }))
+                    }
+                }
+            }
+        }
+    }
     fn nearest(&self, p: V, best: &mut V) {
         if self.bb.distance(p) >= best.dot(*best) {
             return;
@@ -149,6 +179,16 @@ impl Surface {
     }
     pub fn penetration(&self, p: V) -> f64 {
         self.outward(p).len()
+    }
+    pub fn contains_union(&self, p: V) -> bool {
+        if self.bb.distance(p) > 0. {
+            return false;
+        }
+        let mut crossings = vec![];
+        self.hits_signed(p, V(1., 0.371390676, 0.172388319), &mut crossings);
+        crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+        crossings.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-9 && a.1 == b.1);
+        crossings.iter().map(|&(_, s)| s).sum::<i32>() != 0
     }
     pub fn outward(&self, p: V) -> V {
         if self.bb.distance(p) > 0. {

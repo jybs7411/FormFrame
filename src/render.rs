@@ -221,6 +221,13 @@ fn review_film(j: &J, w: usize, h: usize, m: &Model) -> R<Option<crate::film::Fi
             "ao_strength",
             "ssr",
             "ssgi",
+            "outline",
+            "aerial_fog",
+            "god_rays",
+            "cel_ramp",
+            "ink_wash",
+            "rim_light",
+            "sss_wrap",
             "chromatic_aberration",
             "sharpen",
             "ssaa",
@@ -246,6 +253,7 @@ fn review_film(j: &J, w: usize, h: usize, m: &Model) -> R<Option<crate::film::Fi
         Ok(None)
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn review_tile(
     m: &Model,
     points: &[Vec<V>],
@@ -352,7 +360,7 @@ fn render_start(m: &Model, j: &J, pose: ReviewPose, s: usize, out: &Path) -> R<J
         center,
     } = pose;
     let tw = j["width"].opt_u(3 * s)?;
-    if tw < 3 * 32 || tw > 6144 {
+    if !(3 * 32..=6144).contains(&tw) {
         return fail("invalid composite width");
     }
     dimensions(tw, s)?;
@@ -529,6 +537,7 @@ fn render_sheet(
     Ok(obj([("poses", num(count)), ("sample_fps", num(6))]))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_trails(
     m: &Model,
     j: &J,
@@ -763,7 +772,7 @@ fn render_trails(
         ("skeleton_edges", num(edges.len())),
     ]);
     let peak = analysis.worst.filter(|(v, _)| *v > 1e-6).map(|(_, f)| f);
-    analysis.finish(m, count, &mut result);
+    analysis.finish(m, j, &clip.qa, count, &mut result)?;
     let hud = j["hud"]
         .flag()
         .unwrap_or(result["overall_accuracy_pct"] != J::Null);
@@ -842,6 +851,7 @@ fn render_trails(
 fn workspace(m: &Model, cols: usize, s: usize) -> usize {
     m.meshes.iter().map(|p| p.verts.len()).sum::<usize>() * 80 + s * s * (12 + 6 * cols)
 }
+#[allow(clippy::too_many_arguments)]
 fn compare(
     m: &Model,
     j: &J,
@@ -853,7 +863,7 @@ fn compare(
     out: &Path,
 ) -> R<J> {
     let clips = j["clips"].items()?;
-    if clips.is_empty() || clips.len() > 16 || s % 2 != 0 {
+    if clips.is_empty() || clips.len() > 16 || !s.is_multiple_of(2) {
         return fail("compare needs 1..16 clips and even size");
     }
     let width = s * clips.len();
@@ -964,7 +974,9 @@ fn compare(
             for (col, label) in labels.iter().enumerate() {
                 let mut tile = Image::new(s, header.h);
                 tile.rgb
-                    .chunks_exact_mut(3)
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
                     .for_each(|p| p.copy_from_slice(&[22, 26, 32]));
                 crate::text::sized(&mut tile, 3, 0, label, height);
                 let view = if row == "GAME" && overlays.contains_key(&col) {
@@ -1058,8 +1070,9 @@ fn compare(
                                 );
                                 for (y, samples) in mask.chunks_exact(s).enumerate() {
                                     let start = 3 * (y * width + col * s);
-                                    for (value, pixel) in
-                                        samples.iter().zip(canvas.rgb[start..].chunks_exact_mut(3))
+                                    for (value, pixel) in samples
+                                        .iter()
+                                        .zip(canvas.rgb[start..].as_chunks_mut::<3>().0.iter_mut())
                                     {
                                         pixel.fill(*value);
                                     }
@@ -1113,7 +1126,8 @@ fn compare(
                                 crate::silhouette::foreground(sample, pad, scaled, spec, false)?;
                             let mut tile = Image::new(s, s);
                             let (mut intersection, mut union) = (0, 0);
-                            for (i, pixel) in tile.rgb.chunks_exact_mut(3).enumerate() {
+                            for (i, pixel) in tile.rgb.as_chunks_mut::<3>().0.iter_mut().enumerate()
+                            {
                                 let k = 3 * ((i / s) * width + *col * s + i % s);
                                 let mesh = (pad.0..pad.0 + scaled.0).contains(&(i % s))
                                     && (pad.1..pad.1 + scaled.1).contains(&(i / s))
@@ -1149,12 +1163,19 @@ fn compare(
                         for y in 0..s {
                             let start = (y * width + *col * s) * 3;
                             for (fg, bg) in frame.rgb[start..start + s * 3]
-                                .chunks_exact_mut(3)
-                                .zip(sample.rgb[y * s * 3..(y + 1) * s * 3].chunks_exact(3))
+                                .as_chunks_mut::<3>()
+                                .0
+                                .iter_mut()
+                                .zip(
+                                    sample.rgb[y * s * 3..(y + 1) * s * 3]
+                                        .as_chunks::<3>()
+                                        .0
+                                        .iter(),
+                                )
                             {
-                                if fg == [42, 48, 57] {
-                                    fg.copy_from_slice(bg)
-                                } else if fg != [0, 255, 255] {
+                                if *fg == [42, 48, 57] {
+                                    *fg = *bg;
+                                } else if *fg != [0, 255, 255] {
                                     for k in 0..3 {
                                         fg[k] = (fg[k] as f64 * alpha + bg[k] as f64 * (1. - alpha))
                                             .round()

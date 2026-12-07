@@ -42,6 +42,15 @@ impl LocalLight {
     pub fn scatter(&self) -> f64 {
         self.scatter
     }
+    pub(crate) fn color(&self) -> V {
+        self.color
+    }
+    pub(crate) fn axis(&self) -> V {
+        self.axis
+    }
+    pub(crate) fn length(&self) -> f64 {
+        self.length
+    }
     pub fn incident_surface(&self, p: V, r: V, rough_a: f64) -> Option<(V, V, V, f64)> {
         if self.length <= 0. {
             let (l, radiance) = self.incident(p)?;
@@ -152,10 +161,12 @@ struct Attachment {
     offset: V,
     target: Option<V>,
 }
+type LightKeyFrame = (usize, J, Vec<LocalLight>);
+
 pub struct LocalLights {
     base: Vec<LocalLight>,
     attachments: Vec<Attachment>,
-    keys: Vec<(usize, J, Vec<(usize, LocalLight)>)>,
+    keys: Vec<LightKeyFrame>,
 }
 impl LocalLights {
     pub fn parse(j: &J) -> R<Self> {
@@ -248,26 +259,29 @@ impl LocalLights {
             bounds[kind + 1] = base.len();
         }
         let mut keys = vec![];
+        let mut current = base.clone();
         for k in j["light_keys"].list()? {
             if base.is_empty() && fields.iter().all(|name| k[name] == J::Null) {
                 continue;
             }
-            let mut values = Vec::new();
             for (kind, name) in fields.iter().enumerate() {
-                let group = &base[bounds[kind]..bounds[kind + 1]];
+                let group_len = bounds[kind + 1] - bounds[kind];
                 let mut seen = BTreeSet::new();
                 for (index, patch) in k[name].list()?.iter().enumerate() {
                     let i = if patch["id"] == J::Null {
                         index
                     } else {
                         let id = patch["id"].s()?;
-                        group
+                        current[bounds[kind]..bounds[kind + 1]]
                             .iter()
                             .position(|l| l.id.as_deref() == Some(id))
                             .ok_or("unknown keyed local light id")?
                     };
                     if !seen.insert(i) {
                         return fail("duplicate local light key");
+                    }
+                    if i >= group_len {
+                        return fail("local light key index out of range");
                     }
                     if patch["dir"] != J::Null
                         && attachments
@@ -276,15 +290,10 @@ impl LocalLights {
                     {
                         return fail("cannot key dir on target-driven spot light");
                     }
-                    let mut light = group
-                        .get(i)
-                        .ok_or("local light key index out of range")?
-                        .clone();
-                    light.patch(patch)?;
-                    values.push((bounds[kind] + i, light));
+                    current[bounds[kind] + i].patch(patch)?;
                 }
             }
-            keys.push((k["frame"].u()?, k["curve"].clone(), values));
+            keys.push((k["frame"].u()?, k["curve"].clone(), current.clone()));
         }
         Ok(Self {
             base,
@@ -298,21 +307,16 @@ impl LocalLights {
         mut transform: impl FnMut(usize, Option<&str>) -> R<M>,
     ) -> R<Vec<LocalLight>> {
         let next = self.keys.partition_point(|(f, _, _)| *f <= frame);
-        let (start, curve, values) = next.checked_sub(1).map_or((0, &J::Null, &[][..]), |i| {
-            let (f, c, lights) = &self.keys[i];
-            (*f, c, &lights[..])
-        });
-        let mut result = self.base.clone();
-        for (i, light) in values {
-            result[*i] = light.clone();
-        }
-        if let Some((end, _, other)) = self.keys.get(next) {
+        let (start, curve, mut result) = next.checked_sub(1).map_or_else(
+            || (0, &J::Null, self.base.clone()),
+            |i| {
+                let (f, c, lights) = &self.keys[i];
+                (*f, c, lights.clone())
+            },
+        );
+        if let Some((end, _, goal)) = self.keys.get(next) {
             let u = crate::timeline::ease(curve, (frame - start) as f64 / (*end - start) as f64)?;
-            let mut goal = self.base.clone();
-            for (i, light) in other {
-                goal[*i] = light.clone();
-            }
-            for (l, r) in result.iter_mut().zip(goal) {
+            for (l, r) in result.iter_mut().zip(goal.iter()) {
                 l.pos = l.pos.lerp(r.pos, u);
                 l.color = l.color.lerp(r.color, u);
                 l.dir = Q::default()
@@ -375,6 +379,9 @@ pub struct Environment {
     levels: Vec<(usize, usize, Vec<[f32; 3]>)>,
 }
 impl Environment {
+    pub(crate) fn levels(&self) -> &[(usize, usize, Vec<[f32; 3]>)] {
+        &self.levels
+    }
     pub fn new(rig: Lights, background: Option<[V; 2]>) -> Self {
         let [top, bottom] = background.unwrap_or([V(0.48, 0.63, 0.86), V(0.22, 0.17, 0.13)]);
         let (mut w, mut h) = (64, 32);
@@ -587,5 +594,29 @@ mod tests {
             &env,
         );
         assert!(off_tube[1] > off_pt[1] * 10.);
+    }
+    #[test]
+    fn light_keys_carry_forward_omitted_local_lights() {
+        let j = parse(
+            br#"{
+                "model":"actor.glb",
+                "point_lights":[
+                    {"id":"lampA","pos":[0,1,0],"color":[1,1,1],"range":4,"intensity":1.0},
+                    {"id":"lampB","pos":[1,1,0],"color":[1,1,1],"range":4,"intensity":1.0}
+                ],
+                "light_keys":[
+                    {"frame":0,"point_lights":[{"id":"lampA","intensity":8.0}]},
+                    {"frame":20,"point_lights":[{"id":"lampB","intensity":9.0}]}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let ll = LocalLights::parse(&j).unwrap();
+        let f10 = ll.resolve(10, |_, _| unreachable!()).unwrap();
+        let f20 = ll.resolve(20, |_, _| unreachable!()).unwrap();
+        assert!((f10[0].intensity - 8.0).abs() < 1e-6);
+        assert!((f10[1].intensity - 5.0).abs() < 1e-6);
+        assert!((f20[0].intensity - 8.0).abs() < 1e-6);
+        assert!((f20[1].intensity - 9.0).abs() < 1e-6);
     }
 }

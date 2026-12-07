@@ -69,10 +69,10 @@ fn robust(obs: &[(Projection, Pixel)], threshold: f64) -> (Option<(V, f64)>, usi
             continue;
         }
         sample[i].1 = None;
-        if let Some(p) = solve(&sample) {
-            if p.1 < best.unwrap().1 {
-                best = Some(p)
-            }
+        if let Some(p) = solve(&sample)
+            && p.1 < best.unwrap().1
+        {
+            best = Some(p)
         }
         sample[i] = ray;
     }
@@ -93,7 +93,11 @@ fn pass_heights(panel: &Panel, pass: usize, f: usize, body: &[usize]) -> Option<
     let insufficient = if body.len() > 9 {
         v.iter().filter(|x| x.is_finite()).count() * 2 < body.len()
     } else {
-        !v[0].is_finite() || !(v[0] > v[7].min(v[8]))
+        !v[0].is_finite()
+            || !matches!(
+                v[0].partial_cmp(&v[7].min(v[8])),
+                Some(std::cmp::Ordering::Greater)
+            )
     };
     if insufficient {
         return None;
@@ -286,9 +290,12 @@ fn clean_tracks(tracks: &mut Tracks, n: usize, fps: f64, units: f64) -> R<usize>
             let sigma = 2.5 - 1.9 * (speeds[i] / p90).min(1.);
             let mut sum = V::default();
             let mut total = 0.;
-            for k in i.saturating_sub(8)..=(i + 8).min(n - 1) {
+            let lo = i.saturating_sub(8);
+            let hi = (i + 8).min(n - 1);
+            for (d_idx, &p_k) in old[lo..=hi].iter().enumerate() {
+                let k = lo + d_idx;
                 let w = (-0.5 * (i.abs_diff(k) as f64 / sigma).powi(2)).exp();
-                sum = sum + old[k] * w;
+                sum = sum + p_k * w;
                 total += w
             }
             *v = sum * (1. / total)
@@ -391,18 +398,18 @@ pub fn triangulate(j: &J) -> R<J> {
             let p = &panels[pi];
             (p.p, pick[pi].and_then(|i| p.passes[i][k][f]))
         };
-        for k in 0..keys.len() {
+        for (k, row) in results.iter_mut().enumerate().take(keys.len()) {
             if !pairs.iter().any(|&(a, b)| a == k || b == k) {
                 let (p, count) = robust(
                     &(0..panels.len()).map(|i| ray(i, k)).collect::<Vec<_>>(),
                     threshold,
                 );
-                results[k][f] = p;
+                row[f] = p;
                 dropped += count;
             }
         }
         for &(a, b) in &pairs {
-            let (mut x, mut y, mask, count) = fit_pair(a, b, &ray, panels.len(), threshold);
+            let (mut x, mut y, mask, count) = fit_pair(a, b, ray, panels.len(), threshold);
             dropped += count;
             if mask != 0 {
                 swaps += 1
@@ -424,7 +431,7 @@ pub fn triangulate(j: &J) -> R<J> {
             results[a][f] = x;
             results[b][f] = y;
         }
-        anatomy += repair_chains(&mut results, f, &index, animal, lr, &mut sign);
+        anatomy += repair_chains(&mut results, f, index, animal, lr, &mut sign);
         crate::tick()?;
     }
     let (mut tracks, errs, flags) = reprojection_stats(&keys, results, threshold);
@@ -433,15 +440,15 @@ pub fn triangulate(j: &J) -> R<J> {
     let mut cf = vec![];
     if reliable.is_some() && tracks.contains_key("nose") || j["calib_frames"] != J::Null {
         cf = crate::timeline::calibration(&tracks, j, n, 1)?;
-        if j["calib_frames"] == J::Null {
-            if let Some([a, b]) = reliable {
-                let mut restricted = tracks.clone();
-                for line in restricted.values_mut() {
-                    line[..a].fill(V(f64::NAN, 0., 0.));
-                    line[b + 1..].fill(V(f64::NAN, 0., 0.));
-                }
-                cf = crate::timeline::calibration(&restricted, j, n, 1)?
+        if j["calib_frames"] == J::Null
+            && let Some([a, b]) = reliable
+        {
+            let mut restricted = tracks.clone();
+            for line in restricted.values_mut() {
+                line[..a].fill(V(f64::NAN, 0., 0.));
+                line[b + 1..].fill(V(f64::NAN, 0., 0.));
             }
+            cf = crate::timeline::calibration(&restricted, j, n, 1)?
         }
         for (k, line) in &tracks {
             if let Ok(v) = crate::timeline::center(line, &cf) {
@@ -541,31 +548,6 @@ fn left_axis(forward: Option<V>, fallback: V, sign: &mut Option<f64>) -> V {
         .map_or(fallback, |a| {
             a.unit() * *sign.get_or_insert(if a.dot(fallback) < 0. { -1. } else { 1. })
         })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn axis_follows_turn_and_falls_back_without_heading() {
-        let x = V(1., 0., 0.);
-        let mut sign = None;
-        assert_eq!(left_axis(None, x, &mut sign).0, 1.);
-        assert_eq!(left_axis(Some(V(0., 0., -2.)), x, &mut sign).0, 1.);
-        assert_eq!(left_axis(Some(V(0., 0., 2.)), x, &mut sign).0, -1.);
-    }
-    #[test]
-    fn leave_one_out_recovers_consistent_pair() {
-        let rays = [(1., 0., 2., 3.), (0., 1., 4., 3.), (1., 1., 60., 90.)].map(|(x, z, u, v)| {
-            (
-                [[x, 0., z, 0.], [0., 1., 0., 0.], [0., 0., 0., 1.]],
-                Some((u, v, 1.)),
-            )
-        });
-        let (point, dropped) = robust(&rays, 0.01);
-        assert_eq!(dropped, 1);
-        assert!((point.unwrap().0 - V(2., 3., 4.)).len() < 1e-9);
-    }
 }
 
 struct Views {
@@ -746,13 +728,15 @@ fn repair_chains(
     anatomy
 }
 
+type PairFitResult = (Option<(V, f64)>, Option<(V, f64)>, usize, usize);
+
 fn fit_pair(
     a: usize,
     b: usize,
     ray: impl Fn(usize, usize) -> (Projection, Pixel),
     panels: usize,
     threshold: f64,
-) -> (Option<(V, f64)>, Option<(V, f64)>, usize, usize) {
+) -> PairFitResult {
     let mut dropped = 0;
     let mut best = (usize::MAX, f64::INFINITY);
     let mut chosen = (None, None, 0);
@@ -869,4 +853,29 @@ fn reprojection_stats(
         ]);
     }
     (tracks, errs, flags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn axis_follows_turn_and_falls_back_without_heading() {
+        let x = V(1., 0., 0.);
+        let mut sign = None;
+        assert_eq!(left_axis(None, x, &mut sign).0, 1.);
+        assert_eq!(left_axis(Some(V(0., 0., -2.)), x, &mut sign).0, 1.);
+        assert_eq!(left_axis(Some(V(0., 0., 2.)), x, &mut sign).0, -1.);
+    }
+    #[test]
+    fn leave_one_out_recovers_consistent_pair() {
+        let rays = [(1., 0., 2., 3.), (0., 1., 4., 3.), (1., 1., 60., 90.)].map(|(x, z, u, v)| {
+            (
+                [[x, 0., z, 0.], [0., 1., 0., 0.], [0., 0., 0., 1.]],
+                Some((u, v, 1.)),
+            )
+        });
+        let (point, dropped) = robust(&rays, 0.01);
+        assert_eq!(dropped, 1);
+        assert!((point.unwrap().0 - V(2., 3., 4.)).len() < 1e-9);
+    }
 }

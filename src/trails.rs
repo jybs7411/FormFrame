@@ -147,6 +147,7 @@ pub struct Analysis {
     fps: f64,
     thresholds: [f64; 2],
     timeline: Option<Vec<J>>,
+    worlds: Vec<World>,
     pub worst: Option<(f64, usize)>,
     heat: Vec<Option<f64>>,
 }
@@ -235,6 +236,7 @@ impl Analysis {
             fps,
             thresholds,
             timeline: (j["timeline"] == J::Bool(true)).then(Vec::new),
+            worlds: Vec::with_capacity(count),
             worst: None,
             heat: vec![None; m.names.len()],
         })
@@ -307,10 +309,9 @@ impl Analysis {
                     .filter_map(|i| source_steps.get(i))
                     .copied()
                     .reduce(f64::max)
+                    && p.source_peak.is_none_or(|(v, _)| s > v)
                 {
-                    if p.source_peak.is_none_or(|(v, _)| s > v) {
-                        p.source_peak = Some((s, if s == 0. { 0 } else { f }))
-                    }
+                    p.source_peak = Some((s, if s == 0. { 0 } else { f }))
                 }
             }
             let errors = std::mem::take(&mut p.current);
@@ -355,6 +356,7 @@ impl Analysis {
         }
         self.prev.clear();
         self.prev.extend((0..self.members.len()).map(|i| w[i].1));
+        self.worlds.push(w.clone());
         Ok(())
     }
     pub fn color(&self, id: usize) -> Option<[u8; 3]> {
@@ -370,7 +372,20 @@ impl Analysis {
             .map(|v| v.round() as u8),
         )
     }
-    pub fn finish(self, m: &Model, count: usize, result: &mut J) {
+    pub fn finish(self, m: &Model, j: &J, qa: &J, count: usize, result: &mut J) -> R<()> {
+        let mut counts = BTreeMap::<String, usize>::new();
+        let dyn_markers: Vec<_> = self
+            .markers
+            .iter()
+            .map(|&(id, off, _, _)| {
+                let base = m.names[id].clone();
+                let c = counts.entry(base.clone()).or_insert(0);
+                let label = if *c == 0 { base } else { format!("{base}#{c}") };
+                *c += 1;
+                (label, id, off)
+            })
+            .collect();
+        let dyn_out = crate::dynamics::analyze(m, j, qa, &self.worlds, self.fps, &dyn_markers)?;
         let mut parts = obj([]);
         let mut scores = vec![];
         for (name, p) in self.parts {
@@ -445,6 +460,12 @@ impl Analysis {
         if let Some(t) = self.timeline {
             result["timeline"] = arr(t)
         }
+        result["arc_metrics"] = dyn_out.arc_metrics_json;
+        result["dynamics"] = dyn_out.dynamics_json;
+        if !dyn_out.suggested_patches.is_empty() {
+            result["suggested_patches"] = arr(dyn_out.suggested_patches);
+        }
+        Ok(())
     }
 }
 pub fn hud(img: &mut crate::image::Image, result: &J) -> R<usize> {

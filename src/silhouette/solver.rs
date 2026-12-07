@@ -104,6 +104,7 @@ pub(super) struct Solver<'a> {
     pub(super) symmetry_weight: f64,
     pub(super) guidance: Option<&'a crate::quality::Fidelity>,
     pub(super) kp_weight: f64,
+    pub(super) kp_min_conf: f64,
     pub(super) rest: &'a World,
     pub(super) step: f64,
     pub(super) max: f64,
@@ -271,6 +272,59 @@ impl Solver<'_> {
         } else {
             vec![]
         };
+        // Precompute torso-occlusion flags so occluded limbs retain strong 2D keypoint guidance.
+        let mut occluded = vec![false; self.m.names.len()];
+        if self.guidance.is_some() && self.kp_weight > 0. {
+            let w0 = self.c.world_pose(self.m, t, pose);
+            let torso_ids: Vec<usize> = self
+                .m
+                .order
+                .iter()
+                .copied()
+                .filter(|&i| matches!(self.anatomy.bones[i], 1 | 2))
+                .collect();
+            let limb_ids: Vec<usize> = self
+                .m
+                .order
+                .iter()
+                .copied()
+                .filter(|&i| (4..12).contains(&self.anatomy.bones[i]))
+                .collect();
+            let pad = (size as f64 * 0.06).max(3.0);
+            for panel in &self.reference.panels {
+                let mut x_lo = f64::INFINITY;
+                let mut x_hi = f64::NEG_INFINITY;
+                let mut y_lo = f64::INFINITY;
+                let mut y_hi = f64::NEG_INFINITY;
+                let mut has_torso = false;
+                for &ti in &torso_ids {
+                    if let Some((px, py, _)) = projected(&panel.p, w0[ti].1) {
+                        x_lo = x_lo.min(px);
+                        x_hi = x_hi.max(px);
+                        y_lo = y_lo.min(py);
+                        y_hi = y_hi.max(py);
+                        has_torso = true;
+                    }
+                }
+                if !has_torso {
+                    continue;
+                }
+                x_lo -= pad;
+                x_hi += pad;
+                y_lo -= pad;
+                y_hi += pad;
+                for &li in &limb_ids {
+                    if let Some((px, py, _)) = projected(&panel.p, w0[li].1)
+                        && px >= x_lo
+                        && px <= x_hi
+                        && py >= y_lo
+                        && py <= y_hi
+                    {
+                        occluded[li] = true;
+                    }
+                }
+            }
+        }
         let eval = |p: &[Tr], affected: u16, cache: Option<&Subtree>| -> R<f64> {
             let w = self.c.world_pose(self.m, t, p);
             let mut score = self.mask_score(&w, affected, cache, &targets, &weights, &tail_windows);
@@ -293,7 +347,8 @@ impl Solver<'_> {
             if let Some(g) = self.guidance
                 && self.kp_weight > 0.
             {
-                score -= self.kp_weight * g.normalized_error(f, &w)?;
+                score -= self.kp_weight
+                    * g.soft_anchor_loss(f, &w, Some(&occluded), self.kp_min_conf)?;
             }
             if self.symmetry_weight > 0. {
                 let mut penalty = self
@@ -476,6 +531,14 @@ impl Solver<'_> {
                 let mut winner = pose.to_vec();
                 let mut score = eval(pose, affected, cache)?;
                 let mut goals = vec![];
+                if let Some(g) = self.guidance
+                    && self.kp_weight > 0.
+                    && let Some(kp_goal) = g.triangulated_target(f, c, w[c].1, self.kp_min_conf)?
+                {
+                    goals.push((kp_goal, V::Y, true));
+                    goals.push((kp_goal, V(0., 0., 1.), true));
+                    goals.push((kp_goal, V(1., 0., 0.), true));
+                }
                 if let Some(h) = &hull {
                     let world = self.c.world_pose(self.m, t, pose);
                     for goal in self.hull_targets(h, &world, chain, reach) {
