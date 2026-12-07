@@ -448,6 +448,7 @@ impl Runtime {
         } else {
             Some(self.compute.take()?)
         };
+        let _work = (!fast).then(crate::parallel::enter_job);
         if kind == "forma" {
             if !in_batch && job["async"] == J::Bool(true) && job["dry_run"] != J::Bool(true) {
                 return crate::forma::async_execute(job);

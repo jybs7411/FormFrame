@@ -1,37 +1,123 @@
 use crate::{R, system};
-use std::sync::{Condvar, Mutex, mpsc};
+use std::cell::Cell;
+use std::sync::{
+    Condvar, Mutex,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
 
-static ACTIVE: Mutex<usize> = Mutex::new(0);
+struct PoolState {
+    roots: usize,
+    extras: usize,
+    jobs: usize,
+}
+
+static POOL: Mutex<PoolState> = Mutex::new(PoolState {
+    roots: 0,
+    extras: 0,
+    jobs: 0,
+});
 static AVAILABLE: Condvar = Condvar::new();
+static CONCURRENT_ACTIVE: AtomicUsize = AtomicUsize::new(1);
+
+thread_local! {
+    static IN_JOB: Cell<usize> = const { Cell::new(0) };
+}
+
+fn sync_concurrent(state: &PoolState) {
+    CONCURRENT_ACTIVE.store(state.roots.max(state.jobs).max(1), Ordering::Relaxed);
+}
+
 struct Slot;
 impl Slot {
     fn take() -> Self {
-        let used = ACTIVE.lock().unwrap();
-        let mut used = AVAILABLE
-            .wait_while(used, |v| *v >= system::threads())
+        let guard = POOL.lock().unwrap();
+        let mut state = AVAILABLE
+            .wait_while(guard, |s| s.roots + s.extras >= system::threads())
             .unwrap();
-        *used += 1;
+        state.roots += 1;
+        sync_concurrent(&state);
         Self
     }
 }
 impl Drop for Slot {
     fn drop(&mut self) {
-        *ACTIVE.lock().unwrap() -= 1;
-        AVAILABLE.notify_one()
+        let mut state = POOL.lock().unwrap();
+        state.roots -= 1;
+        sync_concurrent(&state);
+        AVAILABLE.notify_all();
     }
 }
-pub struct Permit(Slot);
 
-/// Non-blocking borrow of up to `max_extra` idle worker slots from the global budget.
-/// Callers already occupy 1 lane on the current thread, so total active lanes never exceed `system::threads()`.
+pub struct Permit;
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut state = POOL.lock().unwrap();
+        state.extras -= 1;
+        AVAILABLE.notify_all();
+    }
+}
+
+/// Registers an active job on the current thread so concurrent jobs dynamically
+/// share available CPU cores without starving or over-subscribing.
+pub struct JobGuard {
+    registered: bool,
+}
+
+pub fn enter_job() -> JobGuard {
+    let prev = IN_JOB.with(|c| {
+        let p = c.get();
+        c.set(p + 1);
+        p
+    });
+    if prev == 0 {
+        let mut state = POOL.lock().unwrap();
+        state.jobs += 1;
+        sync_concurrent(&state);
+        AVAILABLE.notify_all();
+        JobGuard { registered: true }
+    } else {
+        JobGuard { registered: false }
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        IN_JOB.with(|c| c.set(c.get().saturating_sub(1)));
+        if self.registered {
+            let mut state = POOL.lock().unwrap();
+            state.jobs = state.jobs.saturating_sub(1);
+            sync_concurrent(&state);
+            AVAILABLE.notify_all();
+        }
+    }
+}
+
+/// Non-blocking borrow of idle worker slots bounded both by remaining free
+/// threads and each concurrent job's fair share (`total / concurrent`).
+/// When 1 job runs alone, it scales up to all available cores (`total - 1`).
 pub fn take_extra_permits(max_extra: usize) -> Vec<Permit> {
     if max_extra == 0 {
         return Vec::new();
     }
-    let mut used = ACTIVE.lock().unwrap();
-    let extra = max_extra.min(system::threads().saturating_sub((*used).max(1)));
-    *used += extra;
-    (0..extra).map(|_| Permit(Slot)).collect()
+    let total = system::threads();
+    let mut state = POOL.lock().unwrap();
+    let concurrent = state.roots.max(state.jobs).max(1);
+    let fair_extra = total.div_ceil(concurrent).saturating_sub(1);
+    let occupied = concurrent + state.extras;
+    let free = total.saturating_sub(occupied);
+    let extra = max_extra.min(free).min(fair_extra);
+    state.extras += extra;
+    (0..extra).map(|_| Permit).collect()
+}
+
+/// Fast lock-free check used between work chunks so excess worker threads yield
+/// cores back to newly arrived concurrent jobs mid-pass.
+pub fn should_yield_worker(worker_index: usize) -> bool {
+    let total = system::threads();
+    let concurrent = CONCURRENT_ACTIVE.load(Ordering::Relaxed).max(1);
+    let fair_extra = total.div_ceil(concurrent).saturating_sub(1);
+    worker_index >= fair_extra
 }
 
 /// Each lane has at most one buffered result. The consumer owns the ordered stream.
@@ -194,9 +280,13 @@ pub fn collect<T: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn extra_permits_respect_thread_cap_and_release() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let _root = Slot::take();
         let extra = take_extra_permits(system::threads() + 16);
         assert!(extra.len() <= system::threads().saturating_sub(1));
@@ -208,6 +298,7 @@ mod tests {
 
     #[test]
     fn ordered_preserves_order_with_nested_extra_permits() -> R<()> {
+        let _guard = TEST_LOCK.lock().unwrap();
         let mut out = Vec::new();
         ordered(
             32,
@@ -224,5 +315,58 @@ mod tests {
         )?;
         assert_eq!(out.len(), 32);
         Ok(())
+    }
+
+    #[test]
+    fn elastic_permits_scale_down_with_concurrent_jobs_and_expand_when_idle() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let total = system::threads();
+        if total < 4 {
+            return;
+        }
+        let solo = enter_job();
+        let solo_permits = take_extra_permits(total);
+        assert_eq!(solo_permits.len(), total - 1);
+        assert!(!should_yield_worker(total.saturating_sub(2)));
+        drop(solo_permits);
+        drop(solo);
+
+        let (tx, rx) = mpsc::channel();
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut peers = Vec::new();
+        for _ in 0..3 {
+            let tx = tx.clone();
+            let done = Arc::clone(&done);
+            peers.push(std::thread::spawn(move || {
+                let _job = enter_job();
+                tx.send(()).unwrap();
+                let mut g = done.0.lock().unwrap();
+                while !*g {
+                    g = done.1.wait(g).unwrap();
+                }
+            }));
+        }
+        for _ in 0..3 {
+            rx.recv().unwrap();
+        }
+        let j4 = enter_job();
+        let fair = total.div_ceil(4).saturating_sub(1);
+        let shared = take_extra_permits(total);
+        assert!(shared.len() <= fair);
+        assert!(should_yield_worker(fair));
+        drop(shared);
+        drop(j4);
+
+        *done.0.lock().unwrap() = true;
+        done.1.notify_all();
+        for p in peers {
+            p.join().unwrap();
+        }
+
+        let solo_again = enter_job();
+        let expanded = take_extra_permits(total);
+        assert_eq!(expanded.len(), total - 1);
+        drop(expanded);
+        drop(solo_again);
     }
 }

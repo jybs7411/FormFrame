@@ -23,7 +23,7 @@ FormFrame에서 모델링 엔진 Forma v0.4.4를 바로 호출한다. 전체 명
 'prop = box(1, 1, 1)' | .\bin\formframe.exe forma eval --strict --json --out prop.glb -
 ~~~
 
-`eval`, `render`, `draw`는 기존 FormFrame 서버의 작업 큐와 동시 실행 한도를 사용한다. 네이티브 명령은 서버를 자동 시작하고 Forma의 표준 출력·오류·종료 코드를 전달한다. 기존 서버에 새 버전을 설치할 때는 작업이 끝난 뒤 서버를 재시작한다. JSON 작업 예시는 아래와 같다.
+`eval`, `render`, `draw`는 기존 FormFrame 서버의 작업 큐와 동시 실행 한도를 사용한다. `.forma` 스크립트는 `#include "path.forma"`와 `#include_once "path.forma"` 전처리를 지원하며, `--compact`(또는 JSON `"compact": true`)를 주면 모든 파츠가 정상(`WT=ok NM=0 B=0`)일 때 출력 로그를 1줄 요약으로 줄이고 오류·경고 시에만 전체 진단을 유지한다. 네이티브 명령은 서버를 자동 시작하고 Forma의 표준 출력·오류·종료 코드를 전달한다. 기존 서버에 새 버전을 설치할 때는 작업이 끝난 뒤 서버를 재시작한다. JSON 작업 예시는 아래와 같다.
 
 ~~~json
 {"op":"forma","args":["eval","--strict","--json","--out","prop.glb","-"],"stdin":"prop = box(1, 1, 1)"}
@@ -57,17 +57,17 @@ Forma의 기본 출력은 `assets/<id>.glb`다. OBJ는 `eval`, PNG는 `render`, 
 {"op":"shot","model":"hero.glb","clip":"Idle","frame":12,"output":"hero.png","width":1920,"height":1080,"quality":"high","background":{"top":[37,48,68],"bottom":[108,111,118]},"floor":true,"exposure":1.1,"fog":{"color":[105,113,128],"start":5,"end":12},"bloom":{"threshold":0.85,"intensity":0.35,"radius":6},"dof":{"aperture":2}}
 ```
 
-배경은 0–255 RGB, 상하 그라데이션, 또는 `{"image":"backdrop.png"}`를 받는다. 이미지 배경은 중앙을 기준으로 화면을 채운다. `shot`의 PNG와 PNG 시퀀스는 `background: "transparent"`로 RGBA를 출력한다. 안개 거리와 `focus_distance`는 카메라 공간의 모델 단위이며 초점 거리 생략 시 카메라 타깃에 맞춘다. 블룸 반경과 심도 흐림은 최종 출력 픽셀 기준이다. RGB 후처리는 다른 패스의 값에 영향을 주지 않는다.
+배경은 0–255 RGB, 상하 그라데이션(`horizon`, `horizon_y`, `clouds`, `stars`, `seed` 절차적 하늘 포함), 또는 `{"image":"backdrop.png"}`를 받는다. 이미지 배경은 중앙을 기준으로 화면을 채운다. `shot`의 PNG와 PNG 시퀀스는 `background: "transparent"`로 RGBA를 출력한다. 안개(`fog`)는 `start`/`end` 거리와 선택적 지수 `density`(0~8)를 지원하며 `focus_distance`와 함께 카메라 공간 모델 단위를 사용한다(초점 거리 생략 시 카메라 타깃에 맞춤). 블룸 반경·심도 흐림·색수차(`chromatic_aberration`, 0~5)·샤프닝(`sharpen`, 0~1)은 최종 출력 픽셀 기준이며 RGB 후처리는 다른 패스 값에 영향을 주지 않는다. `shot`/`start`/`compare`/`sheet` 모두 `look_preset`(`studio_pbr`, `cinematic_agx`, `night_interior`, `daylight_exterior`, `clay_turntable`, `preview_fast`)으로 기본 필름·조명 설정을 한 줄로 지정할 수 있다(개별 필드 명시 시 프리셋을 덮어씀).
 
 블룸은 톤매핑 전에 선형 HDR 픽셀을 여러 해상도에서 퍼뜨린다. 예를 들어 `threshold: 2`는 선형 RGB의 최대 채널이 2를 넘는 부분만 선택한다. `tonemap_mode`는 기본 `aces`와 Blender AgX의 대비와 하이라이트 탈채도를 근사하는 `agx`를 지원한다. 톤매핑 후 `exposure`와 `color_balance`의 채널별 `lift`, `gamma`, `gain`을 적용한다. 세 벡터의 중립값은 모두 `[1,1,1]`이다. `vignette`는 0~1 강도 또는 `{strength,radius,softness}` 객체다. `grain`은 `{strength,size}`로 설정하며 같은 프레임 번호와 좌표에서 같은 패턴을 만든다.
 
-#### 실내 조명과 표면
+#### 실내 조명·그림자·표면·반사
 
-`shot.point_lights`와 `spot_lights`의 위치와 `range`는 모델의 월드 단위다. `color`는 음수가 아닌 선형 RGB이고 `intensity`는 거리 제곱에 따라 감쇠하는 광원의 세기다. `range`에서 기여량이 0이 된다. 스폿의 `dir`은 빛이 나가는 방향이며 월드 좌표 `target`으로도 지정할 수 있다. `inner_deg`와 `outer_deg`는 중심축에서 잰 반각이다. 광원은 근처 표면의 확산광과 반사광에 기여한다. 국소 광원 자체의 차폐 그림자는 계산하지 않는다.
+`shot.point_lights`와 `spot_lights`의 위치와 `range`는 모델의 월드 단위다. `cast_shadows: true`와 `shadow_size`(64~1024)를 주면 스포트 원근 그림자 또는 포인트 6면 큐브맵 그림자를 계산하고, `scatter`(0.0~2.0)로 로컬 광원 볼류메트릭 대기 산란을 더할 수 있다. 선형 `tube` 광원(`length`, `axis`)도 지원한다.
 
 `attach_actor`는 0부터 시작하며 최상위 `model`이 있으면 그 모델이 0번이다. `attach_bone`만 주면 0번 배우를 사용한다. 부착한 광원의 `pos + offset`과 `dir`은 배우 또는 본의 로컬 좌표다. `light_keys` 안의 광원 배열은 같은 종류의 기본 광원을 `id`로 찾고, ID가 없으면 배열 순서로 찾는다. `pos`, `color`, `intensity`, `range`와 방향 기반 스폿의 `dir`을 보간한다. `light_track_out`은 부착과 보간을 적용한 위치와 방향을 저장한다.
 
-`material_overrides`는 재질·노드·메시 이름의 대소문자를 무시하고 부분 문자열 또는 `*`, `?` 패턴으로 찾는다. 겹치는 규칙은 배열 순서대로 지정한 속성을 덮어쓴다. `standard`, `wood_plank`, `plaster`, `fabric`, `glass`, `mirror`를 사용할 수 있다. `color`, `roughness`, `metallic`, HDR `emissive`, `bump_strength`, `bump_scale`, `sheen`을 개별 조정한다. 표면 무늬는 월드 좌표에서 계산하므로 UV가 없어도 된다. 매끈한 표면은 배경과 조명으로 만든 환경 맵을 거칠기에 따라 샘플링한다. 거울이나 유리에 주변 메시의 모습이 그대로 비치지는 않는다.
+`material_overrides`는 재질·노드·메시 이름의 대소문자를 무시하고 부분 문자열 또는 `*`, `?` 패턴으로 찾는다. `wood_plank`, `plaster`, `fabric`, `glass`, `mirror`, `concrete`, `wet_concrete`, `weathered_wall`, `brushed_metal`, `painted_metal`, `building_facade` 셰이더와 함께 12종 `preset`(`concrete_dry`, `concrete_wet`, `weathered_plaster`, `plaster_clean`, `brushed_steel`, `painted_steel`, `warm_wood`, `dark_wood`, `clear_glass`, `frosted_glass`, `mirror`, `matte_fabric`) 및 `look_preset`(`studio_pbr`, `cinematic_agx`, `night_interior`, `daylight_exterior`, `clay_turntable`, `preview_fast`) 단축 설정을 지원해 입력 JSON을 크게 줄일 수 있으며(개별 필드로 덮어쓰기 가능, 렌더 오버헤드 0%), `ssr`·`ssgi`·`ao_strength`를 함께 쓸 수 있다. 모든 불투명 지오메트리는 16행 수평 스트립 Visibility Buffer와 병렬 그림자 맵 빌더로 CPU 멀티코어를 탄력 분배(단독 작업 시 전체 코어, `K`개 동시 작업 시 공정 분배)해 결정론적으로 렌더링한다.
 
 ```json
 {"op":"shot","model":"robot_vacuum.glb","frame":0,"output":"led.png","quality":"high","tonemap_mode":"agx","bloom":{"threshold":1.4,"radius":8,"intensity":0.3},"point_lights":[{"id":"led","attach_actor":0,"offset":[0.1,0.08,0.06],"color":[0.03,1,0.05],"intensity":0.04,"range":0.7}],"material_overrides":[{"match":"vacuum_led","emissive":[0.2,8,0.3]},{"match":"chassis","roughness":0.22,"metallic":0.45}]}

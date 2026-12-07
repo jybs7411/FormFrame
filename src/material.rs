@@ -234,7 +234,7 @@ pub struct Surface {
     pub ao: f64,
     pub emission: [f64; 3],
     pub n: V,
-    dielectric: f64,
+    pub dielectric: f64,
     sheen: f64,
 }
 impl Surface {
@@ -260,6 +260,7 @@ impl Surface {
         style: Style,
         lights: Option<Lights>,
         local: &[LocalLight],
+        local_shadows: &[Option<crate::shadow::LocalShadow>],
         environment: &Environment,
     ) -> [f32; 3] {
         let nv = n.dot(eye).clamp(0.001, 1.);
@@ -290,29 +291,39 @@ impl Surface {
             .base
             .map(|base| self.dielectric + (base - self.dielectric) * self.metal);
         let grazing = (1. - nv).powi(5);
+        let rough_a = self.rough.max(0.08).powi(2);
         let mut local_rgb = [0.; 3];
-        for light in local {
-            let Some((l, radiance)) = light.incident(p) else {
+        for (li, light) in local.iter().enumerate() {
+            let Some((l, l_spec, radiance, spec_norm)) =
+                light.incident_surface(p, reflection, rough_a)
+            else {
                 continue;
             };
             let nl = n.dot(l);
             if nl <= 0. {
                 continue;
             }
-            let h = (eye + l).unit();
+            let vis = local_shadows
+                .get(li)
+                .and_then(|s| s.as_ref())
+                .map_or(1., |s| s.visibility(p, n));
+            if vis <= 0. {
+                continue;
+            }
+            let h = (eye + l_spec).unit();
             let nh = n.dot(h).max(0.);
-            let spec = a2
+            let nl_spec = n.dot(l_spec).max(0.01);
+            let spec = spec_norm * a2
                 / ((1. - nh * nh + nh * nh * a2).max(1e-8).powi(2)
                     * 4.
-                    * (nv + nl - nv * nl).max(0.03));
+                    * (nv + nl_spec - nv * nl_spec).max(0.03));
             let fh = (1. - eye.dot(h).clamp(0., 1.)).powi(5);
             for i in 0..3 {
                 let f = f0[i] + (1. - f0[i]) * fh;
-                local_rgb[i] += radiance.a()[i]
-                    * nl
-                    * (self.base[i] * (1. - self.metal) * (1. - f)
-                        + f * spec
-                        + self.sheen * grazing);
+                local_rgb[i] += vis
+                    * radiance.a()[i]
+                    * (nl * (self.base[i] * (1. - self.metal) * (1. - f) + self.sheen * grazing)
+                        + nl_spec * f * spec);
             }
         }
         std::array::from_fn(|i| {

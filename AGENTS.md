@@ -1,6 +1,6 @@
 # FormFrame — AI Agent Quickstart & Operations Guide
 
-> **FormFrame** (`.\bin\formframe.exe`, `4.65 MiB`, 33개 명령)은 AI 에이전트가 무거운 Blender 대신 쓰는 **순수 Rust(외부 크레이트 0) · GPU 0% 헤드리스 3D 통합 CLI**다. 프로시저럴 모델링(**Forma v0.4.4** 내장, `tools/forma/forma.exe`), 리토폴로지·맵 베이크, 멀티뷰·실루엣 모션 캡처(`from_video`), 120Hz 2차 물리, 로컬 조명·절차적 재질·AgX/ACES CPU 렌더, **범용 게임 VFX(`vfx_trails`·`vfx_particles`·`hitstops`)**, **멀티샷 컷신 편집(`edit`)**, 오디오 비트 검출, 다중 파이프·병렬 배치를 단일 JSON 인터페이스로 제공한다.
+> **FormFrame** (`.\bin\formframe.exe`, `5.17 MiB`, 33개 명령)은 AI 에이전트가 무거운 Blender 대신 쓰는 **순수 Rust(외부 크레이트 0) · GPU 0% 헤드리스 3D 통합 CLI**다. 프로시저럴 모델링(**Forma v0.4.4** 내장, `tools/forma/forma.exe`), 리토폴로지·맵 베이크, 멀티뷰·실루엣 모션 캡처(`from_video`), 120Hz 2차 물리, 로컬 조명·절차적 재질·AgX/ACES CPU 렌더, **범용 게임 VFX(`vfx_trails`·`vfx_particles`·`hitstops`)**, **멀티샷 컷신 편집(`edit`)**, 오디오 비트 검출, 다중 파이프·병렬 배치를 단일 JSON 인터페이스로 제공한다.
 
 ---
 
@@ -61,14 +61,14 @@ Set-Location <FORMFRAME_DIR>
 
 - **동시성 확장 한도**: 동시 파이프 연결 `(threads×4).clamp(255, 512)`개, 동시 배치 슬롯 `(max(threads, renders)×2).clamp(8, 512)`개, 비동기 작업 레코드 `(workers×32).clamp(1024, 4096)`개.
 - **데몬 전달**: `--auto-start`는 `--threads`/`--renders`/`--mem-mb`/`--cpu-pct`/`--pin`/`--pipe` 설정을 새 데몬에 그대로 전달한다.
-- **비차단 처리**: 렌더 중에도 조회(`inspect`/`job-*`)·드라이런·비동기 제출을 즉시 처리한다. 배치 `max_parallel`(`1..=256`, 기본 `min(threads, 256)`)은 독립 액션 동시 수를 제한하며 남은 유휴 스레드로 액션 내부 DAG 스텝을 동적 확장한다.
+- **비차단 처리 · 탄력적 멀티코어 분배**: 렌더 중에도 조회(`inspect`/`job-*`)·드라이런·비동기 제출을 즉시 처리한다. 단일 작업(1샷/1스텝)은 사용 가능한 모든 CPU 코어로 자동 확장되어 수평 스트립 Visibility Buffer 래스터·그림자 맵을 병렬 계산하고, `K`개 동시 작업(`serve`/`batch`/멀티프레임)이 실행되면 작업당 공정 코어 수(`total / K`)로 동적 축소·양보(`should_yield_worker`)하여 과구독 없이 전체 코어를 100% 활용한다. 배치 `max_parallel`(`1..=256`, 기본 `min(threads, 256)`)은 독립 액션 동시 수를 제한하며 남은 유휴 스레드로 액션 내부 DAG 스텝을 동적 확장한다.
 
 ### AI 토큰 · 시간 · 하드웨어 절감 5대 철칙
-1. **`inspect`는 항상 `"compact": true` 먼저**: 노드 수백 개를 덤프하지 않고 바운딩박스·신장·정면·핵심 역할 본·메시·클립만 15줄 내외로 받는다.
-2. **2단계 이상은 무조건 `op: "batch"`로 한 번에**: `@step_id`(산출물 파일), `@step_id.cameras`, `@step_id.camera_track`, `@step_id.light_track`, `@step_id.result.<field>` 참조로 중간 데이터를 컨텍스트에 올리지 않고 SHA-256 캐시를 재사용한다.
-3. **이미지 비전보다 JSON 진단 먼저**: `score`의 `suggested_patches`·`detail.worst_frames`와 `trails`의 `parts`·`worst_windows`·`timing_delta_ms`로 1차 수정을 끝내고, 최종 검수에만 PNG/MP4를 본다.
-4. **렌더 품질 단계적 사용**: 빠른 반복·검수에는 `quality: "fast"`, 재질·조명·블룸 확인에는 `"balanced"`, 최종 컷에는 `"high"`를 사용한다. 실측 시간은 응답의 `metrics.wall_s`에서 확인한다.
-5. **출력 파일 덮어쓰기 불가(원자적 보호)**: 기존 파일이 있으면 실패한다. 단독 명령은 새 출력 경로, `batch`는 새 `version` 문자열을 지정한다.
+1. **`inspect`는 항상 `"compact": true` 먼저, `forma`는 `--compact`(`"compact": true`) & `#include` 먼저**: `inspect`는 15줄 요약으로 받고, `forma` 다중 파츠 씬은 `"compact": true`(CLI `--compact`/`--summary`)로 정상 시 1줄 요약(오류·비다면체 발생 시 자동 전체 출력)으로 토큰을 95%+ 절감한다. 반복 모듈은 `.forma` 내 `#include "path.forma"` / `#include_once "path.forma"`로 재사용한다.
+2. **렌더 옵션은 `look_preset` · `material_overrides[].preset`으로 압축**: `shot`/`start`/`compare`/`sheet`에서 `look_preset`(`studio_pbr`/`cinematic_agx`/`night_interior`/`daylight_exterior`/`clay_turntable`/`preview_fast`)과 `material_overrides[].preset`(`concrete_wet`/`weathered_plaster`/`brushed_steel` 등 12종)을 쓰면 JSON 입력 토큰을 크게 줄이면서도 개별 필드로 언제든 덮어쓸 수 있다(렌더 루프 오버헤드 0%).
+3. **2단계 이상은 무조건 `op: "batch"`로 한 번에**: `@step_id`(산출물 파일), `@step_id.cameras`, `@step_id.camera_track`, `@step_id.light_track`, `@step_id.result.<field>` 참조로 중간 데이터를 컨텍스트에 올리지 않고 SHA-256 캐시를 재사용한다.
+4. **이미지 비전보다 JSON 진단 먼저**: `score`의 `suggested_patches`·`detail.worst_frames`와 `trails`의 `parts`·`worst_windows`·`timing_delta_ms`로 1차 수정을 끝내고, 최종 검수에만 PNG/MP4를 본다.
+5. **렌더 품질 단계적 사용 & 원자적 보호**: 빠른 반복·검수에는 `look_preset: "preview_fast"`(`quality: "fast"`), 최종 컷에는 `"high"`를 사용한다. 기존 출력 파일이 있으면 덮어쓰지 않고 실패한다.
 
 ---
 
@@ -77,7 +77,7 @@ Set-Location <FORMFRAME_DIR>
 ### A. 모델링 · 지오메트리 · 에셋 조립 (4개)
 | `op` | 역할 | 핵심 옵션 |
 |---|---|---|
-| `forma` | 프로시저럴 3D 모델링·불리언·스윕·`subsurf`·`remesh`·`unwrap` (`batch` 1급 지원) | `args`, `stdin`, `cwd`, `out_format` (`glb`/`png`/`svg`/`obj`) |
+| `forma` | 프로시저럴 3D 모델링·불리언·스윕·`subsurf`·`remesh`·`unwrap` (`batch` 1급 지원, `#include`·`#include_once` 전처리) | `args`, `stdin`, `cwd`, `compact` (`--compact`), `out_format` (`glb`/`png`/`svg`/`obj`) |
 | `retopo` | 게임/모션용 리토폴로지 (`skin_aware` 관절 보호 QEM / `voxel` Forma 리메시 / 선택 `instant_meshes`) | `mode`, `target_faces`, `ratio`, `joint_protect`, `smooth_iters`, `voxel_size`, `unwrap_uv`, `preserve_skin`, `tool_path` |
 | `bake-maps` | 하이폴 → 로우폴 UV 텍스처 베이크 후 GLB 자동 임베드 (`base_color`, `normal`, `ao`, 멀티스레드 병렬) | `high`, `low`, `maps`, `size`, `cage_distance`, `ao_samples`, `pad_px`, `export_pngs` |
 | `assemble` | 무기·소품 본 소켓 부착(`rigid`), 의상 스킨 복사(`weight_transfer`), 기존 파츠 숨김 | `attach` (`model`, `parent_bone`, `offset`, `rot_deg`, `scale`, `mode`, `source_mesh`), `hide_meshes` |
@@ -101,11 +101,11 @@ Set-Location <FORMFRAME_DIR>
 ### C. 영상 제작 · 고화질 CPU 렌더 · 범용 VFX · 컷신 편집 · 시각 검수 (8개)
 | `op` | 역할 | 핵심 옵션 |
 |---|---|---|
-| `start` | AI 영상 생성기(I2V)용 정사영 3면(`side`/`q45`/`front`) 이미지 + `cameras.json` 생성 | `cameras`, `width`, `size`, `appearance`, `lighting`, `quality`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `contact_shadows` |
-| `shot` | 원근/**정사영(`ortho`)** + 멀티 액터 **`beats`** + **120Hz 2차 물리(`spring_chains`/`cloth_sway`/`wind`)** + **로컬 HDR 광원(`point_lights`/`spot_lights`)** + **절차적 재질(`material_overrides`)** + **AgX/ACES 색보정** + **범용 VFX(`vfx_trails`/`vfx_particles`/`hitstops`)** + **자막(`chapters`)** + **6종 AOV** + **Unity 트랙 추출** | `actors` 또는 최상위(`beats`, `spring_chains`, `cloth_sway`, `wind`), `camera`/`camera_keys` (`projection`, `ortho_scale`, `yaw_deg`, `pitch_deg`, `distance`, `curve: "step"`), `follow_actor`, `follow_bone`, `follow_damping_s`, `shake`, `point_lights`, `spot_lights`, `light_keys`, `material_overrides`, `vfx_trails`, `vfx_particles`, `hitstops`, `chapters`, `camera_out`, `light_track_out`, `track_space` (`gltf`/`unity`), `passes`, `format` (`mp4`/`png_seq`), `quality`, `shadows`, `contact_shadows`, `ssao`, `ssaa`, `tonemap_mode` (`aces`/`agx`), `color_balance`, `vignette`, `grain`, `floor`, `background`, `bloom`, `dof` (`focus_actor`/`focus_bone`), `fog`, `audio`, `audio_offset_s`, `codec` (`h264`: `libx264`→`h264_mf`→`mpeg4`) |
+| `start` | AI 영상 생성기(I2V)용 정사영 3면(`side`/`q45`/`front`) 이미지 + `cameras.json` 생성 | `cameras`, `width`, `size`, `appearance`, `look_preset`, `lighting`, `quality`, `ssr`, `ssgi`, `ao_strength`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `chromatic_aberration`, `sharpen`, `contact_shadows` |
+| `shot` | 원근/**정사영(`ortho`)** + 멀티 액터 **`beats`** + **120Hz 2차 물리(`spring_chains`/`cloth_sway`/`wind`)** + **로컬 HDR 광원(`point_lights`/`spot_lights`, 그림자·산란·튜브 라이트)** + **12종 절차적 재질 & 프리셋(`material_overrides`)** + **SSR·SSGI·절차적 하늘·지수 안개·AgX/ACES** + **`look_preset`** + **범용 VFX** + **자막** + **6종 AOV** + **Unity 트랙 추출** | `look_preset`, `actors` 또는 최상위(`beats`, `spring_chains`, `cloth_sway`, `wind`), `camera`/`camera_keys` (`projection`, `ortho_scale`, `yaw_deg`, `pitch_deg`, `distance`, `curve: "step"`), `follow_actor`, `follow_bone`, `follow_damping_s`, `shake`, `point_lights`, `spot_lights` (`cast_shadows`, `shadow_size`, `scatter`, `axis`, `length`), `light_keys`, `material_overrides` (`preset`, `shader`, `wear`, `wetness`, `dado_height`, `secondary_color`), `vfx_trails`, `vfx_particles`, `hitstops`, `chapters`, `camera_out`, `light_track_out`, `track_space` (`gltf`/`unity`), `passes`, `format` (`mp4`/`png_seq`), `quality`, `shadows`, `contact_shadows`, `ssao`, `ao_strength`, `ssr`, `ssgi`, `ssaa`, `tonemap_mode` (`aces`/`agx`), `color_balance`, `vignette`, `grain`, `chromatic_aberration`, `sharpen`, `floor`, `floor_y`, `background` (`horizon`, `clouds`, `stars`), `bloom`, `dof` (`focus_actor`/`focus_bone`), `fog` (`density`), `audio`, `audio_offset_s`, `codec` (`h264`: `libx264`→`h264_mf`→`mpeg4`) |
 | `edit` | **멀티샷 컷신 편집기**: 여러 MP4 샷을 `xfade` 전환 효과로 연결 + 다중 BGM/SFX 오디오 트랙 믹싱 | `clips` (`video`, `trim`, `fade_in_s`, `fade_out_s`, `transition: {type, duration_s}`), `audio_tracks` (`audio`, `start_s`, `trim`, `volume`, `fade_in_s`, `fade_out_s`, `loop`), `width`, `height`, `fps`, `codec` |
-| `compare` | 다중 클립/원본 영상 비교 MP4 + **3D 직접 재투영 오버레이** + **실루엣 차분 히트맵(초록=일치/빨강=부족/파랑=돌출)** | `clips` (`overlay: {video, cameras, panel, alpha, skeleton, diff_silhouette, bg_color, bg_mode, bg_threshold, shadow_suppress, shadow_chroma}`), `appearance`, `lighting`, `quality`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `contact_shadows`, `codec` |
-| `sheet` | 6fps + 구간별 키포즈 접촉 시트 PNG | `view`, `phases`, `columns`, `appearance`, `quality`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `contact_shadows` |
+| `compare` | 다중 클립/원본 영상 비교 MP4 + **3D 직접 재투영 오버레이** + **실루엣 차분 히트맵(초록=일치/빨강=부족/파랑=돌출)** | `clips` (`overlay: {video, cameras, panel, alpha, skeleton, diff_silhouette, bg_color, bg_mode, bg_threshold, shadow_suppress, shadow_chroma}`), `appearance`, `look_preset`, `lighting`, `quality`, `ssr`, `ssgi`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `chromatic_aberration`, `sharpen`, `contact_shadows`, `codec` |
+| `sheet` | 6fps + 구간별 키포즈 접촉 시트 PNG | `view`, `phases`, `columns`, `appearance`, `look_preset`, `quality`, `ssr`, `ssgi`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `contact_shadows` |
 | `trails` | 장노출 궤적 + **부위별 정확도(`parts`)·최대 오차 시각·타이밍 오차(ms)·오차 구간(`worst_windows`)·오차 히트맵/시간 눈금/HUD** | `markers`, `groups`, `bone_groups`, `tracks`, `views2d`, `cameras`, `source_frames`, `color_mode` (`time`/`error`), `time_ticks`, `hud`, `timeline` |
 | `reference` | 원본 영상 대표 프레임 추출 및 PTS 기록 | `video`, `frames`, `columns`, `size` |
 | `overlay` | 2D 관절 검출 상태 오버레이 시트 PNG | `video`, `views2d`, `edges`, `source_size`, `frames`, `columns`, `size`, `detection_pass`, `min_confidence` |
@@ -619,13 +619,15 @@ Set-Location <FORMFRAME_DIR>
 
 ## 4. 핵심 파라미터 치트시트
 
-### 4.1 CPU 렌더 · 로컬 HDR 조명 · 필름 색보정
-- **`quality` 프리셋 (`shot`, `start`, `compare`, `sheet`)**:
+### 4.1 CPU 렌더 · 로컬 HDR 조명 · 필름 색보정 · 탄력적 병렬 래스터
+- **`quality` & `look_preset` (`shot`, `start`, `compare`, `sheet`)**:
   - `"fast"`: SSAA 1×, 그림자/SSAO 꺼짐 (가장 빠름, 기본 검수용).
   - `"balanced"`: 카메라 영역 맞춤 512² 방향광 그림자 + Poisson PCF, 선형 HDR PBR, 환경 반사, ACES/AgX 톤매핑, 블룸 지원.
   - `"high"`: 2×2 SSAA, 1024² 방향광 그림자, SSAO, 화면 공간 `contact_shadows`, 다중 해상도 HDR 블룸.
-- **실내 LED · 로컬 광원**: `material_overrides[].emissive`로 발광체 밝기를 지정하고 `point_lights`/`spot_lights`로 주변 물체를 비춘다(이동 광원은 `attach_actor`/`attach_bone`/`offset` 부착). `light_keys`는 ID 또는 배열 인덱스로 보간하며 `light_track_out`에 월드 좌표를 출력한다.
-- **절차적 재질 & 색보정**: `material_overrides[].match`는 재질·노드·메시 이름을 대소문자 무시 부분문자열/`*`/`?`로 매칭한다. UV 없는 면에도 월드 좌표 기반으로 `standard`/`wood_plank`/`plaster`/`fabric`/`glass`/`mirror`를 적용할 수 있다. `tonemap_mode: "agx"`, `color_balance`(`lift`/`gamma`/`gain`, 중립 `[1,1,1]`), `vignette`, `grain`은 RGB 패스에 적용된다. HDR 발광만 퍼뜨리려면 `bloom.threshold > 1.0`.
+  - **`look_preset`**: `studio_pbr`, `cinematic_agx`, `night_interior`, `daylight_exterior`, `clay_turntable`, `preview_fast` 중 선택하면 품질/조명/SSAO/SSR/SSGI/톤매핑/블룸/비네팅/그레인 기본값을 자동 확장하며(렌더 오버헤드 0%), 명시한 필드로 언제든 덮어쓸 수 있다.
+- **실내 LED · 로컬 광원 · 반사 · 간접광 · 하늘/안개**: `material_overrides[].emissive`로 발광체 밝기를 지정하고 `point_lights`/`spot_lights`로 주변 물체를 비춘다(이동 광원은 `attach_actor`/`attach_bone`/`offset` 부착, `cast_shadows`/`shadow_size`로 큐브맵·원근 그림자, `scatter`로 볼류메트릭 대기 산란, `axis`/`length`로 선형 튜브 라이트 지원). `light_keys`는 ID 또는 배열 인덱스로 보간하며 `light_track_out`에 월드 좌표를 출력한다. `ssr`(0~1), `ssgi`(0~2), `ao_strength`(0~3)로 반사·1차 간접광·차폐 강도를 조절하고, `background` 객체에 `horizon`/`horizon_y`/`clouds`/`stars`/`seed`로 절차적 하늘을, `fog.density`(0~8)로 지수 안개를 적용할 수 있다.
+- **12종 절차적 재질 & 색보정**: `material_overrides[].match`는 재질·노드·메시 이름을 대소문자 무시 부분문자열/`*`/`?`로 매칭한다. UV 없는 면에도 월드 좌표 기반으로 `standard`/`wood_plank`/`plaster`/`fabric`/`glass`/`mirror`/`concrete`/`wet_concrete`/`weathered_wall`/`brushed_metal`/`painted_metal`/`building_facade`(`wear`/`wetness`/`dado_height`/`secondary_color`)를 적용할 수 있으며, 12종 단축 `preset`(`concrete_dry`, `concrete_wet`, `weathered_plaster`, `plaster_clean`, `brushed_steel`, `painted_steel`, `warm_wood`, `dark_wood`, `clear_glass`, `frosted_glass`, `mirror`, `matte_fabric`)을 지원한다. `tonemap_mode: "agx"`/`"aces"`, `color_balance`(`lift`/`gamma`/`gain`, 중립 `[1,1,1]`), `vignette`, `grain`, `chromatic_aberration`(0~5), `sharpen`(0~1)은 RGB 패스에 적용된다. HDR 발광만 퍼뜨리려면 `bloom.threshold > 1.0`.
+- **리소스 · 캐시 제어**: 기본 CPU 상한 `80%`(`--cpu-pct 100`으로 해제)로 데스크톱 응답성을 유지하고, `FORMFRAME_CACHE_TTL_S`(기본 300초) 동안 미사용된 상주 모델 캐시를 자동 해제해 워킹셋 RAM을 반환한다.
 - **`lighting` / `shading` / 단면**: `lighting`=`"legacy"`|`"studio"`|`"dramatic"`|`"toon"`, `shading`=`"flat"`|`"smooth"`|`"toon"`. glTF에서 `doubleSided` 생략 시 단면이므로 실내 벽·외곽선 메시의 감김 방향은 `passes: ["rgb","mask"]`로 확인한다.
 - **카메라 & 심도**: `camera_keys[].curve: "step"`으로 컷 전환(하드 컷). `dof`에 `focus_actor`·`focus_bone`을 주면 해당 본의 카메라 거리에 매 프레임 자동 초점.
 

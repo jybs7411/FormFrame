@@ -147,6 +147,378 @@ impl Shadow {
     }
 }
 
+/// Perspective depth shadow map for local spot and cubemap point lights.
+#[derive(Clone)]
+pub struct PerspectiveShadow {
+    origin: V,
+    right: V,
+    up: V,
+    forward: V,
+    focal: f64,
+    half: f64,
+    near: f64,
+    range: f64,
+    size: usize,
+    depth: Vec<f32>,
+    texel_at_unit: f64,
+}
+
+impl PerspectiveShadow {
+    pub fn new(size: usize, origin: V, dir: V, tan_half_fov: f64, range: f64) -> Self {
+        let size = size.max(32);
+        let forward = dir.unit();
+        let ref_up = if forward.1.abs() > 0.99 {
+            V(1., 0., 0.)
+        } else {
+            V::Y
+        };
+        let right = ref_up.cross(forward).unit();
+        let up = forward.cross(right);
+        let half = size as f64 * 0.5;
+        let focal = half / tan_half_fov.max(0.05);
+        Self {
+            origin,
+            right,
+            up,
+            forward,
+            focal,
+            half,
+            near: (range * 0.015).clamp(0.03, 0.12),
+            range,
+            size,
+            depth: vec![0.0_f32; size * size],
+            texel_at_unit: 1. / focal,
+        }
+    }
+
+    fn to_local(&self, p: V) -> [f64; 3] {
+        let q = p - self.origin;
+        [q.dot(self.right), q.dot(self.up), q.dot(self.forward)]
+    }
+
+    pub fn caster(
+        &mut self,
+        verts: &[V],
+        tris: &[[usize; 3]],
+        paint: Option<&Materials>,
+        mid: usize,
+    ) {
+        if verts.is_empty() || tris.is_empty() {
+            return;
+        }
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for p in verts {
+            let a = p.a();
+            for k in 0..3 {
+                lo[k] = lo[k].min(a[k]);
+                hi[k] = hi[k].max(a[k]);
+            }
+        }
+        let o = self.origin.a();
+        let mut d2 = 0.0_f64;
+        for k in 0..3 {
+            let c = o[k].clamp(lo[k], hi[k]) - o[k];
+            d2 += c * c;
+        }
+        if d2 > (self.range + 0.05) * (self.range + 0.05) {
+            return;
+        }
+        let locals: Vec<[f64; 3]> = verts.iter().map(|&p| self.to_local(p)).collect();
+        let mask = paint.filter(|m| m.alpha_test(mid));
+        let near = self.near;
+        let size_f = self.size as f64;
+        for &tri in tris {
+            let l0 = locals[tri[0]];
+            let l1 = locals[tri[1]];
+            let l2 = locals[tri[2]];
+            if l0[2] <= near && l1[2] <= near && l2[2] <= near {
+                continue;
+            }
+            // Clip against the near plane z = near so close interior walls do not vanish.
+            let in_verts = [(l0, 0.0_f64, 0.0_f64), (l1, 1., 0.), (l2, 0., 1.)];
+            let mut poly = [([0.0_f64; 3], 0.0_f64, 0.0_f64); 4];
+            let mut poly_len = 0usize;
+            for i in 0..3 {
+                let (a, au, av) = in_verts[i];
+                let (b, bu, bv) = in_verts[(i + 1) % 3];
+                let a_in = a[2] >= near;
+                let b_in = b[2] >= near;
+                if a_in {
+                    poly[poly_len] = (a, au, av);
+                    poly_len += 1;
+                }
+                if a_in != b_in {
+                    let t = (near - a[2]) / (b[2] - a[2]);
+                    poly[poly_len] = (
+                        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, near],
+                        au + (bu - au) * t,
+                        av + (bv - av) * t,
+                    );
+                    poly_len += 1;
+                }
+            }
+            if poly_len < 3 {
+                continue;
+            }
+            let mut proj = [(0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64); 4];
+            for k in 0..poly_len {
+                let (p, u, v) = poly[k];
+                let inv_z = 1. / p[2];
+                proj[k] = (
+                    self.half + p[0] * inv_z * self.focal,
+                    self.half + p[1] * inv_z * self.focal,
+                    inv_z,
+                    u * inv_z,
+                    v * inv_z,
+                );
+            }
+            for k in 1..poly_len - 1 {
+                let [a, b, c] = [proj[0], proj[k], proj[k + 1]];
+                let min_x = a.0.min(b.0).min(c.0);
+                let max_x = a.0.max(b.0).max(c.0);
+                let min_y = a.1.min(b.1).min(c.1);
+                let max_y = a.1.max(b.1).max(c.1);
+                if max_x < 0. || min_x >= size_f || max_y < 0. || min_y >= size_f {
+                    continue;
+                }
+                let ex = b.0 - a.0;
+                let ey = b.1 - a.1;
+                let fx = c.0 - a.0;
+                let fy = c.1 - a.1;
+                let det = ex * fy - ey * fx;
+                if det.abs() < 1e-9 {
+                    continue;
+                }
+                let dz_e = b.2 - a.2;
+                let dz_f = c.2 - a.2;
+                let dinv_dx = (fy * dz_e - ey * dz_f) / det;
+                let dinv_dy = (ex * dz_f - fx * dz_e) / det;
+                let du_e = b.3 - a.3;
+                let du_f = c.3 - a.3;
+                let du_dx = (fy * du_e - ey * du_f) / det;
+                let du_dy = (ex * du_f - fx * du_e) / det;
+                let dv_e = b.4 - a.4;
+                let dv_f = c.4 - a.4;
+                let dv_dx = (fy * dv_e - ey * dv_f) / det;
+                let dv_dy = (ex * dv_f - fx * dv_e) / det;
+                for y in min_y.floor().max(0.) as usize..max_y.ceil().min(size_f) as usize {
+                    let cy = y as f64 + 0.5;
+                    let mut left = f64::INFINITY;
+                    let mut right = f64::NEG_INFINITY;
+                    for (u, v) in [(a, b), (b, c), (c, a)] {
+                        if (u.1 > cy) != (v.1 > cy) {
+                            let x = u.0 + (cy - u.1) * (v.0 - u.0) / (v.1 - u.1);
+                            left = left.min(x);
+                            right = right.max(x);
+                        }
+                    }
+                    let start = (left - 0.5).ceil().max(0.) as usize;
+                    let end = (right + 0.5).floor().min(size_f) as usize;
+                    if start >= end {
+                        continue;
+                    }
+                    let dy = cy - a.1;
+                    let dx = start as f64 + 0.5 - a.0;
+                    let inv0 = a.2 + dx * dinv_dx + dy * dinv_dy;
+                    let row = &mut self.depth[y * self.size + start..y * self.size + end];
+                    if let Some(m) = mask {
+                        let u0 = a.3 + dx * du_dx + dy * du_dy;
+                        let v0 = a.4 + dx * dv_dx + dy * dv_dy;
+                        for (i, depth) in row.iter_mut().enumerate() {
+                            let fi = i as f64;
+                            let inv_z = inv0 + fi * dinv_dx;
+                            if inv_z > 0. {
+                                let w = 1. / inv_z;
+                                let u = (u0 + fi * du_dx) * w;
+                                let v = (v0 + fi * dv_dx) * w;
+                                if m.opaque(mid, tri, u, v) {
+                                    *depth = depth.max(inv_z as f32);
+                                }
+                            }
+                        }
+                    } else {
+                        for (i, depth) in row.iter_mut().enumerate() {
+                            let inv_z = inv0 + i as f64 * dinv_dx;
+                            if inv_z > 0. {
+                                *depth = depth.max(inv_z as f32);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn visibility(&self, p: V, n: V) -> f64 {
+        let to_light = self.origin - p;
+        let light_dir = to_light.unit();
+        let n_use = if n.dot(light_dir) < 0. { -n } else { n };
+        let cosine = n_use.dot(light_dir).clamp(0., 1.);
+        let q0 = self.to_local(p);
+        if q0[2] <= self.near {
+            return 1.;
+        }
+        let slope = (1. - cosine * cosine).max(0.).sqrt();
+        let world_texel = q0[2] * self.texel_at_unit;
+        let p_bias = p + n_use * (world_texel * 0.75 * slope);
+        let q = self.to_local(p_bias);
+        if q[2] <= self.near {
+            return 1.;
+        }
+        let inv_z = 1. / q[2];
+        let sx = self.half + q[0] * inv_z * self.focal;
+        let sy = self.half + q[1] * inv_z * self.focal;
+        let ix = sx.floor() as isize;
+        let iy = sy.floor() as isize;
+        if ix < 2 || iy < 2 || ix >= self.size as isize - 2 || iy >= self.size as isize - 2 {
+            return 1.;
+        }
+        let p_rel = p_bias - self.origin;
+        let ndp = n_use.dot(p_rel);
+        let bias = (world_texel * 0.9).max(0.012);
+        let taps = [
+            (0., 0.),
+            (-0.64, -0.43),
+            (0.45, -0.89),
+            (-0.31, 0.56),
+            (0.91, 0.22),
+            (-1.33, 0.42),
+            (0.22, 1.42),
+            (1.25, -0.8),
+            (-0.53, -1.41),
+        ];
+        let mut lit = 0;
+        for (dx, dy) in taps {
+            let tx = (sx + dx) as usize;
+            let ty = (sy + dy) as usize;
+            let stored = self.depth[ty * self.size + tx] as f64;
+            if stored <= 0. {
+                lit += 1;
+                continue;
+            }
+            let ru = (tx as f64 + 0.5 - self.half) * self.texel_at_unit;
+            let rv = (ty as f64 + 0.5 - self.half) * self.texel_at_unit;
+            let ray = self.forward + self.right * ru + self.up * rv;
+            let denom = n_use.dot(ray);
+            let expected_z = if denom.abs() > 0.15 {
+                (ndp / denom).clamp(q[2] * 0.7, q[2] * 1.35)
+            } else {
+                q[2]
+            };
+            lit += i32::from(expected_z <= 1. / stored + bias);
+        }
+        lit as f64 / taps.len() as f64
+    }
+
+    /// Fast single-tap visibility query for volumetric scattering samples.
+    pub fn visibility_point(&self, p: V) -> f64 {
+        let q = self.to_local(p);
+        if q[2] <= self.near {
+            return 1.;
+        }
+        let inv_z = 1. / q[2];
+        let sx = self.half + q[0] * inv_z * self.focal;
+        let sy = self.half + q[1] * inv_z * self.focal;
+        if sx < 0. || sy < 0. || sx >= self.size as f64 || sy >= self.size as f64 {
+            return 1.;
+        }
+        let stored = self.depth[sy as usize * self.size + sx as usize] as f64;
+        if stored <= 0. {
+            return 1.;
+        }
+        let bias = (q[2] * self.texel_at_unit * 0.8).max(0.015);
+        if q[2] <= 1. / stored + bias { 1. } else { 0. }
+    }
+}
+
+/// Shadow map for either a focused spot light or a 6-face omnidirectional point light.
+#[derive(Clone)]
+pub enum LocalShadow {
+    Spot(PerspectiveShadow),
+    Point([PerspectiveShadow; 6]),
+}
+
+impl LocalShadow {
+    const CUBE_DIRS: [V; 6] = [
+        V(1., 0., 0.),
+        V(-1., 0., 0.),
+        V(0., 1., 0.),
+        V(0., -1., 0.),
+        V(0., 0., 1.),
+        V(0., 0., -1.),
+    ];
+
+    pub fn new(origin: V, dir: V, range: f64, cone: Option<[f64; 2]>, size: usize) -> Self {
+        if let Some([_, outer_cos]) = cone {
+            if outer_cos >= 0.35 {
+                let tan_half = ((1. - outer_cos * outer_cos).max(0.).sqrt() / outer_cos).max(0.05);
+                return Self::Spot(PerspectiveShadow::new(
+                    size,
+                    origin,
+                    dir,
+                    tan_half * 1.04,
+                    range,
+                ));
+            }
+        }
+        let faces = Self::CUBE_DIRS.map(|d| PerspectiveShadow::new(size, origin, d, 1.03, range));
+        Self::Point(faces)
+    }
+
+    pub fn faces_mut(&mut self) -> &mut [PerspectiveShadow] {
+        match self {
+            Self::Spot(s) => std::slice::from_mut(s),
+            Self::Point(faces) => faces.as_mut_slice(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn caster(
+        &mut self,
+        verts: &[V],
+        tris: &[[usize; 3]],
+        paint: Option<&Materials>,
+        mid: usize,
+    ) {
+        for face in self.faces_mut() {
+            face.caster(verts, tris, paint, mid);
+        }
+    }
+
+    fn face_index(&self, p: V) -> usize {
+        let origin = match self {
+            Self::Spot(_) => return 0,
+            Self::Point(faces) => faces[0].origin,
+        };
+        let d = p - origin;
+        let ax = d.0.abs();
+        let ay = d.1.abs();
+        let az = d.2.abs();
+        if ax >= ay && ax >= az {
+            usize::from(d.0 < 0.)
+        } else if ay >= az {
+            2 + usize::from(d.1 < 0.)
+        } else {
+            4 + usize::from(d.2 < 0.)
+        }
+    }
+
+    pub fn visibility(&self, p: V, n: V) -> f64 {
+        match self {
+            Self::Spot(s) => s.visibility(p, n),
+            Self::Point(faces) => faces[self.face_index(p)].visibility(p, n),
+        }
+    }
+
+    pub fn visibility_point(&self, p: V) -> f64 {
+        match self {
+            Self::Spot(s) => s.visibility_point(p),
+            Self::Point(faces) => faces[self.face_index(p)].visibility_point(p),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +544,24 @@ mod tests {
         assert_eq!(map.visibility(V::default(), normal), 0.);
         assert_eq!(map.visibility(V(0.15, 0., 0.), normal), 1.);
         assert_eq!(map.visibility(V(0., 0., 3.), normal), 1.);
+    }
+
+    #[test]
+    fn local_spot_and_point_shadows_occlude_wall() {
+        let occluder = [V(-0.35, -0.35, 1.0), V(0.35, -0.35, 1.0), V(0.0, 0.35, 1.0)];
+        let mut spot = LocalShadow::new(V(0., 0., 2.5), V(0., 0., -1.), 8., Some([0.92, 0.7]), 128);
+        spot.caster(&occluder, &[[0, 1, 2]], None, 0);
+        let normal = V(0., 0., 1.);
+        assert!(spot.visibility(V(0., 0., 0.), normal) < 0.1);
+        assert_eq!(spot.visibility(V(0.9, 0., 0.), normal), 1.);
+        assert_eq!(spot.visibility(V(0., 0., 1.8), normal), 1.);
+        assert_eq!(spot.visibility_point(V(0., 0., 0.)), 0.);
+        assert_eq!(spot.visibility_point(V(0., 0., 1.8)), 1.);
+
+        let mut point = LocalShadow::new(V(0., 0., 2.5), -V::Y, 8., None, 96);
+        point.caster(&occluder, &[[0, 1, 2]], None, 0);
+        assert!(point.visibility(V(0., 0., 0.), normal) < 0.1);
+        assert_eq!(point.visibility(V(0., 1.6, 0.), normal), 1.);
+        assert_eq!(point.visibility(V(0., 0., 3.2), -normal), 1.);
     }
 }
