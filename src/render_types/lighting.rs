@@ -10,9 +10,86 @@ pub struct LocalLight {
     range: f64,
     dir: V,
     cone: Option<[f64; 2]>,
+    axis: V,
+    length: f64,
+    cast_shadows: bool,
+    shadow_size: usize,
+    scatter: f64,
 }
 
 impl LocalLight {
+    pub fn pos(&self) -> V {
+        self.pos
+    }
+    pub fn intensity(&self) -> f64 {
+        self.intensity
+    }
+    pub fn range(&self) -> f64 {
+        self.range
+    }
+    pub fn dir(&self) -> V {
+        self.dir
+    }
+    pub fn cone(&self) -> Option<[f64; 2]> {
+        self.cone
+    }
+    pub fn cast_shadows(&self) -> bool {
+        self.cast_shadows
+    }
+    pub fn shadow_size(&self) -> usize {
+        self.shadow_size
+    }
+    pub fn scatter(&self) -> f64 {
+        self.scatter
+    }
+    pub fn incident_surface(&self, p: V, r: V, rough_a: f64) -> Option<(V, V, V, f64)> {
+        if self.length <= 0. {
+            let (l, radiance) = self.incident(p)?;
+            return Some((l, l, radiance, 1.));
+        }
+        let half = self.axis * (0.5 * self.length);
+        let a = self.pos - half;
+        let b = self.pos + half;
+        let ab = b - a;
+        let ab2 = ab.dot(ab).max(1e-8);
+        let td = ((p - a).dot(ab) / ab2).clamp(0., 1.);
+        let p_diff = a + ab * td;
+        let delta = p_diff - p;
+        let d2 = delta.dot(delta);
+        let t = d2 / self.range.powi(2);
+        if t >= 1. || d2 < 1e-16 || self.intensity == 0. {
+            return None;
+        }
+        let l_diff = delta * (1. / d2.sqrt());
+        let mut attenuation = (1. - t * t).powi(2) / d2.max(1e-4);
+        if let Some([inner, outer]) = self.cone {
+            let cosine = self.dir.dot(-l_diff);
+            if cosine < outer {
+                return None;
+            }
+            if cosine < inner {
+                let u = (cosine - outer) / (inner - outer);
+                attenuation *= u * u * (3. - 2. * u);
+            }
+        }
+        // Karis UE4 representative-point approximation on the line segment for specular highlight.
+        let l0 = a - p;
+        let r_dot_ab = r.dot(ab);
+        let denom = (ab2 - r_dot_ab * r_dot_ab).max(1e-6);
+        let ts = ((r_dot_ab * r.dot(l0) - l0.dot(ab)) / denom).clamp(0., 1.);
+        let p_spec = a + ab * ts;
+        let spec_vec = p_spec - p;
+        let spec_d = spec_vec.len().max(1e-4);
+        let l_spec = spec_vec * (1. / spec_d);
+        let a_prime = (rough_a + (0.045 / (2. * spec_d)).min(0.35)).min(1.);
+        let spec_norm = (rough_a / a_prime).powi(2).clamp(0.18, 1.);
+        Some((
+            l_diff,
+            l_spec,
+            self.color * (self.intensity * attenuation),
+            spec_norm,
+        ))
+    }
     pub fn incident(&self, p: V) -> Option<(V, V)> {
         let delta = self.pos - p;
         let d2 = delta.dot(delta);
@@ -39,20 +116,32 @@ impl LocalLight {
             ("pos", &mut self.pos),
             ("color", &mut self.color),
             ("dir", &mut self.dir),
+            ("axis", &mut self.axis),
         ] {
             if j[field] != J::Null {
                 *value = j[field].numbers::<3>()?.into();
             }
         }
         self.dir = self.dir.unit();
+        self.axis = self.axis.unit();
         self.range = j["range"].opt_f(self.range)?;
         self.intensity = j["intensity"].opt_f(self.intensity)?;
+        self.length = j["length"].opt_f(self.length)?;
+        if j["cast_shadows"] != J::Null {
+            self.cast_shadows = j["cast_shadows"].flag()?;
+        }
+        self.shadow_size = j["shadow_size"].opt_u(self.shadow_size)?;
+        self.scatter = j["scatter"].opt_f(self.scatter)?;
         if self.dir.len() < 0.99
+            || self.axis.len() < 0.99
             || self.range <= 0.
             || self.intensity < 0.
+            || !(0.0..=20.0).contains(&self.length)
             || self.color.a().iter().any(|&c| c < 0.)
+            || !(64..=1024).contains(&self.shadow_size)
+            || !(0.0..=2.0).contains(&self.scatter)
         {
-            return fail("invalid local light direction, color, range or intensity");
+            return fail("invalid local light parameters");
         }
         Ok(())
     }
@@ -111,6 +200,11 @@ impl LocalLights {
                     range: 5.,
                     dir: -V::Y,
                     cone,
+                    axis: V(0., 0., 1.),
+                    length: 0.,
+                    cast_shadows: false,
+                    shadow_size: if cone.is_some() { 512 } else { 256 },
+                    scatter: 0.,
                 };
                 light.patch(entry)?;
                 let bone = (entry["attach_bone"] != J::Null)
@@ -225,8 +319,14 @@ impl LocalLights {
                     .slerp(Q::arc(l.dir, r.dir), u)
                     .rot(l.dir)
                     .unit();
+                l.axis = Q::default()
+                    .slerp(Q::arc(l.axis, r.axis), u)
+                    .rot(l.axis)
+                    .unit();
                 l.range += (r.range - l.range) * u;
                 l.intensity += (r.intensity - l.intensity) * u;
+                l.length += (r.length - l.length) * u;
+                l.scatter += (r.scatter - l.scatter) * u;
             }
         }
         for (l, a) in result.iter_mut().zip(&self.attachments) {
@@ -235,6 +335,7 @@ impl LocalLights {
                 let m = transform(actor, a.bone.as_deref())?;
                 l.pos = m.pt(l.pos);
                 l.dir = m.dir(l.dir).unit();
+                l.axis = m.dir(l.axis).unit();
             }
             if let Some(target) = a.target {
                 l.dir = (target - l.pos).unit();
@@ -385,6 +486,7 @@ mod tests {
             Style::legacy(),
             Some(rig),
             &[],
+            &[],
             &env,
         );
         metal.rough = 1.;
@@ -396,6 +498,7 @@ mod tests {
             0.,
             Style::legacy(),
             Some(rig),
+            &[],
             &[],
             &env,
         );
@@ -422,6 +525,7 @@ mod tests {
                 Style::legacy(),
                 Some(rig),
                 &lights,
+                &[],
                 &env,
             )
         };
@@ -433,5 +537,55 @@ mod tests {
         let gloss = shade(&s, V::Y);
         let edge = shade(&s, V(1., 0.1, 0.).unit());
         assert!(gloss[0] > edge[0] * 10. && gloss[1] > edge[1] * 10.);
+    }
+
+    #[test]
+    fn tube_light_elongates_specular_highlight_along_axis() {
+        let j_pt =
+            parse(br#"{"point_lights":[{"pos":[0,1,0],"color":[1,1,1],"range":6}]}"#).unwrap();
+        let j_tube = parse(
+            br#"{"point_lights":[{"pos":[0,1,0],"color":[1,1,1],"range":6,"axis":[0,0,1],"length":1.5}]}"#,
+        )
+        .unwrap();
+        let pt_lights = LocalLights::parse(&j_pt)
+            .unwrap()
+            .resolve(0, |_, _| unreachable!())
+            .unwrap();
+        let tube_lights = LocalLights::parse(&j_tube)
+            .unwrap()
+            .resolve(0, |_, _| unreachable!())
+            .unwrap();
+        let mut rig = Lights::preset(Style::legacy(), 1., Tr::default().mat(), true);
+        rig.intensity = [0.; 3];
+        rig.ambient = V::default();
+        let env = Environment::new(rig, None);
+        let mut glossy = crate::material::Surface::clay();
+        glossy.metal = 1.;
+        glossy.rough = 0.08;
+        let off_pt = glossy.shade(
+            V(0., 0., 0.65),
+            V::Y,
+            V::Y,
+            V::Y,
+            1.,
+            Style::legacy(),
+            Some(rig),
+            &pt_lights,
+            &[],
+            &env,
+        );
+        let off_tube = glossy.shade(
+            V(0., 0., 0.65),
+            V::Y,
+            V::Y,
+            V::Y,
+            1.,
+            Style::legacy(),
+            Some(rig),
+            &tube_lights,
+            &[],
+            &env,
+        );
+        assert!(off_tube[1] > off_pt[1] * 10.);
     }
 }

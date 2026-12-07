@@ -7,14 +7,17 @@ use crate::{
     math::*,
     model::Model,
     render_types::{Environment, LIGHT_FIELDS, Lights, LocalLights, Style},
-    shadow::Shadow,
+    shadow::{LocalShadow, Shadow},
 };
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 struct Actor {
@@ -224,14 +227,28 @@ struct Frame {
     has_emitter: bool,
     emission: Vec<[f32; 3]>,
     local: Vec<crate::render_types::LocalLight>,
+    local_shadows: Vec<Option<LocalShadow>>,
     environment: Option<crate::render_types::Environment>,
     z: Vec<f32>,
     normals: Vec<[i8; 3]>,
+    ssr_surf: Vec<[u8; 2]>,
+    albedo: Vec<[u8; 3]>,
 }
 impl Frame {
     fn new(names: &[String], w: usize, h: usize, film: &Film) -> Self {
         let hdr = if film.pbr && names.iter().any(|n| n == "rgb") {
             film.hdr_backdrop(w, h)
+        } else {
+            Vec::new()
+        };
+        let need_n = film.ao || ((film.ssr.is_some() || film.ssgi.is_some()) && !hdr.is_empty());
+        let ssr_surf = if film.ssr.is_some() && !hdr.is_empty() {
+            vec![[255, 0]; w * h]
+        } else {
+            Vec::new()
+        };
+        let albedo = if film.ssgi.is_some() && !hdr.is_empty() {
+            vec![[0; 3]; w * h]
         } else {
             Vec::new()
         };
@@ -255,12 +272,15 @@ impl Frame {
                     (n.clone(), i)
                 })
                 .collect(),
+            ssr_surf,
+            albedo,
             hdr,
             has_emitter: false,
             emission: Vec::new(),
             local: Vec::new(),
+            local_shadows: Vec::new(),
             environment: None,
-            normals: if film.ao { vec![[0; 3]; w * h] } else { vec![] },
+            normals: if need_n { vec![[0; 3]; w * h] } else { vec![] },
             z: vec![0.; w * h],
         }
     }
@@ -504,6 +524,8 @@ impl Frame {
                             (ns[tri[0]] * bar.0 + ns[tri[1]] * bar.1 + ns[tri[2]] * bar.2).unit()
                         };
                         let lit = if normal.2 < 0. { -normal } else { normal };
+                        let mut ssr_sample = [255_u8, 0_u8];
+                        let mut albedo_sample = [0_u8; 3];
                         let rgb = if film.pbr {
                             let mut surface = if let Some(m) = paint {
                                 let Some(s) = m.surface(mid, tri, bar.1, bar.2) else {
@@ -547,6 +569,7 @@ impl Frame {
                                     style,
                                     view.lights,
                                     &self.local,
+                                    &self.local_shadows,
                                     env,
                                 );
                                 if blend {
@@ -558,6 +581,16 @@ impl Frame {
                                     self.hdr[i] = shaded;
                                 }
                             }
+                            let avg_base =
+                                (surface.base[0] + surface.base[1] + surface.base[2]) / 3.0;
+                            let f0 = surface.dielectric
+                                + (avg_base - surface.dielectric) * surface.metal;
+                            ssr_sample = [
+                                (surface.rough.clamp(0., 1.) * 255.).round() as u8,
+                                (f0.clamp(0., 1.) * 255.).round() as u8,
+                            ];
+                            albedo_sample =
+                                surface.base.map(|c| (c.clamp(0., 1.) * 255.).round() as u8);
                             [0; 3]
                         } else if let Some(lights) = view.lights {
                             let wn = view.world_normal(lit);
@@ -611,9 +644,15 @@ impl Frame {
                                 [223., 211., 185.].map(|c| (c * shade) as u8)
                             }
                         };
-                        if !blend && film.ao {
+                        if !blend && !self.normals.is_empty() {
                             let n = if normal.2 < 0. { -normal } else { normal };
                             self.normals[i] = n.a().map(|v| (127. * v).round() as i8)
+                        }
+                        if !blend && !self.ssr_surf.is_empty() {
+                            self.ssr_surf[i] = ssr_sample;
+                        }
+                        if !blend && !self.albedo.is_empty() {
+                            self.albedo[i] = albedo_sample;
                         }
                         if !blend {
                             self.z[i] = if emitter {
@@ -714,7 +753,8 @@ impl Frame {
         let inv_range = 1. / (view.range[1] - view.range[0]);
         let env = self.environment.as_ref();
         let local = &self.local;
-        let use_ao = film.ao && !self.normals.is_empty();
+        let local_shadows = &self.local_shadows;
+        let use_ao = !self.normals.is_empty();
         let use_hdr = env.is_some() && !self.hdr.is_empty();
 
         let mut z_bands: Vec<&mut [f32]> = self.z.chunks_mut(band * w).collect();
@@ -818,6 +858,7 @@ impl Frame {
                             style,
                             view.lights,
                             local,
+                            local_shadows,
                             e_ref,
                         );
                         for (bg, value) in hdr_slice[i].iter_mut().zip(color) {
@@ -897,7 +938,21 @@ impl Frame {
         let h = view.h / ss;
         let depth = if ss == 2 {
             let mut depth = vec![0.; w * h];
-            let mut normals = if film.ao { vec![[0; 3]; w * h] } else { vec![] };
+            let mut normals = if !self.normals.is_empty() {
+                vec![[0; 3]; w * h]
+            } else {
+                vec![]
+            };
+            let mut ssr_surf = if !self.ssr_surf.is_empty() {
+                vec![[255, 0]; w * h]
+            } else {
+                vec![]
+            };
+            let mut albedo = if !self.albedo.is_empty() {
+                vec![[0; 3]; w * h]
+            } else {
+                vec![]
+            };
             let samples = |i: usize| {
                 let a = 2 * (i / w) * view.w + 2 * (i % w);
                 [a, a + 1, a + view.w, a + view.w + 1]
@@ -912,10 +967,24 @@ impl Frame {
                     *d = self.z[closest(samples(y * w + x))].abs();
                 }
             });
-            if film.ao {
+            if !normals.is_empty() {
                 crate::parallel::rows(&mut normals, w, |y, row| {
                     for (x, n) in row.iter_mut().enumerate() {
                         *n = self.normals[closest(samples(y * w + x))];
+                    }
+                });
+            }
+            if !ssr_surf.is_empty() {
+                crate::parallel::rows(&mut ssr_surf, w, |y, row| {
+                    for (x, s) in row.iter_mut().enumerate() {
+                        *s = self.ssr_surf[closest(samples(y * w + x))];
+                    }
+                });
+            }
+            if !albedo.is_empty() {
+                crate::parallel::rows(&mut albedo, w, |y, row| {
+                    for (x, a) in row.iter_mut().enumerate() {
+                        *a = self.albedo[closest(samples(y * w + x))];
                     }
                 });
             }
@@ -951,6 +1020,8 @@ impl Frame {
                 img.rgb = rgb;
             }
             self.normals = normals;
+            self.ssr_surf = ssr_surf;
+            self.albedo = albedo;
             if !self.hdr.is_empty() {
                 for i in 0..w * h {
                     let [a, b, c, d] = samples(i);
@@ -997,6 +1068,9 @@ impl Frame {
         if let Some(depth) = depth {
             self.z = depth;
         }
+        self.add_screen_space_gi(view, film, w, h, ss);
+        self.add_screen_space_reflections(view, film, w, h, ss);
+        self.add_volumetric_scatter(view, film, w, h, ss);
         if let Some((_, rgb)) = self.images.iter_mut().find(|(n, _)| n == "rgb") {
             film.post(
                 rgb,
@@ -1016,6 +1090,911 @@ impl Frame {
         }
         self.emission = Vec::new();
     }
+
+    fn add_screen_space_gi(&mut self, view: View, film: &Film, w: usize, h: usize, ss: usize) {
+        let Some(gi_strength) = film.ssgi else {
+            return;
+        };
+        if !film.pbr
+            || gi_strength <= 0.0
+            || self.hdr.is_empty()
+            || self.normals.is_empty()
+            || self.albedo.is_empty()
+            || view.ortho
+            || w == 0
+            || h == 0
+        {
+            return;
+        }
+        let gi_src: Vec<[f32; 3]> = self.hdr.iter().map(|c| c.map(|v| v.min(2.2))).collect();
+        let mips = build_hdr_mips(&gi_src, w, h);
+        let focal = view.focal / ss as f64;
+        let cx = w as f64 * 0.5;
+        let cy = h as f64 * 0.5;
+        let z_buf = &self.z;
+        let normals = &self.normals;
+        let albedo = &self.albedo;
+        let min_dim = w.min(h) as f64;
+        let r0 = (min_dim * 0.020).clamp(2.0, 16.0);
+        let r1 = (min_dim * 0.065).clamp(4.0, 48.0);
+        let r2 = (min_dim * 0.180).clamp(6.0, 130.0);
+        let taps: [(f64, usize, f64); 12] = [
+            (r0, 2, 0.0),
+            (r0, 2, 1.5707963),
+            (r0, 2, 3.1415926),
+            (r0, 2, 4.7123890),
+            (r1, 3, 0.3926991),
+            (r1, 3, 1.9634954),
+            (r1, 3, 3.5342917),
+            (r1, 3, 5.1050881),
+            (r2, 3, 0.7853982),
+            (r2, 3, 2.3561945),
+            (r2, 3, 3.9269908),
+            (r2, 3, 5.4977871),
+        ];
+
+        crate::parallel::rows(&mut self.hdr, w, |y, row| {
+            let row_off = y * w;
+            for (x, px) in row.iter_mut().enumerate() {
+                let i = row_off + x;
+                let iz = z_buf[i];
+                if iz <= 0.0 {
+                    continue;
+                }
+                let depth = 1.0 / iz as f64;
+                let p_cam = V(
+                    (x as f64 + 0.5 - cx) * depth / focal,
+                    (cy - y as f64 - 0.5) * depth / focal,
+                    depth,
+                );
+                let n_raw = normals[i];
+                let n_cam = V(
+                    n_raw[0] as f64 / 127.0,
+                    n_raw[1] as f64 / 127.0,
+                    -(n_raw[2] as f64) / 127.0,
+                )
+                .unit();
+                if n_cam.len() < 0.5 {
+                    continue;
+                }
+                let mut h_seed =
+                    (x as u32).wrapping_mul(0x9e3779b1) ^ (y as u32).wrapping_mul(0x85ebca77);
+                h_seed ^= h_seed >> 16;
+                h_seed = h_seed.wrapping_mul(0x7feb352d);
+                h_seed ^= h_seed >> 15;
+                let rot = (h_seed as f64 / u32::MAX as f64) * std::f64::consts::TAU;
+                let mut sum = [0.0_f64; 3];
+                let mut hits = 0usize;
+                for (radius, mip_lvl, base_ang) in taps {
+                    let (sa, ca) = (rot + base_ang).sin_cos();
+                    let nx = (x as f64 + radius * ca).round() as isize;
+                    let ny = (y as f64 + radius * sa).round() as isize;
+                    if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                        continue;
+                    }
+                    let j = ny as usize * w + nx as usize;
+                    let jz = z_buf[j];
+                    if jz <= 0.0 {
+                        continue;
+                    }
+                    let dj = 1.0 / jz as f64;
+                    let pj = V(
+                        (nx as f64 + 0.5 - cx) * dj / focal,
+                        (cy - ny as f64 - 0.5) * dj / focal,
+                        dj,
+                    );
+                    let diff = pj - p_cam;
+                    let dist2 = diff.dot(diff);
+                    if dist2 < 0.01 || dist2 > 30.0 {
+                        continue;
+                    }
+                    let dir = diff * (1.0 / dist2.sqrt());
+                    let facing = n_cam.dot(dir).max(0.0);
+                    if facing <= 0.0 {
+                        continue;
+                    }
+                    let nj_raw = normals[j];
+                    let nj = V(
+                        nj_raw[0] as f64 / 127.0,
+                        nj_raw[1] as f64 / 127.0,
+                        -(nj_raw[2] as f64) / 127.0,
+                    )
+                    .unit();
+                    let back = if nj.len() > 0.5 {
+                        0.35 + 0.65 * nj.dot(-dir).max(0.0)
+                    } else {
+                        0.5
+                    };
+                    let weight = facing * back / (1.0 + dist2 * 0.35);
+                    let sample = sample_mip(&mips, mip_lvl as f64, nx as f64, ny as f64);
+                    for k in 0..3 {
+                        sum[k] += sample[k] as f64 * weight;
+                    }
+                    hits += 1;
+                }
+                if hits == 0 {
+                    continue;
+                }
+                let scale = gi_strength * 0.42 / (hits.max(3) as f64);
+                let alb = albedo[i];
+                for k in 0..3 {
+                    let bounce = sum[k] * scale * (alb[k] as f64 / 255.0);
+                    px[k] += (bounce as f32).min(2.5);
+                }
+            }
+        });
+    }
+
+    fn add_screen_space_reflections(
+        &mut self,
+        view: View,
+        film: &Film,
+        w: usize,
+        h: usize,
+        ss: usize,
+    ) {
+        let Some(ssr_strength) = film.ssr else {
+            return;
+        };
+        if !film.pbr
+            || ssr_strength <= 0.0
+            || self.hdr.is_empty()
+            || self.normals.is_empty()
+            || self.ssr_surf.is_empty()
+            || view.ortho
+            || w == 0
+            || h == 0
+        {
+            return;
+        }
+        let focal = view.focal / ss as f64;
+        let cx = w as f64 * 0.5;
+        let cy = h as f64 * 0.5;
+        let mips = build_hdr_mips(&self.hdr, w, h);
+        let z_buf = &self.z;
+        let normals = &self.normals;
+        let surf = &self.ssr_surf;
+        const STEPS: usize = 48;
+        const MAX_DIST: f64 = 16.0;
+
+        crate::parallel::rows(&mut self.hdr, w, |y, row| {
+            let row_off = y * w;
+            for (x, px) in row.iter_mut().enumerate() {
+                let i = row_off + x;
+                let iz = z_buf[i];
+                if iz <= 0.0 {
+                    continue;
+                }
+                let rough = surf[i][0] as f64 / 255.0;
+                if rough >= 0.55 {
+                    continue;
+                }
+                let f0 = surf[i][1] as f64 / 255.0;
+                let depth = 1.0 / iz as f64;
+                let p_cam = V(
+                    (x as f64 + 0.5 - cx) * depth / focal,
+                    (cy - y as f64 - 0.5) * depth / focal,
+                    depth,
+                );
+                let n_raw = normals[i];
+                let n_cam = V(
+                    n_raw[0] as f64 / 127.0,
+                    n_raw[1] as f64 / 127.0,
+                    -(n_raw[2] as f64) / 127.0,
+                )
+                .unit();
+                if n_cam.len() < 0.5 {
+                    continue;
+                }
+                let v_in = p_cam.unit();
+                let ndotv = (-v_in.dot(n_cam)).clamp(0.01, 1.0);
+                let r_cam = (v_in - n_cam * (2.0 * v_in.dot(n_cam))).unit();
+                if r_cam.2 <= 0.04 {
+                    continue;
+                }
+                let ign = (52.9829189_f64
+                    * (0.06711056 * x as f64 + 0.00583715 * y as f64).fract())
+                .fract();
+                let ray_origin = p_cam + n_cam * (depth * 0.015).clamp(0.02, 0.08);
+                let mut step = (depth * 0.025).clamp(0.04, 0.18);
+                let mut prev_t = step * (0.4 + 0.4 * ign);
+                let mut t = prev_t + step * (0.6 + 0.4 * ign);
+                let mut hit: Option<(f64, f64, f64)> = None;
+                for _ in 0..STEPS {
+                    let q = ray_origin + r_cam * t;
+                    if q.2 <= NEAR || t > MAX_DIST {
+                        break;
+                    }
+                    let sx = cx + q.0 * focal / q.2;
+                    let sy = cy - q.1 * focal / q.2;
+                    if sx < 0.0 || sy < 0.0 || sx >= w as f64 || sy >= h as f64 {
+                        break;
+                    }
+                    let hx = sx as usize;
+                    let hy = sy as usize;
+                    if hx == x && hy == y {
+                        prev_t = t;
+                        t += step;
+                        step *= 1.06;
+                        continue;
+                    }
+                    let hiz = z_buf[hy * w + hx];
+                    if hiz > 0.0 {
+                        let scene_d = 1.0 / hiz as f64;
+                        let thickness = (step * 2.4).max(0.18);
+                        if q.2 > scene_d && q.2 - scene_d < thickness {
+                            let mut lo = prev_t;
+                            let mut hi = t;
+                            let mut best = (sx, sy, hi);
+                            for _ in 0..4 {
+                                let mid = 0.5 * (lo + hi);
+                                let mq = ray_origin + r_cam * mid;
+                                if mq.2 <= NEAR {
+                                    break;
+                                }
+                                let msx = cx + mq.0 * focal / mq.2;
+                                let msy = cy - mq.1 * focal / mq.2;
+                                if msx < 0.0 || msy < 0.0 || msx >= w as f64 || msy >= h as f64 {
+                                    break;
+                                }
+                                let miz = z_buf[msy as usize * w + msx as usize];
+                                if miz > 0.0 && mq.2 > 1.0 / miz as f64 {
+                                    hi = mid;
+                                    best = (msx, msy, mid);
+                                } else {
+                                    lo = mid;
+                                }
+                            }
+                            hit = Some(best);
+                            break;
+                        }
+                    }
+                    prev_t = t;
+                    t += step;
+                    step *= 1.06;
+                }
+                let Some((hsx, hsy, hit_t)) = hit else {
+                    continue;
+                };
+                let mip_lvl = (rough * 6.5).clamp(0.0, 3.0);
+                let hit_rgb = sample_mip(&mips, mip_lvl, hsx, hsy);
+                let fres = f0 + (1.0 - f0) * (1.0 - ndotv).powi(5);
+                let rough_fade = (1.0 - rough / 0.55).max(0.0).powi(2);
+                let edge_x = ((hsx.min(w as f64 - hsx)) / (w as f64 * 0.08)).clamp(0.0, 1.0);
+                let edge_y = ((hsy.min(h as f64 - hsy)) / (h as f64 * 0.08)).clamp(0.0, 1.0);
+                let dist_fade = (1.0 - hit_t / MAX_DIST).clamp(0.2, 1.0);
+                let weight =
+                    (fres * rough_fade * edge_x * edge_y * dist_fade * ssr_strength * 1.35) as f32;
+                for k in 0..3 {
+                    px[k] += (hit_rgb[k] * weight).min(5.5);
+                }
+            }
+        });
+    }
+
+    fn add_volumetric_scatter(&mut self, view: View, film: &Film, w: usize, h: usize, ss: usize) {
+        if !film.pbr
+            || self.hdr.is_empty()
+            || w == 0
+            || h == 0
+            || !self
+                .local
+                .iter()
+                .any(|l| l.scatter() > 0. && l.intensity() > 0.)
+        {
+            return;
+        }
+        let focal = view.focal / ss as f64;
+        let local: Vec<(usize, &crate::render_types::LocalLight)> = self
+            .local
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.scatter() > 0. && l.intensity() > 0.)
+            .collect();
+        let local_shadows = &self.local_shadows;
+        let z_buf = &self.z;
+        const STEPS: usize = 12;
+        const G: f64 = 0.55;
+        const ONE_MINUS_G2: f64 = 1.0 - G * G;
+        const INV_4PI: f64 = 1.0 / (4.0 * std::f64::consts::PI);
+
+        crate::parallel::rows(&mut self.hdr, w, |y, row| {
+            let sy = (h as f64 * 0.5 - y as f64 - 0.5) / focal;
+            let row_z = &z_buf[y * w..(y + 1) * w];
+            for (x, px) in row.iter_mut().enumerate() {
+                let sx = (x as f64 + 0.5 - w as f64 * 0.5) / focal;
+                let axis = view.right * sx + view.up * sy;
+                let (origin, ray) = if view.ortho {
+                    (view.eye + axis, -view.back)
+                } else {
+                    (view.eye, axis - view.back)
+                };
+                let ray_len = ray.len();
+                let ray_dir = ray * (1.0 / ray_len);
+                let iz = row_z[x];
+                let d_surface = if iz > 0.0 {
+                    (1.0 / iz as f64) * ray_len
+                } else {
+                    40.0
+                };
+                let ign = (52.9829189_f64
+                    * (0.06711056 * x as f64 + 0.00583715 * y as f64).fract())
+                .fract();
+
+                for &(li, light) in &local {
+                    let scatter = light.scatter();
+                    let range = light.range();
+                    let oc = origin - light.pos();
+                    let b = oc.dot(ray_dir);
+                    let c2 = oc.dot(oc) - range * range;
+                    let disc = b * b - c2;
+                    if disc <= 0.0 {
+                        continue;
+                    }
+                    let root = disc.sqrt();
+                    let s0 = (-b - root).max(0.05);
+                    let s1 = (-b + root).min(d_surface);
+                    if s1 <= s0 {
+                        continue;
+                    }
+                    let ds = (s1 - s0) / STEPS as f64;
+                    let shadow = local_shadows.get(li).and_then(|m| m.as_ref());
+                    let mut sum = [0.0_f64; 3];
+                    for step in 0..STEPS {
+                        let s = s0 + (step as f64 + ign) * ds;
+                        let sample_p = origin + ray_dir * s;
+                        let Some((l, radiance)) = light.incident(sample_p) else {
+                            continue;
+                        };
+                        if let Some(m) = shadow {
+                            if m.visibility_point(sample_p) <= 0.0 {
+                                continue;
+                            }
+                        }
+                        let cos_theta = ray_dir.dot(l);
+                        let denom = (1.0 + G * G - 2.0 * G * cos_theta).max(1e-4);
+                        let phase = ONE_MINUS_G2 * INV_4PI / (denom * denom.sqrt());
+                        let d2 = (light.pos() - sample_p).dot(light.pos() - sample_p);
+                        let core_smooth = d2 / (d2 + 0.04);
+                        let weight = scatter * 1.15 * phase * core_smooth * ds;
+                        for k in 0..3 {
+                            sum[k] += radiance.a()[k] * weight;
+                        }
+                    }
+                    for k in 0..3 {
+                        px[k] += sum[k] as f32;
+                    }
+                }
+            }
+        });
+    }
+    fn draw_opaque_parallel(
+        &mut self,
+        geometry: &[Geometry],
+        opaque_indices: &[usize],
+        view: View,
+        style: Style,
+        ground: f64,
+        radius: f64,
+        film: &Film,
+        shadow: Option<&Shadow>,
+    ) {
+        const STRIP_H: usize = 16;
+        let w = view.w;
+        let h = view.h;
+        if w == 0 || h == 0 || opaque_indices.is_empty() {
+            return;
+        }
+        let num_strips = h.div_ceil(STRIP_H);
+
+        struct ClippedTri {
+            geom_idx: usize,
+            tri_idx: usize,
+            proj: [V; 3],
+            bary_v: [V; 3],
+            face: V,
+            basis: Option<(V, V)>,
+            emitter: bool,
+            alpha_test: bool,
+            mask: [u8; 3],
+            xmin: usize,
+            xmax: usize,
+            ymin: usize,
+            ymax: usize,
+        }
+
+        #[derive(Clone, Copy)]
+        struct VisHit {
+            slot: u32,
+            bar1: f64,
+            bar2: f64,
+            iz: f64,
+        }
+
+        #[derive(Clone, Copy)]
+        enum ImgPass {
+            RgbLegacy,
+            Alpha,
+            Mask,
+            Depth,
+            Normal,
+        }
+
+        let mut clipped = Vec::new();
+        let mut bins: Vec<Vec<u32>> = vec![Vec::new(); num_strips];
+        let edge = |u: V, v: V| u.0 * v.1 - u.1 * v.0;
+
+        for &geom_idx in opaque_indices {
+            let g = &geometry[geom_idx];
+            let verts = &g.positions;
+            let paint = g.paint;
+            let mid = g.mid;
+            let camera: Vec<_> = verts.iter().map(|&p| view.space(p)).collect();
+            let emitter =
+                film.occludes() && !self.hdr.is_empty() && paint.is_some_and(|m| m.emits(mid));
+            let alpha_test = paint.is_some_and(|m| m.alpha_test(mid));
+            let id = (1 + g.offset + g.mesh.node).wrapping_mul(0x9e3779);
+            let mask = [0, 8, 16].map(|s| (id >> s) as u8);
+
+            for (tri_idx, &tri) in g.mesh.triangles.iter().enumerate() {
+                if g.mesh.triangles.len() > 1 && tri_idx % 256 == 0 && crate::tick().is_err() {
+                    return;
+                }
+                let [a, b, c] = tri.map(|i| camera[i]);
+                if [a, b, c].iter().all(|p| p.2 < NEAR) {
+                    continue;
+                }
+                let input = [
+                    Vertex {
+                        p: a,
+                        bary: V(1., 0., 0.),
+                    },
+                    Vertex { p: b, bary: V::Y },
+                    Vertex {
+                        p: c,
+                        bary: V(0., 0., 1.),
+                    },
+                ];
+                let mut poly = [input[0]; 4];
+                let mut n: usize = 0;
+                for i in 0..3 {
+                    let l = input[(i + 2) % 3];
+                    let r = input[i];
+                    if (l.p.2 < NEAR) != (r.p.2 < NEAR) {
+                        let t = (NEAR - l.p.2) / (r.p.2 - l.p.2);
+                        poly[n] = Vertex {
+                            p: l.p.lerp(r.p, t),
+                            bary: l.bary.lerp(r.bary, t),
+                        };
+                        n += 1;
+                    }
+                    if r.p.2 >= NEAR {
+                        poly[n] = r;
+                        n += 1;
+                    }
+                }
+                for t in 1..n.saturating_sub(1) {
+                    let clip = [poly[0], poly[t], poly[t + 1]];
+                    let proj = clip.map(|v| view.project(v.p));
+                    let [pa, pb, pc] = proj;
+                    let area = edge(pb - pa, pc - pa);
+                    if area.abs() < 1e-10 || (!g.mesh.double_sided && area * g.winding >= 0.) {
+                        continue;
+                    }
+                    let (xmin, xmax) = (
+                        pa.0.min(pb.0).min(pc.0).floor().max(0.) as usize,
+                        pa.0.max(pb.0).max(pc.0).ceil().min(w as f64) as usize,
+                    );
+                    let (ymin, ymax) = (
+                        pa.1.min(pb.1).min(pc.1).floor().max(0.) as usize,
+                        pa.1.max(pb.1).max(pc.1).ceil().min(h as f64) as usize,
+                    );
+                    if xmin >= xmax || ymin >= ymax {
+                        continue;
+                    }
+                    let face = view
+                        .normal(
+                            (verts[tri[1]] - verts[tri[0]]).cross(verts[tri[2]] - verts[tri[0]]),
+                        )
+                        .unit()
+                        * g.winding;
+                    let basis = paint.and_then(|m| m.basis(mid, tri, tri.map(|i| verts[i])));
+                    let slot = clipped.len() as u32;
+                    clipped.push(ClippedTri {
+                        geom_idx,
+                        tri_idx,
+                        proj,
+                        bary_v: clip.map(|v| v.bary),
+                        face,
+                        basis,
+                        emitter,
+                        alpha_test,
+                        mask,
+                        xmin,
+                        xmax,
+                        ymin,
+                        ymax,
+                    });
+                    for s in (ymin / STRIP_H)..=((ymax - 1) / STRIP_H) {
+                        bins[s].push(slot);
+                    }
+                }
+            }
+        }
+        if clipped.is_empty() {
+            return;
+        }
+
+        let strip_elems = STRIP_H * w;
+        let use_hdr = !self.hdr.is_empty();
+        let use_normals = !self.normals.is_empty();
+        let use_ssr = !self.ssr_surf.is_empty();
+        let use_albedo = !self.albedo.is_empty();
+
+        let mut z_bands: Vec<&mut [f32]> = self.z.chunks_mut(strip_elems).collect();
+        let mut hdr_bands: Vec<&mut [[f32; 3]]> = if use_hdr {
+            self.hdr.chunks_mut(strip_elems).collect()
+        } else {
+            Vec::new()
+        };
+        let mut n_bands: Vec<&mut [[i8; 3]]> = if use_normals {
+            self.normals.chunks_mut(strip_elems).collect()
+        } else {
+            Vec::new()
+        };
+        let mut ssr_bands: Vec<&mut [[u8; 2]]> = if use_ssr {
+            self.ssr_surf.chunks_mut(strip_elems).collect()
+        } else {
+            Vec::new()
+        };
+        let mut alb_bands: Vec<&mut [[u8; 3]]> = if use_albedo {
+            self.albedo.chunks_mut(strip_elems).collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut img_bands: Vec<(ImgPass, Vec<&mut [u8]>)> = Vec::new();
+        for (name, img) in &mut self.images {
+            let (tag, stride) = match name.as_str() {
+                "rgb" if !film.pbr => (ImgPass::RgbLegacy, w * 3),
+                "alpha" => (ImgPass::Alpha, w),
+                "mask" => (ImgPass::Mask, w * 3),
+                "depth" => (ImgPass::Depth, w),
+                "normal" => (ImgPass::Normal, w * 3),
+                _ => continue,
+            };
+            img_bands.push((tag, img.rgb.chunks_mut(STRIP_H * stride).collect()));
+        }
+
+        struct StripWork<'a> {
+            y0: usize,
+            rows: usize,
+            slots: &'a [u32],
+            z: &'a mut [f32],
+            hdr: Option<&'a mut [[f32; 3]]>,
+            normals: Option<&'a mut [[i8; 3]]>,
+            ssr_surf: Option<&'a mut [[u8; 2]]>,
+            albedo: Option<&'a mut [[u8; 3]]>,
+            imgs: Vec<(ImgPass, &'a mut [u8])>,
+        }
+
+        let mut works = Vec::with_capacity(num_strips);
+        for s in (0..num_strips).rev() {
+            let mut imgs = Vec::with_capacity(img_bands.len());
+            for (tag, chunks) in &mut img_bands {
+                if let Some(ch) = chunks.pop() {
+                    imgs.push((*tag, ch));
+                }
+            }
+            let z_slice = z_bands.pop().unwrap();
+            let rows = z_slice.len() / w;
+            let hdr_slice = if use_hdr { hdr_bands.pop() } else { None };
+            let n_slice = if use_normals { n_bands.pop() } else { None };
+            let ssr_slice = if use_ssr { ssr_bands.pop() } else { None };
+            let alb_slice = if use_albedo { alb_bands.pop() } else { None };
+            if !bins[s].is_empty() {
+                works.push(StripWork {
+                    y0: s * STRIP_H,
+                    rows,
+                    slots: &bins[s],
+                    z: z_slice,
+                    hdr: hdr_slice,
+                    normals: n_slice,
+                    ssr_surf: ssr_slice,
+                    albedo: alb_slice,
+                    imgs,
+                });
+            }
+        }
+        if works.is_empty() {
+            return;
+        }
+
+        let env_ref = self.environment.as_ref();
+        let local_ref = &self.local;
+        let local_shadows_ref = &self.local_shadows;
+        let clipped_ref = &clipped;
+        let key = view.key();
+        let has_emitter = AtomicBool::new(self.has_emitter);
+
+        let run_strip = |mut sw: StripWork<'_>| {
+            if crate::system::check_canceled().is_err() {
+                return;
+            }
+            let mut vis = vec![
+                VisHit {
+                    slot: u32::MAX,
+                    bar1: 0.0,
+                    bar2: 0.0,
+                    iz: 0.0,
+                };
+                sw.rows * w
+            ];
+
+            // Pass 1: Visibility buffer only (zero shading or shadow work on occluded fragments)
+            for &slot in sw.slots {
+                let ct = &clipped_ref[slot as usize];
+                let g = &geometry[ct.geom_idx];
+                let tri = g.mesh.triangles[ct.tri_idx];
+                let [a, b, c] = ct.proj;
+                let area = edge(b - a, c - a);
+                let ca = c - a;
+                let ba = b - a;
+                let y0 = ct.ymin.max(sw.y0);
+                let y1 = ct.ymax.min(sw.y0 + sw.rows);
+                for y in y0..y1 {
+                    let row_off = (y - sw.y0) * w;
+                    let dy = y as f64 + 0.5 - a.1;
+                    for x in ct.xmin..ct.xmax {
+                        let d = V(x as f64 + 0.5 - a.0, dy, 0.);
+                        let v = edge(d, ca) / area;
+                        let q = edge(ba, d) / area;
+                        let u = 1. - v - q;
+                        if u < 0. || v < 0. || q < 0. {
+                            continue;
+                        }
+                        let depth_v = u * a.2 + v * b.2 + q * c.2;
+                        let iz = if view.ortho { 1. / depth_v } else { depth_v };
+                        let li = row_off + x;
+                        let depth = iz as f32;
+                        if depth <= sw.z[li].abs() {
+                            continue;
+                        }
+                        let bar = if view.ortho {
+                            ct.bary_v[0] * u + ct.bary_v[1] * v + ct.bary_v[2] * q
+                        } else {
+                            (ct.bary_v[0] * (u * a.2)
+                                + ct.bary_v[1] * (v * b.2)
+                                + ct.bary_v[2] * (q * c.2))
+                                * (1. / iz)
+                        };
+                        if ct.alpha_test
+                            && g.paint.is_some_and(|m| !m.opaque(g.mid, tri, bar.1, bar.2))
+                        {
+                            continue;
+                        }
+                        sw.z[li] = depth;
+                        vis[li] = VisHit {
+                            slot,
+                            bar1: bar.1,
+                            bar2: bar.2,
+                            iz,
+                        };
+                    }
+                }
+            }
+
+            // Pass 2: Deferred shading only for final visible pixels in this strip
+            let mut strip_emitted = false;
+            for (li, hit) in vis.iter().enumerate() {
+                if hit.slot == u32::MAX {
+                    continue;
+                }
+                let ct = &clipped_ref[hit.slot as usize];
+                let g = &geometry[ct.geom_idx];
+                let paint = g.paint;
+                let mid = g.mid;
+                let verts = &g.positions;
+                let ns = &g.normals;
+                let tri = g.mesh.triangles[ct.tri_idx];
+                let bar = V(1. - hit.bar1 - hit.bar2, hit.bar1, hit.bar2);
+
+                let mut normal = if style.shading == "flat" {
+                    ct.face
+                } else {
+                    (ns[tri[0]] * bar.0 + ns[tri[1]] * bar.1 + ns[tri[2]] * bar.2).unit()
+                };
+                let lit = if normal.2 < 0. { -normal } else { normal };
+                let mut ssr_sample = [255_u8, 0_u8];
+                let mut albedo_sample = [0_u8; 3];
+
+                let rgb = if film.pbr {
+                    let mut surface = if let Some(m) = paint {
+                        let Some(s) = m.surface(mid, tri, bar.1, bar.2) else {
+                            continue;
+                        };
+                        s
+                    } else {
+                        Surface::clay()
+                    };
+                    let p = verts[tri[0]] * bar.0 + verts[tri[1]] * bar.1 + verts[tri[2]] * bar.2;
+                    let mut wn = view.world_normal(normal);
+                    if let Some((t, b)) = ct.basis {
+                        let t = (t - wn * wn.dot(t)).unit();
+                        let bt = wn.cross(t);
+                        wn = (t * surface.n.0
+                            + bt * (bt.dot(b).signum() * surface.n.1)
+                            + wn * surface.n.2)
+                            .unit();
+                        normal = view.normal(wn);
+                    }
+                    let eye = if view.ortho {
+                        view.back
+                    } else {
+                        (view.eye - p).unit()
+                    };
+                    if wn.dot(eye) < 0. {
+                        wn = -wn;
+                    }
+                    if paint.is_some_and(|m| m.procedural(mid, p, &mut surface, &mut wn)) {
+                        normal = view.normal(wn);
+                    }
+                    if let (Some(env), Some(hdr)) = (env_ref, sw.hdr.as_deref_mut()) {
+                        hdr[li] = surface.shade(
+                            p,
+                            wn,
+                            eye,
+                            key,
+                            shadow.map_or(1., |s| s.visibility(p, wn)),
+                            style,
+                            view.lights,
+                            local_ref,
+                            local_shadows_ref,
+                            env,
+                        );
+                    }
+                    let avg_base = (surface.base[0] + surface.base[1] + surface.base[2]) / 3.0;
+                    let f0 = surface.dielectric + (avg_base - surface.dielectric) * surface.metal;
+                    ssr_sample = [
+                        (surface.rough.clamp(0., 1.) * 255.).round() as u8,
+                        (f0.clamp(0., 1.) * 255.).round() as u8,
+                    ];
+                    albedo_sample = surface.base.map(|c| (c.clamp(0., 1.) * 255.).round() as u8);
+                    [0; 3]
+                } else if let Some(lights) = view.lights {
+                    let wn = view.world_normal(lit);
+                    let visibility = shadow.map_or(1., |s| {
+                        s.visibility(
+                            verts[tri[0]] * bar.0 + verts[tri[1]] * bar.1 + verts[tri[2]] * bar.2,
+                            wn,
+                        )
+                    });
+                    let shade = lights
+                        .irradiance(
+                            wn,
+                            visibility,
+                            style.shading == "toon" || style.lighting == "toon",
+                        )
+                        .a();
+                    let color = if let Some(m) = paint {
+                        let Some(c) = m.pixel(mid, tri, bar.1, bar.2, 1.) else {
+                            continue;
+                        };
+                        c
+                    } else {
+                        [223, 211, 185]
+                    };
+                    std::array::from_fn(|k| {
+                        (color[k] as f64 * shade[k] * lights.exposure).round() as u8
+                    })
+                } else {
+                    let mut shade = style.light(lit);
+                    if let Some(s) = shadow {
+                        let p =
+                            verts[tri[0]] * bar.0 + verts[tri[1]] * bar.1 + verts[tri[2]] * bar.2;
+                        shade *= 0.3 + 0.7 * s.visibility(p, view.world_normal(lit));
+                    }
+                    if style.lighting != "legacy" {
+                        let h_pos = verts[tri[0]].1 * bar.0
+                            + verts[tri[1]].1 * bar.1
+                            + verts[tri[2]].1 * bar.2
+                            - ground;
+                        shade *= 1. - 0.22 * (1. - h_pos / (0.12 * radius)).clamp(0., 1.);
+                    }
+                    if let Some(m) = paint {
+                        let Some(c) = m.pixel(mid, tri, bar.1, bar.2, shade.sqrt()) else {
+                            continue;
+                        };
+                        m.lit(mid, c, lit.2)
+                    } else {
+                        [223., 211., 185.].map(|c| (c * shade) as u8)
+                    }
+                };
+
+                if let Some(ns_buf) = sw.normals.as_deref_mut() {
+                    let n = if normal.2 < 0. { -normal } else { normal };
+                    ns_buf[li] = n.a().map(|v| (127. * v).round() as i8);
+                }
+                if let Some(ssr_buf) = sw.ssr_surf.as_deref_mut() {
+                    ssr_buf[li] = ssr_sample;
+                }
+                if let Some(alb_buf) = sw.albedo.as_deref_mut() {
+                    alb_buf[li] = albedo_sample;
+                }
+                if ct.emitter {
+                    sw.z[li] = -sw.z[li];
+                    strip_emitted = true;
+                }
+                for (tag, buf) in &mut sw.imgs {
+                    match tag {
+                        ImgPass::RgbLegacy => {
+                            buf[li * 3..li * 3 + 3].copy_from_slice(&rgb);
+                        }
+                        ImgPass::Alpha => buf[li] = 255,
+                        ImgPass::Mask => buf[li * 3..li * 3 + 3].copy_from_slice(&ct.mask),
+                        ImgPass::Depth => {
+                            buf[li] = (255.
+                                * ((view.range[1] - 1. / hit.iz) / (view.range[1] - view.range[0]))
+                                    .clamp(0., 1.))
+                            .round() as u8;
+                        }
+                        ImgPass::Normal => {
+                            let enc = normal.a().map(|n| ((n * 0.5 + 0.5) * 255.).round() as u8);
+                            buf[li * 3..li * 3 + 3].copy_from_slice(&enc);
+                        }
+                    }
+                }
+            }
+            if strip_emitted {
+                has_emitter.store(true, Ordering::Relaxed);
+            }
+        };
+
+        let permits = crate::parallel::take_extra_permits(works.len().saturating_sub(1));
+        if permits.is_empty() {
+            for sw in works {
+                run_strip(sw);
+            }
+        } else {
+            let queue = &Mutex::new(works.into_iter());
+            let has_em = &has_emitter;
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(permits.len());
+                for (worker_idx, permit) in permits.into_iter().enumerate() {
+                    let ctx = crate::system::worker_context();
+                    handles.push(scope.spawn(move || {
+                        let _permit = permit;
+                        ctx.run(|| {
+                            while !crate::parallel::should_yield_worker(worker_idx) {
+                                let next = {
+                                    let mut guard = queue.lock().unwrap();
+                                    guard.next()
+                                };
+                                let Some(sw) = next else {
+                                    break;
+                                };
+                                run_strip(sw);
+                            }
+                        });
+                    }));
+                }
+                while let Some(sw) = {
+                    let mut guard = queue.lock().unwrap();
+                    guard.next()
+                } {
+                    run_strip(sw);
+                }
+                for h in handles {
+                    let _ = h.join();
+                }
+            });
+            let _ = has_em;
+        }
+        if has_emitter.load(Ordering::Relaxed) {
+            self.has_emitter = true;
+        }
+    }
+
     fn pose(&mut self, actor: &Actor, world: &crate::model::World, place: M, view: View) {
         let Some((_, im)) = self.images.iter_mut().find(|(n, _)| n == "pose2d") else {
             return;
@@ -1065,23 +2044,108 @@ fn draw(
     radius: f64,
     ground: f64,
 ) {
-    let shadows = if film.shadow > 0 {
-        let mut map = Shadow::new(
+    let mut local_shadows =
+        if film.pbr && !frame.hdr.is_empty() && frame.local.iter().any(|l| l.cast_shadows()) {
+            frame
+                .local
+                .iter()
+                .map(|l| {
+                    l.cast_shadows().then(|| {
+                        LocalShadow::new(l.pos(), l.dir(), l.range(), l.cone(), l.shadow_size())
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let mut shadows = (film.shadow > 0).then(|| {
+        Shadow::new(
             film.shadow,
             view.key(),
             geometry.iter().flat_map(|g| g.positions.iter().copied()),
             view.shadow_region(),
-        );
-        for g in geometry {
-            if g.paint.is_some_and(|p| p.is_blend(g.mid)) {
-                continue;
-            }
-            map.caster(&g.positions, &g.mesh.triangles, g.paint, g.mid)
+        )
+    });
+
+    {
+        enum ShadowTask<'a> {
+            Dir(&'a mut Shadow),
+            Local(&'a mut crate::shadow::PerspectiveShadow),
         }
-        Some(map)
-    } else {
-        None
-    };
+        let mut tasks = Vec::new();
+        if let Some(dir_map) = shadows.as_mut() {
+            tasks.push(ShadowTask::Dir(dir_map));
+        }
+        for map in local_shadows.iter_mut().flatten() {
+            for face in map.faces_mut() {
+                tasks.push(ShadowTask::Local(face));
+            }
+        }
+        let run_task = |task: ShadowTask<'_>| match task {
+            ShadowTask::Dir(map) => {
+                for g in geometry {
+                    if g.paint.is_some_and(|p| p.is_blend(g.mid)) {
+                        continue;
+                    }
+                    map.caster(&g.positions, &g.mesh.triangles, g.paint, g.mid);
+                }
+            }
+            ShadowTask::Local(face) => {
+                for g in geometry {
+                    if g.paint.is_some_and(|p| p.is_blend(g.mid) || p.emits(g.mid)) {
+                        continue;
+                    }
+                    face.caster(&g.positions, &g.mesh.triangles, g.paint, g.mid);
+                }
+            }
+        };
+        if tasks.len() <= 1 {
+            for t in tasks {
+                run_task(t);
+            }
+        } else {
+            let permits = crate::parallel::take_extra_permits(tasks.len().saturating_sub(1));
+            if permits.is_empty() {
+                for t in tasks {
+                    run_task(t);
+                }
+            } else {
+                let queue = &Mutex::new(tasks.into_iter());
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(permits.len());
+                    for (worker_idx, permit) in permits.into_iter().enumerate() {
+                        let ctx = crate::system::worker_context();
+                        handles.push(scope.spawn(move || {
+                            let _permit = permit;
+                            ctx.run(|| {
+                                while !crate::parallel::should_yield_worker(worker_idx) {
+                                    let next = {
+                                        let mut guard = queue.lock().unwrap();
+                                        guard.next()
+                                    };
+                                    let Some(t) = next else {
+                                        break;
+                                    };
+                                    run_task(t);
+                                }
+                            });
+                        }));
+                    }
+                    while let Some(t) = {
+                        let mut guard = queue.lock().unwrap();
+                        guard.next()
+                    } {
+                        run_task(t);
+                    }
+                    for h in handles {
+                        let _ = h.join();
+                    }
+                });
+            }
+        }
+    }
+    frame.local_shadows = local_shadows;
+
     if film.floor {
         let y = film.floor_y.unwrap_or_else(|| {
             geometry
@@ -1092,10 +2156,42 @@ fn draw(
         });
         frame.floor(view, style, center, radius, y, shadows.as_ref(), film)
     }
-    let mut raster = |g: &Geometry, triangles: &[[usize; 3]]| {
+
+    let mut opaque_indices = Vec::with_capacity(geometry.len());
+    let mut blended = Vec::new();
+    for (index, g) in geometry.iter().enumerate() {
+        if g.paint.is_some_and(|p| p.is_blend(g.mid)) {
+            for (k, tri) in g.mesh.triangles.iter().enumerate() {
+                let depth = tri
+                    .iter()
+                    .map(|&i| view.space(g.positions[i]).2)
+                    .sum::<f64>();
+                blended.push((depth, index, k));
+            }
+        } else {
+            opaque_indices.push(index);
+        }
+    }
+    frame.draw_opaque_parallel(
+        geometry,
+        &opaque_indices,
+        view,
+        style,
+        ground,
+        radius,
+        film,
+        shadows.as_ref(),
+    );
+
+    blended.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    for (i, (_, index, k)) in blended.into_iter().enumerate() {
+        if i % 256 == 0 && crate::tick().is_err() {
+            return;
+        }
+        let g = &geometry[index];
         frame.mesh(
             g.mesh,
-            triangles,
+            &g.mesh.triangles[k..=k],
             g.paint,
             &g.positions,
             &g.normals,
@@ -1108,29 +2204,7 @@ fn draw(
             radius,
             film,
             shadows.as_ref(),
-        )
-    };
-    let mut blended = Vec::new();
-    for (index, g) in geometry.iter().enumerate() {
-        if g.paint.is_some_and(|p| p.is_blend(g.mid)) {
-            for (k, tri) in g.mesh.triangles.iter().enumerate() {
-                let depth = tri
-                    .iter()
-                    .map(|&i| view.space(g.positions[i]).2)
-                    .sum::<f64>();
-                blended.push((depth, index, k));
-            }
-        } else {
-            raster(g, &g.mesh.triangles);
-        }
-    }
-    blended.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-    for (i, (_, index, k)) in blended.into_iter().enumerate() {
-        if i % 256 == 0 && crate::tick().is_err() {
-            return;
-        }
-        let g = &geometry[index];
-        raster(g, &g.mesh.triangles[k..=k]);
+        );
     }
 }
 pub fn panel(
@@ -1366,6 +2440,8 @@ pub fn dimensions(j: &J) -> R<(usize, usize)> {
     Ok((w, h))
 }
 pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
+    let j = crate::film::apply_look_preset(j)?;
+    let j = j.as_ref();
     let (w, h) = dimensions(j)?;
     let names: Vec<String> = if j["passes"] == J::Null {
         vec!["rgb".into()]
@@ -2055,4 +3131,237 @@ mod tests {
         assert!((q.rot(V::Y) - track_vec(v.up, true)).len() < 1e-10);
         Ok(())
     }
+
+    #[test]
+    fn ssr_reflects_bright_source_onto_glossy_floor() -> R<()> {
+        let j = parse(br#"{"camera":{"pos":[0,1,3],"target":[0,1,0]},"ssr":0.9,"quality":"fast","tonemap":true}"#)?;
+        let film = Film::new(&j, 16, 16)?;
+        let view = camera(&j, 0, V::default(), 5., V::default(), 16, 16)?;
+        let mut frame = Frame::new(&["rgb".into()], 16, 16, &film);
+        for y in 0..16 {
+            for x in 0..16 {
+                let i = y * 16 + x;
+                if y < 12 {
+                    frame.z[i] = 1.0 / 6.0;
+                    frame.hdr[i] = [3.0, 6.0, 4.0];
+                    frame.normals[i] = [0, 0, 127];
+                    frame.ssr_surf[i] = [240, 10];
+                } else {
+                    let floor_d = view.focal / (y as f64 + 0.5 - 8.0);
+                    frame.z[i] = (1.0 / floor_d) as f32;
+                    frame.hdr[i] = [0.0, 0.0, 0.0];
+                    frame.normals[i] = [0, 127, 0];
+                    frame.ssr_surf[i] = [10, 140];
+                }
+            }
+        }
+        frame.add_screen_space_reflections(view, &film, 16, 16, 1);
+        let floor_px = frame.hdr[13 * 16 + 8];
+        assert!(floor_px[0] > 0.1 && floor_px[1] > 0.2, "got {floor_px:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn ssgi_bounces_green_floor_onto_matte_wall() -> R<()> {
+        let j = parse(br#"{"camera":{"pos":[0,1,3],"target":[0,1,0]},"ssgi":1.0,"quality":"fast","tonemap":true}"#)?;
+        let film = Film::new(&j, 16, 16)?;
+        let view = camera(&j, 0, V::default(), 5., V::default(), 16, 16)?;
+        let mut frame = Frame::new(&["rgb".into()], 16, 16, &film);
+        for y in 0..16 {
+            for x in 0..16 {
+                let i = y * 16 + x;
+                if y < 10 {
+                    frame.z[i] = 1.0 / 3.5;
+                    frame.hdr[i] = [0.0, 0.0, 0.0];
+                    frame.normals[i] = [0, 0, 127];
+                    frame.albedo[i] = [220, 220, 220];
+                } else {
+                    frame.z[i] = 1.0 / 3.2;
+                    frame.hdr[i] = [0.0, 4.0, 0.0];
+                    frame.normals[i] = [0, 127, 0];
+                    frame.albedo[i] = [180, 180, 180];
+                }
+            }
+        }
+        frame.add_screen_space_gi(view, &film, 16, 16, 1);
+        let wall_px = frame.hdr[8 * 16 + 8];
+        assert!(wall_px[1] > 0.04 && wall_px[0] == 0.0, "got {wall_px:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_opaque_visibility_raster_matches_reference_mesh() -> R<()> {
+        let j = parse(
+            br#"{
+            "camera":{"pos":[0,1.2,3.5],"target":[0,0.8,0]},
+            "quality":"balanced",
+            "floor":false,
+            "tonemap_mode":"agx",
+            "ssr":0.5,
+            "ssgi":0.4,
+            "point_lights":[{"pos":[0.3,2.0,1.5],"color":[0.8,1.0,0.9],"intensity":2.5,"range":6.0}]
+        }"#,
+        )?;
+        let film = Film::new(&j, 64, 48)?;
+        let view = camera(&j, 0, V::default(), 5., V::default(), 64, 48)?;
+        let mesh = crate::model::Mesh {
+            targets: vec![],
+            defaults: vec![],
+            material: None,
+            double_sided: false,
+            uv: vec![],
+            node: 0,
+            verts: vec![
+                V(-1.5, 0., -1.5),
+                V(1.5, 0., -1.5),
+                V(1.5, 0., 1.5),
+                V(-1.5, 0., 1.5),
+                V(-0.4, 0., 0.),
+                V(0.4, 0., 0.),
+                V(0.0, 1.3, 0.),
+            ],
+            normals: vec![
+                V::Y,
+                V::Y,
+                V::Y,
+                V::Y,
+                V(0., 0., 1.),
+                V(0., 0., 1.),
+                V(0., 0., 1.),
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3], [4, 5, 6]],
+            weights: vec![],
+            binds: vec![],
+        };
+        let geom = [Geometry {
+            mesh: &mesh,
+            paint: None,
+            positions: std::borrow::Cow::Borrowed(&mesh.verts),
+            normals: mesh.normals.clone(),
+            mid: 0,
+            offset: 0,
+            winding: 1.,
+        }];
+
+        let local = LocalLights::parse(&j)?.resolve(0, |_, _| unreachable!())?;
+        let mut seq_frame = Frame::new(&["rgb".into()], view.w, view.h, &film);
+        seq_frame.prepare_environment(view, Style::legacy(), &film);
+        seq_frame.local = local.clone();
+        seq_frame.mesh(
+            geom[0].mesh,
+            &mesh.triangles,
+            None,
+            &geom[0].positions,
+            &geom[0].normals,
+            view,
+            Style::legacy(),
+            0,
+            1.,
+            0,
+            0.,
+            3.,
+            &film,
+            None,
+        );
+        seq_frame.resolve(&film, view, 0, &geom, Style::legacy());
+
+        let mut par_frame = Frame::new(&["rgb".into()], view.w, view.h, &film);
+        par_frame.prepare_environment(view, Style::legacy(), &film);
+        par_frame.local = local;
+        draw(
+            &mut par_frame,
+            &geom,
+            view,
+            Style::legacy(),
+            &film,
+            V::default(),
+            3.,
+            0.,
+        );
+        par_frame.resolve(&film, view, 0, &geom, Style::legacy());
+
+        let seq_rgb = &seq_frame
+            .images
+            .iter()
+            .find(|(n, _)| n == "rgb")
+            .unwrap()
+            .1
+            .rgb;
+        let par_rgb = &par_frame
+            .images
+            .iter()
+            .find(|(n, _)| n == "rgb")
+            .unwrap()
+            .1
+            .rgb;
+        assert_eq!(seq_rgb, par_rgb);
+        Ok(())
+    }
+}
+
+fn build_hdr_mips(src: &[[f32; 3]], w: usize, h: usize) -> Vec<(usize, usize, Vec<[f32; 3]>)> {
+    let mut mips = Vec::with_capacity(4);
+    mips.push((w, h, src.to_vec()));
+    for _ in 0..3 {
+        let (sw, sh, prev) = mips.last().unwrap();
+        if *sw <= 1 && *sh <= 1 {
+            break;
+        }
+        let dw = (*sw).div_ceil(2);
+        let dh = (*sh).div_ceil(2);
+        let mut down = vec![[0.0_f32; 3]; dw * dh];
+        for y in 0..dh {
+            for x in 0..dw {
+                let mut sum = [0.0_f32; 3];
+                let mut cnt = 0.0_f32;
+                for sy in 2 * y..(2 * y + 2).min(*sh) {
+                    for sx in 2 * x..(2 * x + 2).min(*sw) {
+                        let c = prev[sy * *sw + sx];
+                        for k in 0..3 {
+                            sum[k] += c[k];
+                        }
+                        cnt += 1.0;
+                    }
+                }
+                down[y * dw + x] = sum.map(|v| v / cnt.max(1.0));
+            }
+        }
+        mips.push((dw, dh, down));
+    }
+    mips
+}
+
+fn sample_mip(mips: &[(usize, usize, Vec<[f32; 3]>)], level: f64, fx: f64, fy: f64) -> [f32; 3] {
+    let (w0, h0, _) = mips[0];
+    let u = ((fx + 0.5) / w0.max(1) as f64).clamp(0.0, 1.0);
+    let v = ((fy + 0.5) / h0.max(1) as f64).clamp(0.0, 1.0);
+    let sample_lvl = |idx: usize| -> [f32; 3] {
+        let &(mw, mh, ref buf) = &mips[idx];
+        let x = (u * mw as f64 - 0.5).clamp(0.0, (mw - 1) as f64);
+        let y = (v * mh as f64 - 0.5).clamp(0.0, (mh - 1) as f64);
+        let x0 = x.floor() as usize;
+        let y0 = y.floor() as usize;
+        let x1 = (x0 + 1).min(mw - 1);
+        let y1 = (y0 + 1).min(mh - 1);
+        let tx = (x - x0 as f64) as f32;
+        let ty = (y - y0 as f64) as f32;
+        let c00 = buf[y0 * mw + x0];
+        let c10 = buf[y0 * mw + x1];
+        let c01 = buf[y1 * mw + x0];
+        let c11 = buf[y1 * mw + x1];
+        std::array::from_fn(|k| {
+            (c00[k] * (1.0 - tx) + c10[k] * tx) * (1.0 - ty)
+                + (c01[k] * (1.0 - tx) + c11[k] * tx) * ty
+        })
+    };
+    let max_idx = mips.len() - 1;
+    let l0 = (level.floor() as usize).min(max_idx);
+    let l1 = (l0 + 1).min(max_idx);
+    if l0 == l1 {
+        return sample_lvl(l0);
+    }
+    let frac = (level - l0 as f64).clamp(0.0, 1.0) as f32;
+    let a = sample_lvl(l0);
+    let b = sample_lvl(l1);
+    std::array::from_fn(|k| a[k] * (1.0 - frac) + b[k] * frac)
 }

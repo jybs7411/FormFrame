@@ -708,6 +708,9 @@
     "op_start": {
       "type": "object",
       "properties": {
+        "look_preset": {
+          "$ref": "#/$defs/look_preset"
+        },
         "quality": {
           "enum": [
             "fast",
@@ -726,6 +729,45 @@
         },
         "ssao": {
           "type": "boolean"
+        },
+        "ao_strength": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "ssr": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          ]
+        },
+        "ssgi": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 2
+            }
+          ]
+        },
+        "chromatic_aberration": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "sharpen": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
         },
         "tonemap": {
           "type": "boolean"
@@ -1861,6 +1903,9 @@
     "op_compare": {
       "type": "object",
       "properties": {
+        "look_preset": {
+          "$ref": "#/$defs/look_preset"
+        },
         "quality": {
           "enum": [
             "fast",
@@ -1879,6 +1924,45 @@
         },
         "ssao": {
           "type": "boolean"
+        },
+        "ao_strength": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "ssr": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          ]
+        },
+        "ssgi": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 2
+            }
+          ]
+        },
+        "chromatic_aberration": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "sharpen": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
         },
         "tonemap": {
           "type": "boolean"
@@ -2263,6 +2347,9 @@
     "op_sheet": {
       "type": "object",
       "properties": {
+        "look_preset": {
+          "$ref": "#/$defs/look_preset"
+        },
         "quality": {
           "enum": [
             "fast",
@@ -2281,6 +2368,45 @@
         },
         "ssao": {
           "type": "boolean"
+        },
+        "ao_strength": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "ssr": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          ]
+        },
+        "ssgi": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 2
+            }
+          ]
+        },
+        "chromatic_aberration": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "sharpen": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
         },
         "tonemap": {
           "type": "boolean"
@@ -4276,7 +4402,7 @@
     },
     "op_forma": {
       "type": "object",
-      "description": "Run the bundled Forma modeling CLI. args are literal native arguments. Use [\"spec\"] for the modeling language. Batch steps produce a referenceable file. Use eval for glb/obj, render for png, draw for svg. Native failures have a nonzero exit_code and diagnostics in stderr or stdout.",
+      "description": "Run the bundled Forma modeling CLI. args are literal native arguments. Use [\"spec\"] for the modeling language. Supports #include \"path.forma\" and #include_once \"path.forma\" preprocessing before evaluation, and compact: true (or CLI --compact/--summary) to condense multi-part clean stdout into one summary line while preserving full diagnostics on failure. Batch steps produce a referenceable file. Use eval for glb/obj, render for png, draw for svg. Native failures have a nonzero exit_code and diagnostics in stderr or stdout.",
       "properties": {
         "op": {
           "const": "forma"
@@ -4294,6 +4420,10 @@
         "stdin": {
           "type": "string",
           "description": "UTF-8 Forma script for piped input; maximum 1 MiB"
+        },
+        "compact": {
+          "type": "boolean",
+          "description": "Condense clean multi-part OK stdout into a single summary line with total vertices, faces, watertight status, and merged bounds; full diagnostics are always preserved on warnings or errors"
         },
         "dry_run": {
           "type": "boolean"
@@ -4437,6 +4567,27 @@
             },
             "bottom": {
               "$ref": "#/$defs/film_color"
+            },
+            "horizon": {
+              "$ref": "#/$defs/film_color"
+            },
+            "horizon_y": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "clouds": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "stars": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "seed": {
+              "type": "number"
             }
           },
           "required": [
@@ -4487,6 +4638,27 @@
             },
             "bottom": {
               "$ref": "#/$defs/film_color"
+            },
+            "horizon": {
+              "$ref": "#/$defs/film_color"
+            },
+            "horizon_y": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "clouds": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "stars": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "seed": {
+              "type": "number"
             }
           },
           "required": [
@@ -4520,6 +4692,11 @@
         },
         "end": {
           "type": "number"
+        },
+        "density": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 8
         }
       },
       "required": [
@@ -4574,6 +4751,9 @@
     "op_shot": {
       "type": "object",
       "properties": {
+        "look_preset": {
+          "$ref": "#/$defs/look_preset"
+        },
         "quality": {
           "enum": [
             "fast",
@@ -4592,6 +4772,45 @@
         },
         "ssao": {
           "type": "boolean"
+        },
+        "ao_strength": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "ssr": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          ]
+        },
+        "ssgi": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 2
+            }
+          ]
+        },
+        "chromatic_aberration": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "sharpen": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
         },
         "tonemap": {
           "type": "boolean"
@@ -7314,6 +7533,27 @@
         },
         "offset": {
           "$ref": "#/$defs/shot_vector"
+        },
+        "cast_shadows": {
+          "type": "boolean"
+        },
+        "shadow_size": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 1024
+        },
+        "scatter": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "axis": {
+          "$ref": "#/$defs/shot_vector"
+        },
+        "length": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 20
         }
       },
       "required": [],
@@ -7366,6 +7606,19 @@
           "type": "number",
           "exclusiveMinimum": 0,
           "maximum": 90
+        },
+        "cast_shadows": {
+          "type": "boolean"
+        },
+        "shadow_size": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 1024
+        },
+        "scatter": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
         }
       },
       "required": [],
@@ -7397,6 +7650,27 @@
         "range": {
           "type": "number",
           "exclusiveMinimum": 0
+        },
+        "cast_shadows": {
+          "type": "boolean"
+        },
+        "shadow_size": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 1024
+        },
+        "scatter": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "axis": {
+          "$ref": "#/$defs/shot_vector"
+        },
+        "length": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 20
         }
       },
       "required": [],
@@ -7425,6 +7699,19 @@
         },
         "dir": {
           "$ref": "#/$defs/shot_vector"
+        },
+        "cast_shadows": {
+          "type": "boolean"
+        },
+        "shadow_size": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 1024
+        },
+        "scatter": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
         }
       },
       "required": [],
@@ -7504,6 +7791,9 @@
           "type": "string",
           "minLength": 1
         },
+        "preset": {
+          "$ref": "#/$defs/material_preset"
+        },
         "shader": {
           "enum": [
             "standard",
@@ -7511,10 +7801,19 @@
             "plaster",
             "fabric",
             "glass",
-            "mirror"
+            "mirror",
+            "concrete",
+            "wet_concrete",
+            "weathered_wall",
+            "brushed_metal",
+            "painted_metal",
+            "building_facade"
           ]
         },
         "color": {
+          "$ref": "#/$defs/film_linear_rgb"
+        },
+        "secondary_color": {
           "$ref": "#/$defs/film_linear_rgb"
         },
         "roughness": {
@@ -7542,6 +7841,20 @@
           "type": "number",
           "minimum": 0,
           "maximum": 1
+        },
+        "wear": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "wetness": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "dado_height": {
+          "type": "number",
+          "minimum": 0
         }
       },
       "required": [
@@ -8050,6 +8363,36 @@
           ]
         }
       ]
+    },
+    "look_preset": {
+      "type": "string",
+      "description": "Declarative render preset expanded into default film/lighting fields (any explicit field overrides preset defaults). studio_pbr: high/studio/aces/shadows/ssao/floor=true/exposure=1.0; cinematic_agx: high/dramatic/agx/ssr=0.55/ssgi=0.45/bloom/vignette/floor=false; night_interior: high/dramatic/agx/ao=1.4/ssr=0.65/ssgi=0.5/bloom/vignette/grain/floor=false + dim ambient & key (shot); daylight_exterior: high/studio/agx/ssgi=0.35/exposure=1.05/bloom + warm sun key (shot); clay_turntable: balanced/clay/studio/aces/ssao/floor=true; preview_fast: fast/ssaa=1/no shadows/no post/tonemap=aces.",
+      "enum": [
+        "studio_pbr",
+        "cinematic_agx",
+        "night_interior",
+        "daylight_exterior",
+        "clay_turntable",
+        "preview_fast"
+      ]
+    },
+    "material_preset": {
+      "type": "string",
+      "description": "Declarative PBR procedural material preset for material_overrides (any explicit shader/color/scalar field overrides preset defaults).",
+      "enum": [
+        "concrete_dry",
+        "concrete_wet",
+        "weathered_plaster",
+        "plaster_clean",
+        "brushed_steel",
+        "painted_steel",
+        "warm_wood",
+        "dark_wood",
+        "clear_glass",
+        "frosted_glass",
+        "mirror",
+        "matte_fabric"
+      ]
     }
   },
   "x-cli": {
@@ -8157,7 +8500,8 @@
         "stdin": "prop = box(1, 1, 1)"
       },
       "json": "formframe submit --auto-start --json JOB.json",
-      "outputs": "Native CLI prints Forma output. In the JSON envelope check result.exit_code and parse result.stdout when using native --json."
+      "preprocessing": "Supports #include \"path.forma\" and #include_once \"path.forma\" in .forma files and stdin.",
+      "outputs": "Native CLI prints Forma output. Use compact: true (or CLI --compact/--summary) to condense clean multi-part OK stdout to 1 line while preserving full diagnostics on failure. In the JSON envelope check result.exit_code and parse result.stdout when using native --json."
     }
   }
 }

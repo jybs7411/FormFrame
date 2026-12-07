@@ -216,6 +216,13 @@ fn digest(job: &J) -> R<String> {
     let metadata = crate::ops::meta(op).unwrap_or_default();
     if metadata.needs_forma_hash && op == "forma" {
         hash.add(hash_file(&crate::forma::binary()?)?.as_bytes())?;
+        let cwd = Path::new(job["cwd"].s()?);
+        if let Ok(stdin) = job["stdin"].s()
+            && !stdin.is_empty()
+            && let Some(expanded) = crate::forma::expand_source(stdin, cwd)?
+        {
+            hash.add(expanded.as_bytes())?;
+        }
         let mut args = job["args"].items()?.iter().skip(1);
         while let Some(arg) = args.next() {
             match arg.s()? {
@@ -226,7 +233,12 @@ fn digest(job: &J) -> R<String> {
                     return fail("use a separate batch step for each Forma product");
                 }
                 path if !path.starts_with('-') => {
-                    hash.add(hash_file(&Path::new(job["cwd"].s()?).join(path))?.as_bytes())?
+                    let full = cwd.join(path);
+                    if let Some(expanded) = crate::forma::expand_file(&full)? {
+                        hash.add(expanded.as_bytes())?;
+                    } else {
+                        hash.add(hash_file(&full)?.as_bytes())?;
+                    }
                 }
                 _ => {}
             }

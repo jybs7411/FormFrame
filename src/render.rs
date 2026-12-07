@@ -209,6 +209,7 @@ fn review_film(j: &J, w: usize, h: usize, m: &Model) -> R<Option<crate::film::Fi
     if matches!(j["quality"].s(), Ok("high" | "balanced"))
         || j["lighting"].s().is_ok_and(|s| s != "legacy")
         || [
+            "look_preset",
             "tonemap",
             "tonemap_mode",
             "color_balance",
@@ -217,6 +218,11 @@ fn review_film(j: &J, w: usize, h: usize, m: &Model) -> R<Option<crate::film::Fi
             "contact_shadows",
             "shadows",
             "ssao",
+            "ao_strength",
+            "ssr",
+            "ssgi",
+            "chromatic_aberration",
+            "sharpen",
             "ssaa",
             "floor",
             "background",
@@ -257,6 +263,8 @@ fn review_tile(
     }
 }
 pub fn render(m: &Model, j: &J) -> R<J> {
+    let j = crate::film::apply_look_preset(j)?;
+    let j = j.as_ref();
     let op = j["op"].s()?;
     let s = crate::validate::render_size(j)?;
     let out = Path::new(j["output"].s()?);

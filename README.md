@@ -5,7 +5,7 @@
 [![GPU](https://img.shields.io/badge/GPU%20VRAM-0%20bytes-2EA44F?style=flat-square)](#why-formframe)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-**Zero-dependency pure-Rust (`4.65 MiB`), 0% GPU headless 3D CLI for AI agents and automated game/video pipelines.**
+**Zero-dependency pure-Rust (`5.17 MiB`), 0% GPU headless 3D CLI for AI agents and automated game/video pipelines.**
 
 One JSON interface with **33 operations** covering procedural modeling (bundled **Forma v0.4.4**), skin-aware retopology & texture baking, multi-view & skeleton-free silhouette motion capture, 120 Hz secondary physics, local HDR/AgX CPU rendering, universal game VFX (`vfx_trails`, `vfx_particles`, `hitstops`), multi-shot cutscene editing (`edit`), audio beat detection, and parallel DAG batch execution with SHA-256 caching.
 
@@ -15,9 +15,9 @@ One JSON interface with **33 operations** covering procedural modeling (bundled 
 
 ## Why FormFrame?
 
-- **Pure Rust, zero external Cargo crates**: Instant offline builds (`cargo build --release --offline`), `4.65 MiB` executable, no Python runtime or Blender installation required.
-- **0% GPU VRAM**: Deterministic CPU software renderer with HDR PBR, 512²/1024² shadow maps + Poisson PCF, SSAO, screen-space contact shadows, AgX/ACES tonemapping, multi-res bloom, DoF, and 6 AOV passes (`rgb`, `alpha`, `depth`, `normal`, `mask`, `pose2d`).
-- **Built for AI agents & CI**: Machine-readable JSON schema (`formframe tool describe --json`), compact model inspection (`inspect` `compact: true`), atomic non-overwriting outputs, persistent named-pipe daemon (`\\.\pipe\formframe-v1`), async job queue (`job-wait` `any: true`), and DAG-parallel `batch` pipelines with SHA-256 receipts.
+- **Pure Rust, zero external Cargo crates**: Instant offline builds (`cargo build --release --offline`), `5.17 MiB` executable, no Python runtime or Blender installation required.
+- **0% GPU VRAM**: Deterministic CPU software renderer with HDR PBR, 512²/1024² directional & local spot/cubemap shadow maps (`cast_shadows`), Poisson PCF, SSAO (`ao_strength`), screen-space contact shadows, `ssr`, `ssgi`, AgX/ACES tonemapping, procedural sky (`horizon`, `clouds`, `stars`), exponential `fog.density`, multi-res bloom, DoF, `chromatic_aberration`, `sharpen`, and 6 AOV passes (`rgb`, `alpha`, `depth`, `normal`, `mask`, `pose2d`).
+- **Built for AI agents & CI**: Machine-readable JSON schema (`formframe tool describe --json`), compact model/geometry outputs (`inspect` `compact: true`, `forma` `--compact` / `compact: true`), `#include` / `#include_once` modular `.forma` preprocessing, declarative `look_preset` & `material_overrides[].preset` shorthands, atomic non-overwriting outputs, persistent named-pipe daemon (`\\.\pipe\formframe-v1`), async job queue (`job-wait` `any: true`), and DAG-parallel `batch` pipelines with SHA-256 receipts.
 
 ---
 
@@ -54,7 +54,7 @@ Outputs are saved with SHA-256 receipts under `results/quickstart/` and `results
 ### A. Procedural Modeling, Retopology & Assembly (4)
 | `op` | Description | Key Options |
 |---|---|---|
-| `forma` | Procedural 3D modeling, CSG booleans, sweep, `subsurf`, `remesh`, `unwrap` via bundled Forma v0.4.4 | `args`, `stdin`, `cwd`, `out_format` (`glb`/`png`/`svg`/`obj`) |
+| `forma` | Procedural 3D modeling, CSG booleans, sweep, `subsurf`, `remesh`, `unwrap` via bundled Forma v0.4.4 (`#include` / `#include_once` preprocessing) | `args`, `stdin`, `cwd`, `compact` (`--compact`), `out_format` (`glb`/`png`/`svg`/`obj`) |
 | `retopo` | Game-ready retopology (`skin_aware` QEM, `voxel` Forma remesh + LSCM UV, optional `instant_meshes`) | `mode`, `target_faces`, `ratio`, `joint_protect`, `smooth_iters`, `unwrap_uv`, `preserve_skin` |
 | `bake-maps` | High-poly → low-poly multithreaded UV texture baking embedded into GLB (`base_color`, `normal`, `ao`) | `high`, `low`, `maps`, `size`, `cage_distance`, `ao_samples`, `pad_px`, `export_pngs` |
 | `assemble` | Rigid bone-socket weapon/prop attachment, skinned apparel `weight_transfer`, mesh hiding | `attach` (`model`, `parent_bone`, `offset`, `rot_deg`, `scale`, `mode`, `source_mesh`), `hide_meshes` |
@@ -78,11 +78,11 @@ Outputs are saved with SHA-256 receipts under `results/quickstart/` and `results
 ### C. CPU Rendering, Universal VFX, Cutscene Editing & Visual Review (8)
 | `op` | Description | Key Options |
 |---|---|---|
-| `start` | Orthographic 3-view (`side`/`q45`/`front`) reference sheets + `cameras.json` for I2V video generators | `cameras`, `width`, `size`, `appearance`, `lighting`, `quality`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `contact_shadows` |
-| `shot` | Perspective & **ortho** cameras, multi-actor **`beats`**, **120 Hz secondary physics** (`spring_chains`/`cloth_sway`/`wind`), **local HDR lights** (`point_lights`/`spot_lights`), **procedural materials** (`material_overrides`), **AgX/ACES**, **universal VFX** (`vfx_trails`/`vfx_particles`/`hitstops`), **chapters**, **6 AOVs**, and **Unity camera/light track export** | `actors`, `beats`, `spring_chains`, `cloth_sway`, `wind`, `camera`/`camera_keys` (`projection`, `ortho_scale`, `curve: "step"`), `follow_actor`, `point_lights`, `spot_lights`, `light_keys`, `material_overrides`, `vfx_trails`, `vfx_particles`, `hitstops`, `chapters`, `passes`, `format` (`mp4`/`png_seq`), `quality`, `tonemap_mode`, `bloom`, `dof` (`focus_actor`/`focus_bone`), `camera_out`, `light_track_out`, `track_space` (`gltf`/`unity`), `codec` (`libx264`→`h264_mf`→`mpeg4`) |
+| `start` | Orthographic 3-view (`side`/`q45`/`front`) reference sheets + `cameras.json` for I2V video generators | `cameras`, `width`, `size`, `appearance`, `look_preset`, `lighting`, `quality`, `ssr`, `ssgi`, `ao_strength`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `chromatic_aberration`, `sharpen`, `contact_shadows` |
+| `shot` | Perspective & **ortho** cameras, multi-actor **`beats`**, **120 Hz secondary physics** (`spring_chains`/`cloth_sway`/`wind`), **local HDR lights** (`point_lights`/`spot_lights`, shadows, scatter, tube lights), **12 procedural shaders & presets** (`material_overrides`), **SSR·SSGI·procedural sky·exp fog·AgX/ACES**, **`look_preset`**, **universal VFX**, **chapters**, **6 AOVs**, and **Unity track export** | `look_preset`, `actors`, `beats`, `spring_chains`, `cloth_sway`, `wind`, `camera`/`camera_keys` (`projection`, `ortho_scale`, `curve: "step"`), `follow_actor`, `point_lights`, `spot_lights` (`cast_shadows`, `shadow_size`, `scatter`, `axis`, `length`), `light_keys`, `material_overrides` (`preset`, `shader`, `wear`, `wetness`, `dado_height`, `secondary_color`), `vfx_trails`, `vfx_particles`, `hitstops`, `chapters`, `passes`, `format` (`mp4`/`png_seq`), `quality`, `ssr`, `ssgi`, `ao_strength`, `chromatic_aberration`, `sharpen`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `background` (`horizon`, `clouds`, `stars`), `fog` (`density`), `bloom`, `dof` (`focus_actor`/`focus_bone`), `camera_out`, `light_track_out`, `track_space` (`gltf`/`unity`), `codec` (`libx264`→`h264_mf`→`mpeg4`) |
 | `edit` | **Multi-shot cutscene editor**: stitch MP4 clips with `xfade` transitions and mix multi-track BGM/SFX audio | `clips` (`video`, `trim`, `fade_in_s`, `fade_out_s`, `transition`), `audio_tracks` (`audio`, `start_s`, `trim`, `volume`, `fade_in_s`, `fade_out_s`, `loop`), `width`, `height`, `fps`, `codec` |
-| `compare` | Multi-clip & source-video comparison MP4 with 3D direct reprojection overlay and silhouette diff heatmap | `clips` (`overlay: {video, cameras, panel, alpha, skeleton, diff_silhouette, bg_mode, shadow_suppress}`), `quality`, `tonemap_mode`, `codec` |
-| `sheet` | 6 fps + phase key-pose contact sheet PNG | `view`, `phases`, `columns`, `appearance`, `quality`, `tonemap_mode` |
+| `compare` | Multi-clip & source-video comparison MP4 with 3D direct reprojection overlay and silhouette diff heatmap | `clips` (`overlay: {video, cameras, panel, alpha, skeleton, diff_silhouette, bg_mode, shadow_suppress}`), `look_preset`, `quality`, `tonemap_mode`, `ssr`, `ssgi`, `chromatic_aberration`, `sharpen`, `codec` |
+| `sheet` | 6 fps + phase key-pose contact sheet PNG | `view`, `phases`, `columns`, `appearance`, `look_preset`, `quality`, `tonemap_mode`, `ssr`, `ssgi` |
 | `trails` | Long-exposure motion trails + per-part accuracy (`parts`), timing delta (ms), `worst_windows`, error heatmap & HUD | `markers`, `groups`, `tracks`, `views2d`, `cameras`, `source_frames`, `color_mode` (`time`/`error`), `time_ticks`, `hud`, `timeline` |
 | `reference` | Extract key reference frames and PTS timestamps from source video | `video`, `frames`, `columns`, `size` |
 | `overlay` | Render 2D keypoint detection overlay contact sheet | `video`, `views2d`, `edges`, `source_size`, `frames`, `min_confidence` |
@@ -110,15 +110,18 @@ Outputs are saved with SHA-256 receipts under `results/quickstart/` and `results
 - **`hitstops[]`**: Freeze actor animation and secondary physics during impact frames while particles and camera keep moving.
 - **Cutscene `edit`**: Stitch multiple rendered `shot` MP4s with `xfade` transitions (`fadeblack`, `dissolve`, etc.) and multi-track BGM/SFX mixing (`loop`, `volume`, `start_s`, fades).
 
-### 2. Local HDR Lighting, Procedural Materials & AgX Film Grading
-- `point_lights` & `spot_lights` with bone/actor attachment (`attach_actor`, `attach_bone`) and keyframed `light_keys`.
-- `material_overrides` matching material/node/mesh names (`*`/`?` wildcards) with UV-free world-space procedural surfaces (`wood_plank`, `plaster`, `fabric`, `glass`, `mirror`) and HDR `emissive`.
-- `tonemap_mode: "agx"` (or `"aces"`), `color_balance` (`lift`/`gamma`/`gain`), `vignette`, `grain`, `contact_shadows`, and bone-tracking `dof` (`focus_actor`, `focus_bone`).
+### 2. Local HDR Lighting, Procedural Materials, Reflections & AgX Film Grading
+- **Parallel Strip Visibility-Buffer Rasterizer**: Zero-overdraw 16-row horizontal strip visibility buffer + range-culled parallel shadow map building across CPU cores (100% deterministic between 1 thread and multi-thread).
+- `point_lights` & `spot_lights` with bone/actor attachment (`attach_actor`, `attach_bone`), keyframed `light_keys`, perspective/cubemap local shadow maps (`cast_shadows`, `shadow_size`), volumetric light scattering (`scatter`), and linear `tube` lights (`length`, `axis`).
+- `material_overrides` matching material/node/mesh names (`*`/`?` wildcards) with 12 UV-free world-space procedural shaders (`standard`, `wood_plank`, `plaster`, `fabric`, `glass`, `mirror`, `concrete`, `wet_concrete`, `weathered_wall`, `brushed_metal`, `painted_metal`, `building_facade` with `wear`/`wetness`/`dado_height`/`secondary_color`), `material_overrides[].preset` shorthands (`concrete_dry`, `concrete_wet`, `weathered_plaster`, `plaster_clean`, `brushed_steel`, `painted_steel`, `warm_wood`, `dark_wood`, `clear_glass`, `frosted_glass`, `mirror`, `matte_fabric`), and HDR `emissive`.
+- Declarative `look_preset` (`studio_pbr`, `cinematic_agx`, `night_interior`, `daylight_exterior`, `clay_turntable`, `preview_fast`) expanding to full film/lighting defaults with explicit-field overrides and zero render-loop overhead, alongside `tonemap_mode: "agx"`/`"aces"`, `ssr`, `ssgi`, `ao_strength`, procedural sky (`background`: `horizon`, `horizon_y`, `clouds`, `stars`, `seed`), exponential `fog.density` (`0..=8`), `chromatic_aberration`, `sharpen`, `color_balance` (`lift`/`gamma`/`gain`), `vignette`, `grain`, `contact_shadows`, multi-res `bloom`, and bone-tracking `dof`.
+- **AI Token-Efficiency Suite**: `forma --compact` / `"compact": true` (1-line summary on clean scenes, full diagnostics on errors/non-watertight parts), `#include` / `#include_once` `.forma` modular preprocessing, `inspect` `"compact": true`, `look_preset`, and `material_overrides[].preset`.
 
 ### 3. Skeleton-Free Silhouette Mocap (`silhouette-fit` `from_video`)
 - Extract 3D skeletal motion directly from calibrated multi-view video without any 2D pose detector: 3D Visual Hull IK seeding, 5× incremental subtree rasterization, bilinear background modeling (`bg_mode: "bilinear"`), chroma-aware shadow suppression (`shadow_suppress`), auto joint limits, rotation smoothing, and automatic foot locking (`auto_foot_lock`).
 
-### 4. High-Scale Parallel Daemon & Resource Controls
+### 4. Elastic Multi-Core CPU Scheduler, High-Scale Daemon & Resource Controls
+- **Elastic CPU Sharing**: A single active job automatically bursts across all configured threads; when `K` concurrent jobs or frames run simultaneously, each job dynamically scales down to its fair share (`total / K`) and yields excess workers mid-pass without starvation or over-subscription.
 - `--threads 1..=256|auto` (`FORMFRAME_THREADS`) & `--renders 1..=256|auto` (`FORMFRAME_RENDERS`)
 - `--mem-mb 256..=65536` (`FORMFRAME_MEM_MB`) scaling frame buffers, model cache (up to 4 GiB / 128 models), and async history (up to 512 MiB / 4,096 records)
 - `--cpu-pct 10..=100` (`FORMFRAME_CPU_PCT`, default `80`) Windows Job Object hard cap for both daemon (`serve`/`--auto-start`) and `--standalone` (reserves 20% CPU headroom for desktop responsiveness; pass `100` to disable cap). `--standalone` processes share `Local\FormFrameStandalonePool-{pct}`.
