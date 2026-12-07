@@ -65,10 +65,19 @@ fn read_json(p: &Path) -> R<J> {
     parse(&buffers::read_file(p, 4 << 20)?)
 }
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+struct RemoveOnDrop(PathBuf);
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
 struct Output {
+    file: File,
     path: PathBuf,
     tmp: PathBuf,
-    file: File,
+    cleanup: RemoveOnDrop,
 }
 impl Output {
     fn new(p: &Path) -> R<Self> {
@@ -86,9 +95,10 @@ impl Output {
         ));
         let file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         Ok(Self {
-            path: p.into(),
-            tmp,
             file,
+            path: p.into(),
+            cleanup: RemoveOnDrop(tmp.clone()),
+            tmp,
         })
     }
     fn finish(self) -> R<()> {
@@ -107,6 +117,7 @@ impl Output {
         Ok(self.into_sealed())
     }
     fn into_sealed(mut self) -> Sealed {
+        self.cleanup.0.clear();
         Sealed {
             path: std::mem::take(&mut self.path),
             tmp: std::mem::take(&mut self.tmp),
@@ -125,13 +136,6 @@ impl Sealed {
 impl Drop for Sealed {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.tmp);
-    }
-}
-impl Drop for Output {
-    fn drop(&mut self) {
-        if !self.tmp.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.tmp);
-        }
     }
 }
 fn tick() -> R<()> {
