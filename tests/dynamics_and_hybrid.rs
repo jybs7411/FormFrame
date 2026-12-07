@@ -1,0 +1,961 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+#[derive(Clone, Debug, PartialEq)]
+enum Val {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Val>),
+    Obj(BTreeMap<String, Val>),
+}
+
+impl Val {
+    fn get(&self, k: &str) -> &Val {
+        match self {
+            Val::Obj(m) => m.get(k).unwrap_or(&Val::Null),
+            _ => &Val::Null,
+        }
+    }
+    fn as_f64(&self) -> f64 {
+        match self {
+            Val::Num(n) => *n,
+            _ => panic!("expected number, got {self:?}"),
+        }
+    }
+    fn as_bool(&self) -> bool {
+        match self {
+            Val::Bool(b) => *b,
+            _ => panic!("expected bool, got {self:?}"),
+        }
+    }
+    fn as_str(&self) -> &str {
+        match self {
+            Val::Str(s) => s,
+            _ => panic!("expected string, got {self:?}"),
+        }
+    }
+    fn as_arr(&self) -> &[Val] {
+        match self {
+            Val::Arr(a) => a,
+            _ => panic!("expected array, got {self:?}"),
+        }
+    }
+}
+
+struct Parser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+impl<'a> Parser<'a> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+    fn str(&mut self) -> String {
+        self.i += 1;
+        let mut s = Vec::new();
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            self.i += 1;
+            if c == b'"' {
+                break;
+            }
+            if c == b'\\' {
+                let esc = self.b[self.i];
+                self.i += 1;
+                match esc {
+                    b'"' => s.push(b'"'),
+                    b'\\' => s.push(b'\\'),
+                    b'/' => s.push(b'/'),
+                    b'n' => s.push(b'\n'),
+                    b'r' => s.push(b'\r'),
+                    b't' => s.push(b'\t'),
+                    _ => s.push(esc),
+                }
+            } else {
+                s.push(c);
+            }
+        }
+        String::from_utf8(s).unwrap()
+    }
+    fn val(&mut self) -> Val {
+        self.ws();
+        match self.b[self.i] {
+            b'{' => {
+                self.i += 1;
+                let mut m = BTreeMap::new();
+                loop {
+                    self.ws();
+                    if self.b[self.i] == b'}' {
+                        self.i += 1;
+                        return Val::Obj(m);
+                    }
+                    let k = self.str();
+                    self.ws();
+                    assert_eq!(self.b[self.i], b':');
+                    self.i += 1;
+                    let v = self.val();
+                    m.insert(k, v);
+                    self.ws();
+                    if self.b[self.i] == b',' {
+                        self.i += 1;
+                    }
+                }
+            }
+            b'[' => {
+                self.i += 1;
+                let mut a = Vec::new();
+                loop {
+                    self.ws();
+                    if self.b[self.i] == b']' {
+                        self.i += 1;
+                        return Val::Arr(a);
+                    }
+                    a.push(self.val());
+                    self.ws();
+                    if self.b[self.i] == b',' {
+                        self.i += 1;
+                    }
+                }
+            }
+            b'"' => Val::Str(self.str()),
+            b't' => {
+                self.i += 4;
+                Val::Bool(true)
+            }
+            b'f' => {
+                self.i += 5;
+                Val::Bool(false)
+            }
+            b'n' => {
+                self.i += 4;
+                Val::Null
+            }
+            _ => {
+                let start = self.i;
+                while self.i < self.b.len()
+                    && (self.b[self.i].is_ascii_digit()
+                        || matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E'))
+                {
+                    self.i += 1;
+                }
+                let s = std::str::from_utf8(&self.b[start..self.i]).unwrap();
+                Val::Num(s.parse::<f64>().unwrap())
+            }
+        }
+    }
+}
+
+fn parse_json(s: &str) -> Val {
+    Parser {
+        b: s.as_bytes(),
+        i: 0,
+    }
+    .val()
+}
+
+fn run_cli(dir: &Path, threads: Option<usize>, job_json: &str) -> (String, Val) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_formframe"));
+    cmd.current_dir(dir).arg("submit").arg("--standalone");
+    if let Some(t) = threads {
+        cmd.arg("--threads").arg(t.to_string());
+    }
+    cmd.arg("--json")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn formframe");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(job_json.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        out.status.success(),
+        "formframe failed:\nstdout={stdout}\nstderr={stderr}"
+    );
+    let parsed = parse_json(&stdout);
+    (stdout, parsed)
+}
+
+struct BinBuilder {
+    data: Vec<u8>,
+    views: Vec<String>,
+    accessors: Vec<String>,
+}
+
+impl BinBuilder {
+    fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            views: Vec::new(),
+            accessors: Vec::new(),
+        }
+    }
+    fn push_bytes(&mut self, bytes: &[u8]) -> usize {
+        while !self.data.len().is_multiple_of(4) {
+            self.data.push(0);
+        }
+        let off = self.data.len();
+        self.data.extend_from_slice(bytes);
+        while !self.data.len().is_multiple_of(4) {
+            self.data.push(0);
+        }
+        let id = self.views.len();
+        self.views.push(format!(
+            "{{\"buffer\":0,\"byteOffset\":{off},\"byteLength\":{}}}",
+            bytes.len()
+        ));
+        id
+    }
+    fn acc_f32_vec3(&mut self, pts: &[[f32; 3]], with_bounds: bool) -> usize {
+        let mut bytes = Vec::with_capacity(pts.len() * 12);
+        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for p in pts {
+            for k in 0..3 {
+                bytes.extend_from_slice(&p[k].to_le_bytes());
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let bv = self.push_bytes(&bytes);
+        let id = self.accessors.len();
+        let bounds = if with_bounds {
+            format!(
+                ",\"min\":[{},{},{}],\"max\":[{},{},{}]",
+                lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]
+            )
+        } else {
+            String::new()
+        };
+        self.accessors.push(format!(
+            "{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{},\"type\":\"VEC3\"{bounds}}}",
+            pts.len()
+        ));
+        id
+    }
+    fn acc_f32_vec4(&mut self, vs: &[[f32; 4]]) -> usize {
+        let mut bytes = Vec::with_capacity(vs.len() * 16);
+        for v in vs {
+            for &x in v {
+                bytes.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        let bv = self.push_bytes(&bytes);
+        let id = self.accessors.len();
+        self.accessors.push(format!(
+            "{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{},\"type\":\"VEC4\"}}",
+            vs.len()
+        ));
+        id
+    }
+    fn acc_u8_vec4(&mut self, vs: &[[u8; 4]]) -> usize {
+        let mut bytes = Vec::with_capacity(vs.len() * 4);
+        for v in vs {
+            bytes.extend_from_slice(v);
+        }
+        let bv = self.push_bytes(&bytes);
+        let id = self.accessors.len();
+        self.accessors.push(format!(
+            "{{\"bufferView\":{bv},\"componentType\":5121,\"count\":{},\"type\":\"VEC4\"}}",
+            vs.len()
+        ));
+        id
+    }
+    fn acc_f32_scalar(&mut self, vs: &[f32]) -> usize {
+        let mut bytes = Vec::with_capacity(vs.len() * 4);
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for &v in vs {
+            bytes.extend_from_slice(&v.to_le_bytes());
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        let bv = self.push_bytes(&bytes);
+        let id = self.accessors.len();
+        self.accessors.push(format!(
+            "{{\"bufferView\":{bv},\"componentType\":5126,\"count\":{},\"type\":\"SCALAR\",\"min\":[{lo}],\"max\":[{hi}]}}",
+            vs.len()
+        ));
+        id
+    }
+    fn acc_u16_scalar(&mut self, vs: &[u16]) -> usize {
+        let mut bytes = Vec::with_capacity(vs.len() * 2);
+        for &v in vs {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let bv = self.push_bytes(&bytes);
+        let id = self.accessors.len();
+        self.accessors.push(format!(
+            "{{\"bufferView\":{bv},\"componentType\":5123,\"count\":{},\"type\":\"SCALAR\"}}",
+            vs.len()
+        ));
+        id
+    }
+}
+
+fn box_verts_tris(lo: [f32; 3], hi: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[u16; 3]>) {
+    let [x0, y0, z0] = lo;
+    let [x1, y1, z1] = hi;
+    let verts = vec![
+        [x0, y0, z0],
+        [x1, y0, z0],
+        [x1, y1, z0],
+        [x0, y1, z0],
+        [x0, y0, z1],
+        [x1, y0, z1],
+        [x1, y1, z1],
+        [x0, y1, z1],
+    ];
+    let tris = vec![
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [2, 3, 7],
+        [2, 7, 6],
+        [0, 4, 7],
+        [0, 7, 3],
+        [1, 2, 6],
+        [1, 6, 5],
+    ];
+    (verts, tris)
+}
+
+fn rot_y_q(deg: f64) -> [f32; 4] {
+    let (s, c) = (deg.to_radians() * 0.5).sin_cos();
+    [0.0, s as f32, 0.0, c as f32]
+}
+
+fn rot_x_q(deg: f64) -> [f32; 4] {
+    let (s, c) = (deg.to_radians() * 0.5).sin_cos();
+    [s as f32, 0.0, 0.0, c as f32]
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("ff_dyn_{}_{}", name, std::process::id()));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn write_sword_rig(dir: &Path) -> PathBuf {
+    // Nodes:
+    // 0: pelvis [0, 0.9, 0]
+    // 1: chest [0, 0.4, 0]
+    // 2: upper_arm.R [-0.2, 0.1, 0]
+    // 3: forearm.R [-0.3, 0, 0]
+    // 4: hand.R [-0.25, 0, 0]
+    // 5: Greatsword (rigid attached to hand.R, [0, 0, 0.65])
+    // 6: skinned mesh node
+    // 7: upper_arm.L [0.2, 0.1, 0]
+    // 8: forearm.L [0.3, 0, 0]
+    // 9: hand.L [0.25, 0, 0]
+    // 10: foot.L [0.12, -0.9, 0]
+    // 11: foot.R [-0.12, -0.9, 0]
+    let mut b = BinBuilder::new();
+    let mut body_verts = Vec::new();
+    let mut body_joints = Vec::new();
+    let mut body_weights = Vec::new();
+    let mut body_tris = Vec::new();
+    let mut add_part = |lo: [f32; 3], hi: [f32; 3], joint_idx: u8| {
+        let base = body_verts.len() as u16;
+        let (vs, ts) = box_verts_tris(lo, hi);
+        for v in vs {
+            body_verts.push(v);
+            body_joints.push([joint_idx, 0, 0, 0]);
+            body_weights.push([1.0, 0.0, 0.0, 0.0]);
+        }
+        for [a, c, d] in ts {
+            body_tris.push(base + a);
+            body_tris.push(base + c);
+            body_tris.push(base + d);
+        }
+    };
+    add_part([-0.18, 0.8, -0.12], [0.18, 1.1, 0.12], 0); // pelvis
+    add_part([-0.22, 1.1, -0.14], [0.22, 1.5, 0.14], 1); // chest
+    add_part([-0.5, 1.32, -0.06], [-0.2, 1.48, 0.06], 2); // upper_arm.R
+    add_part([-0.75, 1.33, -0.05], [-0.5, 1.47, 0.05], 3); // forearm.R
+    add_part([0.2, 1.32, -0.06], [0.5, 1.48, 0.06], 5); // upper_arm.L
+    add_part([-0.18, 0.0, -0.10], [-0.06, 0.8, 0.14], 9); // foot.R / leg
+
+    let pos_acc = b.acc_f32_vec3(&body_verts, true);
+    let jnt_acc = b.acc_u8_vec4(&body_joints);
+    let wgt_acc = b.acc_f32_vec4(&body_weights);
+    let idx_acc = b.acc_u16_scalar(&body_tris);
+
+    let (sw_vs, sw_ts) = box_verts_tris([-0.05, -0.05, 0.0], [0.05, 0.05, 1.0]);
+    let sw_pos = b.acc_f32_vec3(&sw_vs, true);
+    let sw_flat: Vec<u16> = sw_ts.into_iter().flatten().collect();
+    let sw_idx = b.acc_u16_scalar(&sw_flat);
+
+    let fps = 30.0f32;
+    let n = 30usize;
+    let times: Vec<f32> = (0..n).map(|i| i as f32 / fps).collect();
+    let t_acc = b.acc_f32_scalar(&times);
+
+    // Clip 0: RoboticLinear (constant speed Y-rotation on upper_arm.R, zero lag)
+    let robo_rots: Vec<[f32; 4]> = (0..n)
+        .map(|i| rot_y_q(-45.0 + 135.0 * (i as f64 / (n - 1) as f64)))
+        .collect();
+    let robo_acc = b.acc_f32_vec4(&robo_rots);
+
+    // Clip 1: SmoothSwing (5th-order smoothstep easing + proximal->distal kinetic lag)
+    let gauss = |f: f64, center: f64| (-0.5 * ((f - center) / 2.2).powi(2)).exp();
+    let integral_curve = |center: f64, total: f64| -> Vec<[f32; 4]> {
+        let vals: Vec<f64> = (0..n)
+            .map(|k| (0..=k).map(|i| gauss(i as f64, center)).sum::<f64>())
+            .collect();
+        let max_v = vals.last().copied().unwrap().max(1e-6);
+        vals.into_iter()
+            .map(|v| rot_y_q(-30.0 + total * (v / max_v)))
+            .collect()
+    };
+    let smooth_chest = b.acc_f32_vec4(&integral_curve(10.0, 15.0));
+    let smooth_uarm = b.acc_f32_vec4(&integral_curve(14.0, 50.0));
+    let smooth_farm = b.acc_f32_vec4(&integral_curve(18.0, 130.0));
+
+    // Clip 2: SuddenStop (wind up, rapid slash peaking at f=14..15, abrupt halt at f=16)
+    let stop_uarm: Vec<[f32; 4]> = (0..n)
+        .map(|f| {
+            let deg = if f <= 9 {
+                0.0
+            } else if f <= 15 {
+                let u = (f - 9) as f64 / 6.0;
+                u * u * 120.0
+            } else {
+                120.0
+            };
+            rot_y_q(deg)
+        })
+        .collect();
+    let stop_farm: Vec<[f32; 4]> = (0..n)
+        .map(|f| {
+            let deg = if f <= 10 {
+                0.0
+            } else if f <= 15 {
+                let u = (f - 10) as f64 / 5.0;
+                u * u * 90.0
+            } else {
+                90.0
+            };
+            rot_y_q(deg)
+        })
+        .collect();
+    let stop_uarm_acc = b.acc_f32_vec4(&stop_uarm);
+    let stop_farm_acc = b.acc_f32_vec4(&stop_farm);
+
+    // Note: forearm.R has a +90 deg X roll in rest pose, while forearm.L has identity rest rotation!
+    let rx90 = rot_x_q(90.0);
+
+    let bin_path = dir.join("sword_rig.bin");
+    fs::write(&bin_path, &b.data).unwrap();
+
+    let gltf = format!(
+        r#"{{
+  "asset": {{"version": "2.0"}},
+  "scene": 0,
+  "scenes": [{{"nodes": [0, 6]}}],
+  "nodes": [
+    {{"name": "pelvis", "translation": [0, 0.9, 0], "children": [1, 10, 11]}},
+    {{"name": "chest", "translation": [0, 0.4, 0], "children": [2, 7]}},
+    {{"name": "upper_arm.R", "translation": [-0.2, 0.1, 0], "children": [3]}},
+    {{"name": "forearm.R", "translation": [-0.3, 0, 0], "rotation": [{},{},{},{}], "children": [4]}},
+    {{"name": "hand.R", "translation": [-0.25, 0, 0], "children": [5]}},
+    {{"name": "Greatsword", "translation": [0, 0, 0], "mesh": 1}},
+    {{"name": "BodyMesh", "mesh": 0, "skin": 0}},
+    {{"name": "upper_arm.L", "translation": [0.2, 0.1, 0], "children": [8]}},
+    {{"name": "forearm.L", "translation": [0.3, 0, 0], "children": [9]}},
+    {{"name": "hand.L", "translation": [0.25, 0, 0]}},
+    {{"name": "foot.L", "translation": [0.12, -0.9, 0]}},
+    {{"name": "foot.R", "translation": [-0.12, -0.9, 0]}}
+  ],
+  "meshes": [
+    {{"primitives": [{{"attributes": {{"POSITION": {pos_acc}, "JOINTS_0": {jnt_acc}, "WEIGHTS_0": {wgt_acc}}}, "indices": {idx_acc}}}]}},
+    {{"primitives": [{{"attributes": {{"POSITION": {sw_pos}}}, "indices": {sw_idx}}}]}}
+  ],
+  "skins": [{{"joints": [0, 1, 2, 3, 4, 7, 8, 9, 10, 11]}}],
+  "animations": [
+    {{
+      "name": "RoboticLinear",
+      "samplers": [{{"input": {t_acc}, "output": {robo_acc}}}],
+      "channels": [{{"sampler": 0, "target": {{"node": 2, "path": "rotation"}}}}]
+    }},
+    {{
+      "name": "SmoothSwing",
+      "samplers": [
+        {{"input": {t_acc}, "output": {smooth_chest}}},
+        {{"input": {t_acc}, "output": {smooth_uarm}}},
+        {{"input": {t_acc}, "output": {smooth_farm}}}
+      ],
+      "channels": [
+        {{"sampler": 0, "target": {{"node": 1, "path": "rotation"}}}},
+        {{"sampler": 1, "target": {{"node": 2, "path": "rotation"}}}},
+        {{"sampler": 2, "target": {{"node": 3, "path": "rotation"}}}}
+      ]
+    }},
+    {{
+      "name": "SuddenStop",
+      "samplers": [
+        {{"input": {t_acc}, "output": {stop_uarm_acc}}},
+        {{"input": {t_acc}, "output": {stop_farm_acc}}}
+      ],
+      "channels": [
+        {{"sampler": 0, "target": {{"node": 2, "path": "rotation"}}}},
+        {{"sampler": 1, "target": {{"node": 3, "path": "rotation"}}}}
+      ]
+    }}
+  ],
+  "buffers": [{{"byteLength": {}, "uri": "sword_rig.bin"}}],
+  "bufferViews": [{}],
+  "accessors": [{}]
+}}"#,
+        rx90[0],
+        rx90[1],
+        rx90[2],
+        rx90[3],
+        b.data.len(),
+        b.views.join(","),
+        b.accessors.join(","),
+    );
+    let gltf_path = dir.join("sword_rig.gltf");
+    fs::write(&gltf_path, gltf).unwrap();
+    gltf_path
+}
+
+#[test]
+fn score_and_trails_distinguish_robotic_linear_vs_smooth_swing() {
+    let dir = temp_dir("robotic_vs_swing");
+    write_sword_rig(&dir);
+
+    let (_, robo_score) = run_cli(
+        &dir,
+        Some(2),
+        r#"{"op":"score","model":"sword_rig.gltf","clip":"RoboticLinear","fps":30,"markers":[{"bone":"hand.R","mesh_tip":"Greatsword"}]}"#,
+    );
+    let r = &robo_score.get("result");
+    assert!(
+        r.get("arc_metrics").get("robotic_linear").as_bool(),
+        "expected robotic_linear=true: {:?}",
+        r.get("arc_metrics")
+    );
+    assert!(r.get("arc_metrics").get("uniformity_index").as_f64() > 0.85);
+    assert!(r.get("arc_metrics").get("peak_to_median_spacing").as_f64() < 1.25);
+    let patches = r.get("suggested_patches").as_arr();
+    assert!(
+        patches
+            .iter()
+            .any(|p| p.get("op").as_str() == "game-timing")
+    );
+    assert!(patches.iter().any(|p| p.get("op").as_str() == "clip-edit"));
+
+    let (_, smooth_score) = run_cli(
+        &dir,
+        Some(2),
+        r#"{"op":"score","model":"sword_rig.gltf","clip":"SmoothSwing","fps":30,"markers":[{"bone":"hand.R","mesh_tip":"Greatsword"}]}"#,
+    );
+    let s = &smooth_score.get("result");
+    assert!(!s.get("arc_metrics").get("robotic_linear").as_bool());
+    assert!(s.get("arc_metrics").get("peak_to_median_spacing").as_f64() > 1.3);
+    assert!(s.get("arc_metrics").get("planarity_rms_m").as_f64() < 0.05);
+    let chains = s.get("dynamics").get("kinetic_chains").as_arr();
+    let arm_r = chains
+        .iter()
+        .find(|c| c.get("name").as_str() == "arm.R")
+        .expect("arm.R chain missing");
+    assert_eq!(arm_r.get("pattern").as_str(), "sequential");
+    assert!(arm_r.get("total_delay_ms").as_f64() > 50.0);
+
+    // Also verify trails returns matching arc_metrics & dynamics
+    let (_, tr) = run_cli(
+        &dir,
+        Some(2),
+        r#"{"op":"trails","model":"sword_rig.gltf","clip":"RoboticLinear","fps":30,"output":"trails.png","markers":[{"bone":"hand.R","mesh_tip":"Greatsword"}]}"#,
+    );
+    assert!(
+        tr.get("result")
+            .get("arc_metrics")
+            .get("robotic_linear")
+            .as_bool()
+    );
+    assert!(dir.join("trails.png").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn heavy_weapon_sudden_stop_and_hitstop_exemption() {
+    let dir = temp_dir("heavy_stop");
+    write_sword_rig(&dir);
+
+    let (_, res_raw) = run_cli(
+        &dir,
+        Some(2),
+        r#"{"op":"score","model":"sword_rig.gltf","clip":"SuddenStop","fps":30,"mass_preset":"heavy_weapon","markers":[{"bone":"hand.R","mesh_tip":"Greatsword"}]}"#,
+    );
+    let r = res_raw.get("result");
+    assert_eq!(
+        r.get("dynamics").get("mass_summary").get("preset").as_str(),
+        "heavy_weapon"
+    );
+    assert!(
+        r.get("dynamics")
+            .get("mass_summary")
+            .get("prop_mass_kg")
+            .as_f64()
+            > 10.0
+    );
+    assert_eq!(
+        r.get("dynamics").get("momentum").get("style_hint").as_str(),
+        "heavy_follow_through_deficit"
+    );
+    let patches = r.get("suggested_patches").as_arr();
+    assert!(
+        patches
+            .iter()
+            .any(|p| p.get("op").as_str() == "game-timing")
+    );
+    assert!(patches.iter().any(|p| p.get("op").as_str() == "clip-edit"));
+    let spikes_before = r
+        .get("dynamics")
+        .get("kinematics")
+        .get("jerk_spike_count")
+        .as_f64();
+    assert!(spikes_before >= 1.0, "expected abrupt stop jerk spike");
+
+    // Verify advisory style_hint never alters score.status or fails the clip when QA metrics don't fail
+    let (_, res_advisory) = run_cli(
+        &dir,
+        Some(2),
+        r#"{"op":"score","model":"sword_rig.gltf","clip":"SuddenStop","fps":30,"mass_preset":"heavy_weapon","thresholds":{"jitter_m_s2":{"warn":10000,"fail":20000,"direction":"max"}}}"#,
+    );
+    let (_, res_unarmed_same) = run_cli(
+        &dir,
+        Some(2),
+        r#"{"op":"score","model":"sword_rig.gltf","clip":"SuddenStop","fps":30,"mass_preset":"unarmed","thresholds":{"jitter_m_s2":{"warn":10000,"fail":20000,"direction":"max"}}}"#,
+    );
+    assert_eq!(
+        res_advisory
+            .get("result")
+            .get("dynamics")
+            .get("momentum")
+            .get("style_hint")
+            .as_str(),
+        "heavy_follow_through_deficit"
+    );
+    assert_ne!(res_advisory.get("result").get("status").as_str(), "fail");
+    assert_eq!(
+        res_advisory.get("result").get("status").as_str(),
+        res_unarmed_same.get("result").get("status").as_str()
+    );
+
+    // Re-run with game-feel hitstops + impact_frames covering frames 14..=20
+    let (_, res_exempt) = run_cli(
+        &dir,
+        Some(2),
+        r#"{"op":"score","model":"sword_rig.gltf","clip":"SuddenStop","fps":30,"mass_preset":"heavy_weapon","impact_frames":[15],"impact_margin_frames":3,"hitstops":[{"t":0.46,"duration_s":0.16}],"markers":[{"bone":"hand.R","mesh_tip":"Greatsword"}]}"#,
+    );
+    let re = res_exempt.get("result");
+    let spikes_after = re
+        .get("dynamics")
+        .get("kinematics")
+        .get("jerk_spike_count")
+        .as_f64();
+    assert!(
+        spikes_after < spikes_before,
+        "expected hitstop/impact_frames exemption to reduce jerk spikes: before={spikes_before}, after={spikes_after}"
+    );
+    assert!(
+        re.get("dynamics")
+            .get("kinematics")
+            .get("exempt_frames_count")
+            .as_f64()
+            >= 5.0
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inspect_local_axis_hints_reflect_bone_roll_and_determinism() {
+    let dir = temp_dir("inspect_roll");
+    write_sword_rig(&dir);
+
+    let (_, compact) = run_cli(
+        &dir,
+        Some(1),
+        r#"{"op":"inspect","model":"sword_rig.gltf","compact":true}"#,
+    );
+    let cr = compact.get("result");
+    let axes = cr.get("limb_axes");
+    // forearm.L (unrolled) points +X along limb, forward +Z => twist +X, flexion -Y
+    assert_eq!(axes.get("forearm.L").get("twist").as_str(), "+X");
+    assert_eq!(axes.get("forearm.L").get("flexion").as_str(), "-Y");
+    // forearm.R points along -X with +90 deg X roll, rotating local -Z onto world +Y => twist -X, flexion -Z!
+    assert_eq!(axes.get("forearm.R").get("twist").as_str(), "-X");
+    assert_eq!(axes.get("forearm.R").get("flexion").as_str(), "-Z");
+
+    let (_, full) = run_cli(
+        &dir,
+        Some(1),
+        r#"{"op":"inspect","model":"sword_rig.gltf","compact":false}"#,
+    );
+    let nodes = full.get("result").get("nodes").as_arr();
+    let fr = nodes
+        .iter()
+        .find(|n| n.get("name").as_str() == "forearm.R")
+        .unwrap();
+    assert_eq!(fr.get("axis_hints").get("flexion").as_str(), "-Z");
+
+    // Multi-thread vs single-thread byte-for-byte determinism check on score
+    let (_, one) = run_cli(
+        &dir,
+        Some(1),
+        r#"{"op":"score","model":"sword_rig.gltf","clip":"SmoothSwing","fps":30,"mass_preset":"heavy_weapon"}"#,
+    );
+    let (_, four) = run_cli(
+        &dir,
+        Some(4),
+        r#"{"op":"score","model":"sword_rig.gltf","clip":"SmoothSwing","fps":30,"mass_preset":"heavy_weapon"}"#,
+    );
+    assert_eq!(one.get("result"), four.get("result"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn silhouette_fit_2d_soft_anchor_prevents_occluded_limb_drift() {
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+    let dir = temp_dir("occ_hybrid");
+
+    // Build a wide torso + upper_arm + forearm + hand rig.
+    // Truth pose bends upper_arm in +X rotation / +Y rotation so forearm & hand cross IN FRONT of the torso!
+    let mut b = BinBuilder::new();
+    let mut verts = Vec::new();
+    let mut joints = Vec::new();
+    let mut weights = Vec::new();
+    let mut tris = Vec::new();
+    let mut add_part = |lo: [f32; 3], hi: [f32; 3], j: u8| {
+        let base = verts.len() as u16;
+        let (vs, ts) = box_verts_tris(lo, hi);
+        for v in vs {
+            verts.push(v);
+            joints.push([j, 0, 0, 0]);
+            weights.push([1.0, 0.0, 0.0, 0.0]);
+        }
+        for [a, c, d] in ts {
+            tris.push(base + a);
+            tris.push(base + c);
+            tris.push(base + d);
+        }
+    };
+    add_part([-0.45, 0.4, -0.18], [0.45, 1.5, 0.18], 0); // wide torso (pelvis)
+    add_part([-0.85, 1.25, -0.07], [-0.45, 1.40, 0.07], 1); // upper_arm.R
+    add_part([-1.25, 1.26, -0.06], [-0.85, 1.39, 0.06], 2); // forearm.R -> ends at wrist (-1.25, 1.325, 0)
+
+    let pos_acc = b.acc_f32_vec3(&verts, true);
+    let jnt_acc = b.acc_u8_vec4(&joints);
+    let wgt_acc = b.acc_f32_vec4(&weights);
+    let idx_acc = b.acc_u16_scalar(&tris);
+    let t_acc = b.acc_f32_scalar(&[0.0, 0.1]);
+
+    // Truth: upper_arm.R rotated +78 deg around Y (arm crosses across the front +Z of the wide torso)
+    // and forearm.R bent +35 deg around Y!
+    // Noisy: starts way off (-35 deg away, sticking out to side -X).
+    let q_truth_u = rot_y_q(78.0);
+    let q_truth_f = rot_y_q(35.0);
+    let q_noisy_u = rot_y_q(-10.0);
+    let q_noisy_f = rot_y_q(0.0);
+
+    let tu_acc = b.acc_f32_vec4(&[q_truth_u, q_truth_u]);
+    let tf_acc = b.acc_f32_vec4(&[q_truth_f, q_truth_f]);
+    let nu_acc = b.acc_f32_vec4(&[q_noisy_u, q_noisy_u]);
+    let nf_acc = b.acc_f32_vec4(&[q_noisy_f, q_noisy_f]);
+
+    let bin_path = dir.join("occ.bin");
+    fs::write(&bin_path, &b.data).unwrap();
+    let gltf = format!(
+        r#"{{
+  "asset": {{"version": "2.0"}},
+  "scene": 0,
+  "scenes": [{{"nodes": [0, 4]}}],
+  "nodes": [
+    {{"name": "pelvis", "translation": [0, 1.325, 0], "children": [1]}},
+    {{"name": "upper_arm.R", "translation": [-0.45, 0.0, 0.0], "children": [2]}},
+    {{"name": "forearm.R", "translation": [-0.40, 0.0, 0.0], "children": [3]}},
+    {{"name": "hand.R", "translation": [-0.40, 0.0, 0.0]}},
+    {{"name": "MeshNode", "mesh": 0, "skin": 0}}
+  ],
+  "meshes": [{{"primitives": [{{"attributes": {{"POSITION": {pos_acc}, "JOINTS_0": {jnt_acc}, "WEIGHTS_0": {wgt_acc}}}, "indices": {idx_acc}}}]}}],
+  "skins": [{{"joints": [0, 1, 2, 3]}}],
+  "animations": [
+    {{
+      "name": "Truth",
+      "samplers": [{{"input": {t_acc}, "output": {tu_acc}}}, {{"input": {t_acc}, "output": {tf_acc}}}],
+      "channels": [{{"sampler": 0, "target": {{"node": 1, "path": "rotation"}}}}, {{"sampler": 1, "target": {{"node": 2, "path": "rotation"}}}}]
+    }},
+    {{
+      "name": "Noisy",
+      "samplers": [{{"input": {t_acc}, "output": {nu_acc}}}, {{"input": {t_acc}, "output": {nf_acc}}}],
+      "channels": [{{"sampler": 0, "target": {{"node": 1, "path": "rotation"}}}}, {{"sampler": 1, "target": {{"node": 2, "path": "rotation"}}}}]
+    }}
+  ],
+  "buffers": [{{"byteLength": {}, "uri": "occ.bin"}}],
+  "bufferViews": [{}],
+  "accessors": [{}]
+}}"#,
+        b.data.len(),
+        b.views.join(","),
+        b.accessors.join(","),
+    );
+    fs::write(dir.join("occ.gltf"), gltf).unwrap();
+
+    // Generate reference video & cameras directly from FormFrame's own start/compare
+    // wait: generate cameras with `start`, then sample Truth joint 3D positions & render Truth video with FormFrame `start`?
+    // Even cleaner: render Truth with `compare`? No, `start` renders a single frame PNG triptych of `Truth` clip at size 96!
+    // We can encode `triptych_truth.png` directly into a 2-frame MKV via ffmpeg, and get exact cameras from `start`!
+    let size = 96usize;
+    let (_, _) = run_cli(
+        &dir,
+        Some(1),
+        &format!(
+            r#"{{"op":"start","model":"occ.gltf","clip":"Truth","size":{size},"height_fraction":0.6,"output":"ref_triptych.png","cameras":"cams.json"}}"#
+        ),
+    );
+
+    let ff = Command::new("ffmpeg")
+        .current_dir(&dir)
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-loop",
+            "1",
+            "-i",
+            "ref_triptych.png",
+            "-t",
+            "0.2",
+            "-r",
+            "10",
+            "-c:v",
+            "ffv1",
+            "ref.mkv",
+        ])
+        .status()
+        .unwrap();
+    assert!(ff.success());
+
+    // Sample exact Truth 3D positions of upper_arm.R, forearm.R, hand.R and project to each camera panel!
+    let (_, samp) = run_cli(
+        &dir,
+        Some(1),
+        r#"{"op":"sample","model":"occ.gltf","clip":"Truth","fps":10,"bones":["pelvis","upper_arm.R","forearm.R","hand.R"],"frames":[0,1]}"#,
+    );
+    let cams_str = fs::read_to_string(dir.join("cams.json")).unwrap();
+    let cams = parse_json(&cams_str);
+    let panels = cams.get("panels").as_arr();
+    let truth_row = &samp.get("result").as_arr()[0];
+
+    let mut views2d_entries = Vec::new();
+    for p in panels {
+        let pname = p.get("name").as_str();
+        let pmat = p.get("P_pixel").as_arr();
+        let proj = |pt: [f64; 3]| -> [f64; 2] {
+            let dot = |row: usize| -> f64 {
+                let r = pmat[row].as_arr();
+                r[0].as_f64() * pt[0]
+                    + r[1].as_f64() * pt[1]
+                    + r[2].as_f64() * pt[2]
+                    + r[3].as_f64()
+            };
+            let w = dot(2);
+            [dot(0) / w, dot(1) / w]
+        };
+        let get3 = |k: &str| -> [f64; 3] {
+            let a = truth_row.get(k).as_arr();
+            [a[0].as_f64(), a[1].as_f64(), a[2].as_f64()]
+        };
+        let h_uv = proj(get3("hand.R"));
+        let e_uv = proj(get3("forearm.R"));
+        let s_uv = proj(get3("upper_arm.R"));
+        let p_uv = proj(get3("pelvis"));
+        views2d_entries.push(format!(
+            r#""{pname}":{{"fps":10,"joints":{{"pelvis":[[{},{},0.95],[{},{},0.95]],"upper_arm.R":[[{},{},0.95],[{},{},0.95]],"forearm.R":[[{},{},0.95],[{},{},0.95]],"hand.R":[[{},{},0.95],[{},{},0.95]]}}}}"#,
+            p_uv[0], p_uv[1], p_uv[0], p_uv[1],
+            s_uv[0], s_uv[1], s_uv[0], s_uv[1],
+            e_uv[0], e_uv[1], e_uv[0], e_uv[1],
+            h_uv[0], h_uv[1], h_uv[0], h_uv[1],
+        ));
+    }
+    let views2d_json = format!("{{{}}}", views2d_entries.join(","));
+    let mapping_json = r#"{"bones":[{"bone":"pelvis","tip":"upper_arm.R","from":"pelvis","to":"upper_arm.R"},{"bone":"upper_arm.R","tip":"forearm.R","from":"upper_arm.R","to":"forearm.R"},{"bone":"forearm.R","tip":"hand.R","from":"forearm.R","to":"hand.R"}]}"#;
+
+    // 1) Pure silhouette (keypoint_weight: 0.0) vs 2) Hybrid 2D soft anchor (keypoint_weight: 0.65)
+    let (_, pure_fit) = run_cli(
+        &dir,
+        Some(1),
+        &format!(
+            r#"{{"op":"silhouette-fit","model":"occ.gltf","source_clip":"Noisy","video":"ref.mkv","cameras":"cams.json","fps":10,"work_size":96,"keyframes":[0],"bones":["upper_arm.R","forearm.R"],"fit_root":false,"max_angle_deg":140,"iterations":3,"views2d":{views2d_json},"mapping":{mapping_json},"keypoint_weight":0.0,"clip":"Pure","output":"pure.glb"}}"#
+        ),
+    );
+    assert_eq!(
+        pure_fit.get("result").get("keypoint_anchor_report"),
+        &Val::Null
+    );
+
+    let (_, hyb_fit) = run_cli(
+        &dir,
+        Some(1),
+        &format!(
+            r#"{{"op":"silhouette-fit","model":"occ.gltf","source_clip":"Noisy","video":"ref.mkv","cameras":"cams.json","fps":10,"work_size":96,"keyframes":[0],"bones":["upper_arm.R","forearm.R"],"fit_root":false,"max_angle_deg":140,"iterations":3,"views2d":{views2d_json},"mapping":{mapping_json},"keypoint_weight":0.65,"keypoint_confidence_min":0.2,"clip":"Hybrid","output":"hybrid.glb"}}"#
+        ),
+    );
+    let hr = hyb_fit.get("result");
+    let report = hr.get("keypoint_anchor_report");
+    assert_eq!(report.get("views_used").as_f64(), 3.0);
+    assert!(report.get("active_joints").as_f64() >= 4.0);
+    assert!(
+        hr.get("symmetry_report")
+            .get("crossovers")
+            .as_arr()
+            .is_empty(),
+        "unexpected crossovers"
+    );
+
+    let err_dist = |glb: &str, clip: &str| -> f64 {
+        let (_, sp) = run_cli(
+            &dir,
+            Some(1),
+            &format!(
+                r#"{{"op":"sample","model":"{glb}","clip":"{clip}","fps":10,"bones":["hand.R"],"frames":[0]}}"#
+            ),
+        );
+        let got = sp.get("result").as_arr()[0].get("hand.R").as_arr();
+        let want = truth_row.get("hand.R").as_arr();
+        let dx = got[0].as_f64() - want[0].as_f64();
+        let dy = got[1].as_f64() - want[1].as_f64();
+        let dz = got[2].as_f64() - want[2].as_f64();
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    };
+    let err_pure = err_dist("pure.glb", "Pure");
+    let err_hybrid = err_dist("hybrid.glb", "Hybrid");
+    assert!(
+        err_hybrid < 0.12 && err_hybrid <= err_pure + 1e-3,
+        "expected hybrid soft anchor to keep occluded hand close to truth: pure={err_pure:.4}, hybrid={err_hybrid:.4}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

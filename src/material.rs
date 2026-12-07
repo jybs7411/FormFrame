@@ -1,8 +1,8 @@
 use crate::render_types::{Environment, Lights, LocalLight, Style};
 use crate::{R, fail, json::*, math::V, model::Model};
 mod procedural;
-pub(crate) use procedural::fbm;
 use procedural::{Finish, Rule};
+pub(crate) use procedural::{GpuFinishDesc, fbm};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -13,6 +13,11 @@ pub(crate) struct Texture {
     w: usize,
     h: usize,
     rgba: Vec<u8>,
+}
+impl Texture {
+    pub(crate) fn dims_rgba(&self) -> (usize, usize, &[u8]) {
+        (self.w, self.h, &self.rgba)
+    }
 }
 impl Texture {
     fn decode(bytes: &[u8], limit: usize) -> R<Self> {
@@ -144,7 +149,7 @@ impl Texture {
         let mut tex = Self::decode(&bytes, limit)?;
         if !alpha {
             let linear = srgb_table();
-            for pixel in tex.rgba.chunks_exact_mut(4) {
+            for pixel in tex.rgba.as_chunks_mut::<4>().0 {
                 let luminance = 0.2126 * linear[pixel[0] as usize]
                     + 0.7152 * linear[pixel[1] as usize]
                     + 0.0722 * linear[pixel[2] as usize];
@@ -227,6 +232,231 @@ pub fn display(x: f64, tone: bool) -> u8 {
     };
     (encode(y) * 255.).round() as u8
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum RampMode {
+    #[default]
+    None,
+    Cel {
+        bands: u8,
+        softness: f64,
+        shadow_tint: [f64; 3],
+    },
+    InkWash {
+        bands: u8,
+        bleed: f64,
+        paper_warmth: f64,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NprStyle {
+    pub ramp: RampMode,
+    pub rim_strength: f64,
+    pub rim_power: f64,
+    pub rim_color: [f64; 3],
+    pub rim_backlit: f64,
+    pub sss_wrap: f64,
+    pub sss_color: [f64; 3],
+}
+
+impl Default for NprStyle {
+    fn default() -> Self {
+        Self {
+            ramp: RampMode::None,
+            rim_strength: 0.0,
+            rim_power: 3.0,
+            rim_color: [1.0, 1.0, 1.0],
+            rim_backlit: 0.35,
+            sss_wrap: 0.0,
+            sss_color: [0.95, 0.35, 0.22],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NprOverride {
+    pub(crate) ramp: Option<RampMode>,
+    pub(crate) rim: Option<(f64, f64, [f64; 3], f64)>,
+    pub(crate) sss: Option<(f64, [f64; 3])>,
+}
+
+impl NprOverride {
+    pub(crate) fn update(&mut self, j: &J) -> R<()> {
+        let cel_active = !matches!(j["cel_ramp"], J::Null | J::Bool(false));
+        let ink_active = !matches!(j["ink_wash"], J::Null | J::Bool(false));
+        if cel_active && ink_active {
+            return fail("specify cel_ramp or ink_wash once");
+        }
+        if j["cel_ramp"] != J::Null {
+            self.ramp = Some(match &j["cel_ramp"] {
+                J::Bool(false) => RampMode::None,
+                J::Bool(true) => RampMode::Cel {
+                    bands: 3,
+                    softness: 0.08,
+                    shadow_tint: [0.45, 0.48, 0.62],
+                },
+                J::Num(v) => {
+                    let b = v.round() as isize;
+                    if (v - b as f64).abs() > 1e-6 || !(2..=12).contains(&b) {
+                        return fail("cel_ramp bands must be 2..=12");
+                    }
+                    RampMode::Cel {
+                        bands: b as u8,
+                        softness: 0.08,
+                        shadow_tint: [0.45, 0.48, 0.62],
+                    }
+                }
+                c @ J::Obj(_) => {
+                    let bands = c["bands"].opt_u(3)?;
+                    let softness = c["softness"].opt_f(0.08)?;
+                    let shadow_tint = if c["shadow_tint"] == J::Null {
+                        [0.45, 0.48, 0.62]
+                    } else {
+                        c["shadow_tint"].numbers::<3>()?
+                    };
+                    if !(2..=12).contains(&bands)
+                        || !(0.0..=0.5).contains(&softness)
+                        || shadow_tint.iter().any(|&v| !(0.0..=1.0).contains(&v))
+                    {
+                        return fail("invalid cel_ramp parameters");
+                    }
+                    RampMode::Cel {
+                        bands: bands as u8,
+                        softness,
+                        shadow_tint,
+                    }
+                }
+                _ => return fail("invalid cel_ramp value"),
+            });
+        }
+        if j["ink_wash"] != J::Null {
+            self.ramp = Some(match &j["ink_wash"] {
+                J::Bool(false) => RampMode::None,
+                J::Bool(true) => RampMode::InkWash {
+                    bands: 4,
+                    bleed: 0.35,
+                    paper_warmth: 0.12,
+                },
+                J::Obj(_) => {
+                    let c = &j["ink_wash"];
+                    let bands = c["bands"].opt_u(4)?;
+                    let bleed = c["bleed"].opt_f(0.35)?;
+                    let paper_warmth = c["paper_warmth"].opt_f(0.12)?;
+                    if !(2..=12).contains(&bands)
+                        || !(0.0..=1.0).contains(&bleed)
+                        || !(0.0..=1.0).contains(&paper_warmth)
+                    {
+                        return fail("invalid ink_wash parameters");
+                    }
+                    RampMode::InkWash {
+                        bands: bands as u8,
+                        bleed,
+                        paper_warmth,
+                    }
+                }
+                _ => return fail("invalid ink_wash value"),
+            });
+        }
+        if j["rim_light"] != J::Null {
+            self.rim = Some(match &j["rim_light"] {
+                J::Bool(false) => (0.0, 3.0, [1.0, 1.0, 1.0], 0.35),
+                J::Bool(true) => (1.0, 3.0, [1.0, 1.0, 1.0], 0.35),
+                J::Num(s) => {
+                    if !s.is_finite() || !(0.0..=5.0).contains(s) {
+                        return fail("rim_light strength must be 0..=5");
+                    }
+                    (*s, 3.0, [1.0, 1.0, 1.0], 0.35)
+                }
+                J::Obj(_) => {
+                    let c = &j["rim_light"];
+                    let s = c["strength"].opt_f(1.0)?;
+                    let p = c["power"].opt_f(3.0)?;
+                    let col = if c["color"] == J::Null {
+                        [1.0, 1.0, 1.0]
+                    } else {
+                        c["color"].numbers::<3>()?
+                    };
+                    let bl = c["backlit"].opt_f(0.35)?;
+                    if !s.is_finite()
+                        || !(0.0..=5.0).contains(&s)
+                        || !(0.5..=12.0).contains(&p)
+                        || col
+                            .iter()
+                            .any(|&v| !v.is_finite() || !(0.0..=5.0).contains(&v))
+                        || !(0.0..=1.0).contains(&bl)
+                    {
+                        return fail("invalid rim_light parameters");
+                    }
+                    (s, p, col, bl)
+                }
+                _ => return fail("invalid rim_light value"),
+            });
+        }
+        if j["sss_wrap"] != J::Null {
+            self.sss = Some(match &j["sss_wrap"] {
+                J::Bool(false) => (0.0, [0.95, 0.35, 0.22]),
+                J::Bool(true) => (0.4, [0.95, 0.35, 0.22]),
+                J::Num(s) => {
+                    if !s.is_finite() || !(0.0..=1.0).contains(s) {
+                        return fail("sss_wrap strength must be 0..=1");
+                    }
+                    (*s, [0.95, 0.35, 0.22])
+                }
+                J::Obj(_) => {
+                    let c = &j["sss_wrap"];
+                    let s = c["strength"].opt_f(0.4)?;
+                    let col = if c["color"] == J::Null {
+                        [0.95, 0.35, 0.22]
+                    } else {
+                        c["color"].numbers::<3>()?
+                    };
+                    if !s.is_finite()
+                        || !(0.0..=1.0).contains(&s)
+                        || col
+                            .iter()
+                            .any(|&v| !v.is_finite() || !(0.0..=2.0).contains(&v))
+                    {
+                        return fail("invalid sss_wrap parameters");
+                    }
+                    (s, col)
+                }
+                _ => return fail("invalid sss_wrap value"),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_to(&self, s: &mut NprStyle) {
+        if let Some(r) = self.ramp {
+            s.ramp = r;
+        }
+        if let Some((st, p, col, bl)) = self.rim {
+            s.rim_strength = st;
+            s.rim_power = p;
+            s.rim_color = col;
+            s.rim_backlit = bl;
+        }
+        if let Some((st, col)) = self.sss {
+            s.sss_wrap = st;
+            s.sss_color = col;
+        }
+    }
+}
+
+impl NprStyle {
+    pub fn active(&self) -> bool {
+        !matches!(self.ramp, RampMode::None) || self.rim_strength > 0.0 || self.sss_wrap > 0.0
+    }
+
+    pub fn parse(j: &J) -> R<Self> {
+        let mut s = Self::default();
+        let mut ov = NprOverride::default();
+        ov.update(j)?;
+        ov.apply_to(&mut s);
+        Ok(s)
+    }
+}
+
 pub struct Surface {
     pub base: [f64; 3],
     pub rough: f64,
@@ -236,6 +466,7 @@ pub struct Surface {
     pub n: V,
     pub dielectric: f64,
     sheen: f64,
+    pub npr: NprStyle,
 }
 impl Surface {
     pub fn clay() -> Self {
@@ -248,8 +479,10 @@ impl Surface {
             n: V(0., 0., 1.),
             dielectric: 0.04,
             sheen: 0.,
+            npr: NprStyle::default(),
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn shade(
         &self,
         p: V,
@@ -326,33 +559,195 @@ impl Surface {
                         + nl_spec * f * spec);
             }
         }
+        if !self.npr.active() {
+            return std::array::from_fn(|i| {
+                let fres = f0[i] + (1. - f0[i]) * grazing;
+                let ambient = (0.17 + 0.16 * (1. + n.1))
+                    * self.ao
+                    * if style.lighting == "dramatic" {
+                        0.45
+                    } else {
+                        1.
+                    };
+                let ambient_gain = lights.map_or(1., |l| {
+                    l.ambient.a()[i] / crate::render_types::Lights::pbr_ambient(style)
+                });
+                let direct = visibility
+                    * nl
+                    * lights.map_or(1., |l| l.intensity[0] / 1.6 * l.color[0].a()[i]);
+                (self.base[i]
+                    * (1. - self.metal)
+                    * (ambient * ambient_gain + direct * 1.6 + fill[i])
+                    + fres * (env[i] * self.ao + direct * d / (4. * (nv + nl - nv * nl).max(0.03)))
+                    + self.sheen * grazing * (ambient * ambient_gain + direct)
+                    + local_rgb[i]
+                    + self.emission[i]) as f32
+            });
+        }
+
+        // Stylized NPR shading path (zero overhead when self.npr.active() == false)
+        let raw_nl = n.dot(key);
+        let smooth_step = |x: f64| {
+            let t = x.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let (eff_nl, sss_band) = if self.npr.sss_wrap > 0.0 {
+            let wrap = self.npr.sss_wrap;
+            let wrapped = ((raw_nl + wrap) / (1.0 + wrap)).clamp(0.0, 1.0);
+            let band = (1.0 - (raw_nl.abs() / (wrap + 0.15)).clamp(0.0, 1.0)).powi(2) * wrap * 0.55;
+            (wrapped, band)
+        } else {
+            (raw_nl.max(0.0), 0.0)
+        };
+        let key_lit = (visibility * eff_nl).clamp(0.0, 1.0);
+        let rim = if self.npr.rim_strength > 0.0 {
+            let fresnel = (1.0 - nv).clamp(0.0, 1.0).powf(self.npr.rim_power);
+            let mask = (1.0 - self.npr.rim_backlit)
+                + self.npr.rim_backlit * (0.5 - 0.5 * raw_nl).clamp(0.0, 1.0);
+            fresnel * mask * self.npr.rim_strength * (0.35 + 0.65 * visibility)
+        } else {
+            0.0
+        };
+        let key_rgb = lights.map_or([1.0; 3], |l| {
+            let s = l.intensity[0] / 1.6;
+            l.color[0].a().map(|c| c * s)
+        });
+        let ambient = (0.17 + 0.16 * (1. + n.1))
+            * self.ao
+            * if style.lighting == "dramatic" {
+                0.45
+            } else {
+                1.
+            };
+
         std::array::from_fn(|i| {
-            let fres = f0[i] + (1. - f0[i]) * grazing;
-            let ambient = (0.17 + 0.16 * (1. + n.1))
-                * self.ao
-                * if style.lighting == "dramatic" {
-                    0.45
-                } else {
-                    1.
-                };
             let ambient_gain = lights.map_or(1., |l| {
                 l.ambient.a()[i] / crate::render_types::Lights::pbr_ambient(style)
             });
-            let direct =
-                visibility * nl * lights.map_or(1., |l| l.intensity[0] / 1.6 * l.color[0].a()[i]);
-            (self.base[i] * (1. - self.metal) * (ambient * ambient_gain + direct * 1.6 + fill[i])
-                + fres * (env[i] * self.ao + direct * d / (4. * (nv + nl - nv * nl).max(0.03)))
-                + self.sheen * grazing * (ambient * ambient_gain + direct)
+            let (shaded_base, stylized_spec) = match self.npr.ramp {
+                RampMode::None => {
+                    let fres = f0[i] + (1. - f0[i]) * grazing;
+                    let direct = visibility * eff_nl * key_rgb[i];
+                    let base_term = self.base[i]
+                        * (1. - self.metal)
+                        * (ambient * ambient_gain + direct * 1.6 + fill[i]);
+                    let spec_term = fres
+                        * (env[i] * self.ao
+                            + direct * d / (4. * (nv + eff_nl - nv * eff_nl).max(0.03)));
+                    (base_term, spec_term)
+                }
+                RampMode::Cel {
+                    bands,
+                    softness,
+                    shadow_tint,
+                } => {
+                    let nb = bands.max(2) as f64;
+                    let scaled = key_lit * nb;
+                    let base_band = scaled.floor();
+                    let frac = scaled - base_band;
+                    let w = softness.max(1e-4);
+                    let q = (base_band + smooth_step((frac - (0.5 - 0.5 * w)) / w)) / nb;
+                    let lit_col = self.base[i] * key_rgb[i] * (0.35 + 1.15 * q);
+                    let shad_col = self.base[i] * shadow_tint[i] * (0.45 + ambient * ambient_gain);
+                    let cel_base =
+                        shad_col * (1.0 - q) + lit_col * q + self.base[i] * fill[i] * 0.4;
+                    let cel_spec = smooth_step((d * (1.0 - self.rough * 0.7) - 0.5) * 2.5)
+                        * visibility
+                        * key_rgb[i]
+                        * (0.15 + 0.45 * f0[i]);
+                    (cel_base, cel_spec)
+                }
+                RampMode::InkWash {
+                    bands,
+                    bleed,
+                    paper_warmth,
+                } => {
+                    let nb = bands.max(2) as f64;
+                    let noise = if bleed > 0.0 {
+                        fbm(p * 3.5) * bleed * 0.35
+                    } else {
+                        0.0
+                    };
+                    let val = (key_lit + noise).clamp(0.0, 1.0);
+                    let scaled = val * nb;
+                    let base_band = scaled.floor();
+                    let q_step = (base_band + smooth_step((scaled - base_band - 0.25) / 0.5)) / nb;
+                    let q = 0.55 * q_step + 0.45 * val;
+                    let luma =
+                        0.2126 * self.base[0] + 0.7152 * self.base[1] + 0.0722 * self.base[2];
+                    let ink_col = self.base[i] * 0.4 + luma * 0.6;
+                    let warm = [1.02, 0.99, 0.92][i];
+                    let wash_col = self.base[i] * (1.0 + paper_warmth * (warm - 1.0));
+                    let combined = ink_col * (1.0 - q) * (0.28 + ambient * ambient_gain)
+                        + wash_col * (0.32 + 1.05 * q) * key_rgb[i];
+                    (combined + self.base[i] * fill[i] * 0.25, 0.0)
+                }
+            };
+            let sss_term = self.base[i] * self.npr.sss_color[i] * sss_band * key_rgb[i];
+            let rim_term = rim * self.npr.rim_color[i];
+            (shaded_base
+                + stylized_spec
+                + sss_term
+                + rim_term
+                + self.sheen * grazing * (ambient * ambient_gain + key_lit)
                 + local_rgb[i]
                 + self.emission[i]) as f32
         })
     }
+}
+#[derive(Clone, Copy)]
+pub(crate) struct GpuMapDesc {
+    pub image: usize,
+    pub wrap: [usize; 2],
+    pub uv: usize,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct GpuPaintDesc {
+    pub factor: [f64; 4],
+    pub legacy: [f64; 4],
+    pub metallic: f64,
+    pub rough: f64,
+    pub emission: [f64; 3],
+    pub cut: f64,
+    pub blend: bool,
+    pub scale: f64,
+    pub strength: f64,
+    pub maps: [Option<GpuMapDesc>; 5],
+    pub finish: Option<GpuFinishDesc>,
 }
 pub struct Materials {
     paints: Vec<Paint>,
     images: BTreeMap<usize, Texture>,
 }
 impl Materials {
+    pub(crate) fn paint_desc(&self, id: usize) -> GpuPaintDesc {
+        let p = &self.paints[id];
+        GpuPaintDesc {
+            factor: p.factor,
+            legacy: p.legacy,
+            metallic: p.metallic,
+            rough: p.rough,
+            emission: p.emission,
+            cut: p.cut,
+            blend: p.blend,
+            scale: p.scale,
+            strength: p.strength,
+            maps: p.maps.map(|m| {
+                m.map(|m| GpuMapDesc {
+                    image: m.image,
+                    wrap: m.wrap,
+                    uv: m.uv,
+                })
+            }),
+            finish: p.finish.as_ref().map(Finish::gpu_desc),
+        }
+    }
+    pub(crate) fn uv_set(&self, id: usize, set: usize) -> Option<&[[f64; 2]]> {
+        self.paints.get(id)?.uv.get(set).map(Vec::as_slice)
+    }
+    pub(crate) fn image_entries(&self) -> impl Iterator<Item = (usize, &Texture)> {
+        self.images.iter().map(|(&id, tex)| (id, tex))
+    }
     pub fn validate_overrides(j: &J) -> R<()> {
         Rule::parse(j).map(|_| ())
     }
@@ -670,6 +1065,7 @@ impl Materials {
             n,
             dielectric: 0.04,
             sheen: 0.,
+            npr: NprStyle::default(),
         })
     }
 }

@@ -434,6 +434,7 @@ impl PerspectiveShadow {
 
 /// Shadow map for either a focused spot light or a 6-face omnidirectional point light.
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum LocalShadow {
     Spot(PerspectiveShadow),
     Point([PerspectiveShadow; 6]),
@@ -450,17 +451,17 @@ impl LocalShadow {
     ];
 
     pub fn new(origin: V, dir: V, range: f64, cone: Option<[f64; 2]>, size: usize) -> Self {
-        if let Some([_, outer_cos]) = cone {
-            if outer_cos >= 0.35 {
-                let tan_half = ((1. - outer_cos * outer_cos).max(0.).sqrt() / outer_cos).max(0.05);
-                return Self::Spot(PerspectiveShadow::new(
-                    size,
-                    origin,
-                    dir,
-                    tan_half * 1.04,
-                    range,
-                ));
-            }
+        if let Some([_, outer_cos]) = cone
+            && outer_cos >= 0.35
+        {
+            let tan_half = ((1. - outer_cos * outer_cos).max(0.).sqrt() / outer_cos).max(0.05);
+            return Self::Spot(PerspectiveShadow::new(
+                size,
+                origin,
+                dir,
+                tan_half * 1.04,
+                range,
+            ));
         }
         let faces = Self::CUBE_DIRS.map(|d| PerspectiveShadow::new(size, origin, d, 1.03, range));
         Self::Point(faces)

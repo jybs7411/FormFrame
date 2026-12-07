@@ -14,7 +14,7 @@ pub fn meta(op: &str) -> Option<OpMeta> {
     Some(match op {
         "job-status" | "job-wait" | "job-list" | "job-cancel" | "inspect" | "sample" | "score"
         | "diff" | "batch" | "triangulate" | "sync-check" | "contact-detect" | "mirror-fix"
-        | "game-timing" => OpMeta::default(),
+        | "game-timing" | "framing-qa" | "undo" => OpMeta::default(),
         "beat-detect" => OpMeta {
             needs_ffmpeg_hash: true,
             ..Default::default()
@@ -27,6 +27,10 @@ pub fn meta(op: &str) -> Option<OpMeta> {
         "retopo" => OpMeta {
             uses_render_slot: true,
             needs_forma_hash: true,
+            batch_product: Some(("assets", "glb")),
+            ..Default::default()
+        },
+        "rig" => OpMeta {
             batch_product: Some(("assets", "glb")),
             ..Default::default()
         },
@@ -70,7 +74,7 @@ pub fn meta(op: &str) -> Option<OpMeta> {
             batch_product: Some(("sheets", "png")),
             ..Default::default()
         },
-        "sheet" => OpMeta {
+        "sheet" | "motion-sheet" => OpMeta {
             uses_render_slot: true,
             batch_product: Some(("sheets", "png")),
             ..Default::default()
@@ -97,7 +101,9 @@ pub fn metrics_sidecar(op: &str, job: &J, inherited_config: &J) -> bool {
 }
 
 pub fn batch_product(op: &str, mode: &J) -> Option<(&'static str, &'static str)> {
-    if op == "root-motion" && mode.s().ok() == Some("extract") {
+    if (op == "root-motion" && mode.s().ok() == Some("extract"))
+        || (op == "rig" && mode.s().ok() == Some("qa_only"))
+    {
         return None;
     }
     meta(op)?.batch_product
@@ -164,6 +170,15 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
     {
         layer["model"] = absolute(s)?;
     }
+    if let Some(s) = fields
+        .get("look_at")
+        .and_then(|la| la["target_actor"]["model"].s().ok())
+        .map(|s| s.to_owned())
+        && let Some(J::Obj(la)) = fields.get_mut("look_at")
+        && let Some(J::Obj(ta)) = la.get_mut("target_actor")
+    {
+        ta.insert("model".into(), absolute(&s)?);
+    }
     for key in ["vfx_trails", "vfx_particles"] {
         if let Some(J::Arr(configs)) = fields.get_mut(key) {
             for c in configs {
@@ -173,7 +188,7 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
             }
         }
     }
-    for key in ["attach", "actors", "clips", "audio_tracks"] {
+    for key in ["attach", "actors", "clips", "audio_tracks", "cuts"] {
         if let Some(J::Arr(cs)) = fields.get_mut(key) {
             for c in cs {
                 for k in ["video", "cameras"] {
@@ -181,7 +196,7 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
                         c["overlay"][k] = absolute(s)?
                     }
                 }
-                for k in ["model", "video", "audio"] {
+                for k in ["model", "video", "audio", "camera_out"] {
                     if let Ok(s) = c[k].s() {
                         c[k] = absolute(s)?
                     }

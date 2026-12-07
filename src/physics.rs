@@ -455,6 +455,40 @@ impl Physics {
             }
         }
     }
+    pub fn apply_to_local_pose(&self, s: &State, m: &Model, pose: &mut [Tr]) -> usize {
+        let mut w = m.world(pose);
+        let mut shifts = s.u.iter();
+        let mut modified = std::collections::BTreeSet::new();
+        for c in &self.chains {
+            for (i, l) in c.links.iter().enumerate() {
+                let origin = w[l.id].1;
+                let axis = if let Some(next) = c.links.get(i + 1) {
+                    w[next.id].1 - origin
+                } else {
+                    w[l.id].dir(V::Y).unit() * c.leaf
+                };
+                let u = *shifts.next().unwrap();
+                if axis.len() < 1e-8 || u.len() < 1e-12 {
+                    continue;
+                }
+                let tip = axis + u;
+                if !tip.len().is_finite() || tip.len() < 1e-10 || !axis.len().is_finite() {
+                    continue;
+                }
+                let q = Q::arc(axis, tip);
+                let angle = 2. * q.1.clamp(-1., 1.).acos();
+                let q = Q::default().slerp(q, (c.angle / angle.max(1e-10)).min(1.));
+                let parent_q = m.parent[l.id].map_or(Q::default(), |pi| w[pi].decomp().q);
+                pose[l.id].q = (parent_q.inv() * q * parent_q * pose[l.id].q).unit();
+                modified.insert(l.id);
+                let turn_w = |v| q.rot(v);
+                for &n in &l.subtree {
+                    w[n] = M(w[n].0.map(turn_w), origin + turn_w(w[n].1 - origin));
+                }
+            }
+        }
+        modified.len()
+    }
     pub fn cloth(&self, s: &State, mid: usize, w: &World, p: M, verts: &mut [V]) -> bool {
         let Some(c) = &self.cloth else { return false };
         let mask = &c.masks[mid];
@@ -482,6 +516,237 @@ impl Physics {
         }
         true
     }
+    fn discover_cloth_bones(&self, m: &Model, spec: &J) -> R<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+        let Some(c) = &self.cloth else {
+            return Ok((vec![], vec![], vec![]));
+        };
+        let explicit = |k: &str| -> R<Option<Vec<usize>>> {
+            if spec[k] == J::Null {
+                return Ok(None);
+            }
+            let mut ids = Vec::new();
+            for item in spec[k].items()? {
+                ids.push(m.id(item.s()?)?);
+            }
+            Ok(Some(ids))
+        };
+        let mut spring_used = std::collections::BTreeSet::new();
+        for ch in &self.chains {
+            for l in &ch.links {
+                spring_used.insert(l.id);
+            }
+        }
+        let mut skirt = explicit("skirt_bones")?;
+        let mut sl = explicit("sleeve_l_bones")?;
+        let mut sr = explicit("sleeve_r_bones")?;
+        if skirt.is_none() || sl.is_none() || sr.is_none() {
+            let mut auto_skirt = Vec::new();
+            let mut auto_sl = Vec::new();
+            let mut auto_sr = Vec::new();
+            let core_names = [
+                "hips",
+                "pelvis",
+                "spine",
+                "chest",
+                "neck",
+                "head",
+                "thigh",
+                "shin",
+                "calf",
+                "foot",
+                "toe",
+                "upper_arm",
+                "forearm",
+                "hand",
+            ];
+            let mut weighted = std::collections::BTreeSet::new();
+            for (mesh, mask) in m.meshes.iter().zip(&c.masks) {
+                if mask.is_empty() {
+                    continue;
+                }
+                for &(b, _) in &mesh.binds {
+                    weighted.insert(b);
+                }
+            }
+            for &b in &weighted {
+                if spring_used.contains(&b) {
+                    continue;
+                }
+                let low = m.names[b].to_ascii_lowercase();
+                if core_names.iter().any(|k| low.contains(k)) && !low.contains("support") {
+                    continue;
+                }
+                let is_cloth_name = ["skirt", "cape", "coat", "dress", "cloth", "hem", "sleeve"]
+                    .iter()
+                    .any(|k| low.contains(k));
+                if !is_cloth_name {
+                    continue;
+                }
+                if low.contains("sleeve") {
+                    match crate::model::side(&m.names[b]) {
+                        Some(true) => auto_sl.push(b),
+                        Some(false) => auto_sr.push(b),
+                        None => auto_skirt.push(b),
+                    }
+                } else {
+                    auto_skirt.push(b);
+                }
+            }
+            if skirt.is_none() {
+                skirt = Some(auto_skirt);
+            }
+            if sl.is_none() {
+                sl = Some(auto_sl);
+            }
+            if sr.is_none() {
+                sr = Some(auto_sr);
+            }
+        }
+        Ok((
+            skirt.unwrap_or_default(),
+            sl.unwrap_or_default(),
+            sr.unwrap_or_default(),
+        ))
+    }
+    fn bake_cloth_to_local_pose(
+        &self,
+        s: &State,
+        m: &Model,
+        pose: &mut [Tr],
+        skirt_bones: &[usize],
+        sleeve_l: &[usize],
+        sleeve_r: &[usize],
+    ) -> usize {
+        if self.cloth.is_none() {
+            return 0;
+        }
+        let clamp_turn = |m: &Model, pose: &mut [Tr], bone: usize, q: Q| {
+            let mut q = q.unit();
+            let ang = 2.0 * q.1.clamp(-1.0, 1.0).acos();
+            let max_rad = 45.0_f64.to_radians();
+            if ang > max_rad && ang > 1e-8 {
+                q = Q::default().slerp(q, max_rad / ang);
+            }
+            let w = m.world(pose);
+            crate::kinematics::turn(m, pose, &w, bone, q);
+        };
+        let mut modified = std::collections::BTreeSet::new();
+        if !skirt_bones.is_empty() && (s.skirt.len() > 1e-6 || s.twist.abs() > 1e-6) {
+            let down = V(0.0, -0.5, 0.0);
+            let q_sway = Q::arc(down, down + s.skirt);
+            let q_tw = crate::kinematics::axis(V::Y, s.twist.to_degrees());
+            let q_sk = (q_tw * q_sway).unit();
+            for &b in skirt_bones {
+                clamp_turn(m, pose, b, q_sk);
+                modified.insert(b);
+            }
+        }
+        for (bones, vec) in [(sleeve_l, s.sleeves[0]), (sleeve_r, s.sleeves[1])] {
+            if !bones.is_empty() && vec.len() > 1e-6 {
+                let w = m.world(pose);
+                for &b in bones {
+                    let dir = w[b].dir(V::Y).unit() * 0.25;
+                    let q_sl = Q::arc(dir, dir + vec);
+                    clamp_turn(m, pose, b, q_sl);
+                    modified.insert(b);
+                }
+            }
+        }
+        modified.len()
+    }
+}
+
+fn sample_pose_slice(poses: &[Vec<Tr>], t: f64, fps: f64) -> Vec<Tr> {
+    let n = poses.len();
+    if n == 0 {
+        return vec![];
+    }
+    let u = (t * fps).clamp(0.0, (n - 1) as f64);
+    let lo = u.floor() as usize;
+    let hi = (lo + 1).min(n - 1);
+    let f = u - lo as f64;
+    if f <= 1e-12 || lo == hi {
+        return poses[lo].clone();
+    }
+    poses[lo]
+        .iter()
+        .zip(&poses[hi])
+        .map(|(a, b)| Tr {
+            t: a.t.lerp(b.t, f),
+            q: a.q.slerp(b.q, f),
+            s: a.s.lerp(b.s, f),
+        })
+        .collect()
+}
+
+pub fn bake_clip(m: &Model, poses: &mut [Vec<Tr>], fps: f64, spec: &J) -> R<(J, Vec<String>)> {
+    let mut physics = Physics::new(spec, m)?;
+    let (skirt_bones, sleeve_l, sleeve_r) = physics.discover_cloth_bones(m, spec)?;
+    let mut warnings = Vec::new();
+    if physics.cloth.is_some()
+        && skirt_bones.is_empty()
+        && sleeve_l.is_empty()
+        && sleeve_r.is_empty()
+    {
+        warnings.push(
+            "bake_physics: cloth_sway active but no skirt/sleeve secondary bones found; pass skirt_bones or sleeve_l_bones/sleeve_r_bones to bake cloth".to_string(),
+        );
+    }
+    if !physics.active() {
+        return fail("bake_physics requires spring_chains or cloth_sway");
+    }
+
+    let warmup_s = opt(spec, "warmup_s", 0.0, 0.0, 10.0)?;
+    if warmup_s > 0.0 && !poses.is_empty() {
+        let w0 = m.world(&poses[0]);
+        let warm_ticks = (warmup_s * 120.0).round() as usize;
+        for k in 0..warm_ticks {
+            physics.advance(
+                -(warm_ticks.saturating_sub(k) as f64) * DT,
+                &w0,
+                M([V(1.0, 0.0, 0.0), V::Y, V(0.0, 0.0, 1.0)], V::default()),
+            );
+        }
+    }
+
+    let ident = M([V(1.0, 0.0, 0.0), V::Y, V(0.0, 0.0, 1.0)], V::default());
+    let input_poses = poses.to_vec();
+    let mut tick = 0usize;
+    let mut spring_bones_set = std::collections::BTreeSet::new();
+    let mut cloth_bones_set = std::collections::BTreeSet::new();
+    for ch in &physics.chains {
+        for l in &ch.links {
+            spring_bones_set.insert(l.id);
+        }
+    }
+    for &b in skirt_bones.iter().chain(&sleeve_l).chain(&sleeve_r) {
+        cloth_bones_set.insert(b);
+    }
+
+    for (f, pose) in poses.iter_mut().enumerate() {
+        let t = f as f64 / fps;
+        let last = (t * 120.0 + 1e-10).floor() as usize;
+        while tick <= last {
+            let time = tick as f64 * DT;
+            let driven = sample_pose_slice(&input_poses, time, fps);
+            let world = m.world(&driven);
+            physics.advance(time, &world, ident);
+            tick += 1;
+        }
+        let state = physics.snapshot();
+        physics.apply_to_local_pose(&state, m, pose);
+        physics.bake_cloth_to_local_pose(&state, m, pose, &skirt_bones, &sleeve_l, &sleeve_r);
+    }
+
+    Ok((
+        obj([
+            ("spring_bones", num(spring_bones_set.len())),
+            ("cloth_bones", num(cloth_bones_set.len())),
+            ("ticks_120hz", num(tick)),
+            ("warmup_s", J::Num(warmup_s)),
+        ]),
+        warnings,
+    ))
 }
 
 #[cfg(test)]

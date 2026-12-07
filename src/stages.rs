@@ -109,10 +109,10 @@ pub fn sync(j: &J) -> R<J> {
                 for (i, _, _) in &track {
                     let mut ys = vec![];
                     for line in ds["joints"].obj()?.values() {
-                        if let Some(p) = line.items()?.get(*i) {
-                            if let Some((_, y, _)) = points(p)? {
-                                ys.push(y);
-                            }
+                        if let Some(p) = line.items()?.get(*i)
+                            && let Some((_, y, _)) = points(p)?
+                        {
+                            ys.push(y);
                         }
                     }
                     if ys.len() >= 3 {
@@ -200,17 +200,16 @@ pub fn sync(j: &J) -> R<J> {
                             previous = Some((i, x, y));
                             continue;
                         }
-                        if let Some((k, px, py)) = previous {
-                            if i == k + 1
-                                && ground - y <= e["height_px"].opt_f(3.)?
-                                && f64::hypot(x - px, y - py) <= e["speed_px_frame"].opt_f(3.)?
-                            {
-                                best = Some(i);
-                                why["previous_frame"] = num(k);
-                                why["speed_px_frame"] = J::Num(f64::hypot(x - px, y - py));
-                                why["ground_gap_px"] = J::Num(ground - y);
-                                break;
-                            }
+                        if let Some((k, px, py)) = previous
+                            && i == k + 1
+                            && ground - y <= e["height_px"].opt_f(3.)?
+                            && f64::hypot(x - px, y - py) <= e["speed_px_frame"].opt_f(3.)?
+                        {
+                            best = Some(i);
+                            why["previous_frame"] = num(k);
+                            why["speed_px_frame"] = J::Num(f64::hypot(x - px, y - py));
+                            why["ground_gap_px"] = J::Num(ground - y);
+                            break;
                         }
                         previous = Some((i, x, y))
                     }

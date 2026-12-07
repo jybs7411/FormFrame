@@ -127,8 +127,14 @@ impl Bvh {
             return (any && left) || self.query(r, p, ray, hit, any) || left;
         }
         let mut found = false;
-        for i in node.start..node.end {
-            let t = self.faces[i].p;
+        for (i, face) in self
+            .faces
+            .iter()
+            .enumerate()
+            .take(node.end)
+            .skip(node.start)
+        {
+            let t = face.p;
             let [a, b, c] = t;
             let e = b - a;
             let f = c - a;

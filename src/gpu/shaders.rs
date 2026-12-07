@@ -1,0 +1,2456 @@
+pub(crate) const FULLSCREEN_VS: &str = r#"#version 330 core
+out vec2 v_uv;
+void main() {
+    vec2 pos = vec2((gl_VertexID & 1) * 4.0 - 1.0, (gl_VertexID & 2) * 2.0 - 1.0);
+    v_uv = pos * 0.5 + 0.5;
+    gl_Position = vec4(pos, 0.0, 1.0);
+}
+"#;
+
+pub(crate) const SHADOW_VS: &str = r#"#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 2) in vec2 a_uv0;
+layout(location = 3) in vec2 a_uv1;
+
+uniform int u_mode; // 0 = directional ortho, 1 = perspective local
+uniform vec3 u_axis_r;
+uniform vec3 u_axis_u;
+uniform vec3 u_axis_k;
+uniform vec3 u_origin_lo;
+uniform vec2 u_scale;
+uniform vec2 u_size_span; // (shadow_size, z_span) or (tan_half, range)
+uniform float u_near;
+
+out vec2 v_uv0;
+out vec2 v_uv1;
+out float v_local_z;
+
+void main() {
+    v_uv0 = a_uv0;
+    v_uv1 = a_uv1;
+    vec3 q = a_pos - (u_mode == 0 ? vec3(0.0) : u_origin_lo);
+    if (u_mode == 0) {
+        float px = 2.0 + (dot(a_pos, u_axis_r) - u_origin_lo.x) * u_scale.x;
+        float py = 2.0 + (dot(a_pos, u_axis_u) - u_origin_lo.y) * u_scale.y;
+        float pz = dot(a_pos, u_axis_k) - u_origin_lo.z;
+        float ndc_x = (px / u_size_span.x) * 2.0 - 1.0;
+        float ndc_y = (py / u_size_span.x) * 2.0 - 1.0;
+        float nz = clamp(1.0 - (pz / max(u_size_span.y, 1e-4)), 0.0, 1.0);
+        v_local_z = pz;
+        gl_Position = vec4(ndc_x, ndc_y, nz * 2.0 - 1.0, 1.0);
+    } else {
+        float lx = dot(q, u_axis_r);
+        float ly = dot(q, u_axis_u);
+        float lz = dot(q, u_axis_k);
+        v_local_z = lz;
+        float tan_h = max(u_size_span.x, 0.05);
+        float f = u_size_span.y;
+        float n = u_near;
+        float clip_z = (lz * (f + n) - 2.0 * f * n) / max(f - n, 1e-4);
+        gl_Position = vec4(lx / tan_h, ly / tan_h, clip_z, lz);
+    }
+}
+"#;
+
+pub(crate) const SHADOW_FS: &str = r#"#version 330 core
+in vec2 v_uv0;
+in vec2 v_uv1;
+in float v_local_z;
+
+uniform int u_mode;
+uniform int u_has_base_tex;
+uniform int u_base_uv_idx;
+uniform float u_alpha_cut;
+uniform vec4 u_base_factor;
+uniform sampler2D u_base_tex;
+
+void main() {
+    if (u_mode == 1 && v_local_z <= 0.0) {
+        discard;
+    }
+    if (u_alpha_cut > 0.0) {
+        float a = u_base_factor.a;
+        if (u_has_base_tex != 0) {
+            vec2 uv = u_base_uv_idx == 1 ? v_uv1 : v_uv0;
+            a *= texture(u_base_tex, uv).a;
+        }
+        if (a < u_alpha_cut) {
+            discard;
+        }
+    }
+}
+"#;
+
+const GLSL_COMMON_NOISE: &str = r#"
+float smoothstep_deriv_ff(float e0, float e1, float x) {
+    if (x <= e0 || x >= e1) return 0.0;
+    float span = e1 - e0;
+    float t = (x - e0) / span;
+    return 6.0 * t * (1.0 - t) / span;
+}
+
+float ff_hash_u(uint x, uint y, uint z) {
+    uint h = x * 0x8da6b343u ^ y * 0xd8163841u ^ z * 0xcb1ab31fu;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    return float(h ^ (h >> 15u)) / 4294967295.0;
+}
+
+float ff_cell_hash(int bx, int by, int bz) {
+    uint x = uint(bx), y = uint(by), z = uint(bz);
+    uint h = x * 0x9e3779b9u ^ y * 0xc2b2ae3du ^ z * 0x165667b1u;
+    h ^= h >> 15u;
+    h *= 0xbf58476du;
+    h ^= h >> 13u;
+    return float(h & 0x00ffffffu) / 16777215.0;
+}
+
+float ff_noise(vec3 p) {
+    vec3 fl = floor(p);
+    ivec3 ip = ivec3(fl);
+    vec3 f = p - fl;
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    uint x = uint(ip.x), y = uint(ip.y), z = uint(ip.z);
+    float c000 = ff_hash_u(x, y, z);
+    float c100 = ff_hash_u(x + 1u, y, z);
+    float c010 = ff_hash_u(x, y + 1u, z);
+    float c110 = ff_hash_u(x + 1u, y + 1u, z);
+    float c001 = ff_hash_u(x, y, z + 1u);
+    float c101 = ff_hash_u(x + 1u, y, z + 1u);
+    float c011 = ff_hash_u(x, y + 1u, z + 1u);
+    float c111 = ff_hash_u(x + 1u, y + 1u, z + 1u);
+    float p0 = mix(mix(c000, c100, u.x), mix(c010, c110, u.x), u.y);
+    float p1 = mix(mix(c001, c101, u.x), mix(c011, c111, u.x), u.y);
+    return mix(p0, p1, u.z);
+}
+
+vec4 ff_noise_grad(vec3 p) {
+    vec3 fl = floor(p);
+    ivec3 ip = ivec3(fl);
+    vec3 f = p - fl;
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    vec3 d = 6.0 * f * (1.0 - f);
+    uint x = uint(ip.x), y = uint(ip.y), z = uint(ip.z);
+    float c000 = ff_hash_u(x, y, z);
+    float c100 = ff_hash_u(x + 1u, y, z);
+    float c010 = ff_hash_u(x, y + 1u, z);
+    float c110 = ff_hash_u(x + 1u, y + 1u, z);
+    float c001 = ff_hash_u(x, y, z + 1u);
+    float c101 = ff_hash_u(x + 1u, y, z + 1u);
+    float c011 = ff_hash_u(x, y + 1u, z + 1u);
+    float c111 = ff_hash_u(x + 1u, y + 1u, z + 1u);
+    float x0 = mix(c000, c100, u.x);
+    float x1 = mix(c010, c110, u.x);
+    float x2 = mix(c001, c101, u.x);
+    float x3 = mix(c011, c111, u.x);
+    float y0 = mix(x0, x1, u.y);
+    float y1 = mix(x2, x3, u.y);
+    float val = mix(y0, y1, u.z);
+    float gx = d.x * mix(mix(c100 - c000, c110 - c010, u.y), mix(c101 - c001, c111 - c011, u.y), u.z);
+    float gy = d.y * mix(x1 - x0, x3 - x2, u.z);
+    float gz = d.z * (y1 - y0);
+    return vec4(val, gx, gy, gz);
+}
+
+float ff_fbm(vec3 p) {
+    return (ff_noise(p) + 0.5 * ff_noise(p * 2.03) + 0.25 * ff_noise(p * 4.11)) / 1.75;
+}
+
+vec4 ff_fbm_grad(vec3 p) {
+    vec4 g0 = ff_noise_grad(p);
+    vec4 g1 = ff_noise_grad(p * 2.03);
+    vec4 g2 = ff_noise_grad(p * 4.11);
+    float val = (g0.x + 0.5 * g1.x + 0.25 * g2.x) / 1.75;
+    vec3 grad = (g0.yzw + g1.yzw * (0.5 * 2.03) + g2.yzw * (0.25 * 4.11)) / 1.75;
+    return vec4(val, grad);
+}
+
+float ff_fbm5(vec3 p) {
+    return (ff_noise(p) + 0.5 * ff_noise(p * 2.03) + 0.25 * ff_noise(p * 4.11)
+        + 0.125 * ff_noise(p * 8.17) + 0.0625 * ff_noise(p * 16.31)) / 1.9375;
+}
+
+vec4 ff_fbm5_grad(vec3 p) {
+    vec4 g0 = ff_noise_grad(p);
+    vec4 g1 = ff_noise_grad(p * 2.03);
+    vec4 g2 = ff_noise_grad(p * 4.11);
+    vec4 g3 = ff_noise_grad(p * 8.17);
+    vec4 g4 = ff_noise_grad(p * 16.31);
+    float val = (g0.x + 0.5 * g1.x + 0.25 * g2.x + 0.125 * g3.x + 0.0625 * g4.x) / 1.9375;
+    vec3 grad = (g0.yzw + g1.yzw * (0.5 * 2.03) + g2.yzw * (0.25 * 4.11)
+        + g3.yzw * (0.125 * 8.17) + g4.yzw * (0.0625 * 16.31)) / 1.9375;
+    return vec4(val, grad);
+}
+
+float ff_ridged(vec3 p) {
+    float t = 1.0 - abs(2.0 * ff_noise(p) - 1.0);
+    return t * t;
+}
+
+vec4 ff_ridged_grad(vec3 p) {
+    vec4 ng = ff_noise_grad(p);
+    float r = 2.0 * ng.x - 1.0;
+    float t = 1.0 - abs(r);
+    float s = r == 0.0 ? 0.0 : sign(r);
+    return vec4(t * t, ng.yzw * (-4.0 * t * s));
+}
+
+float ff_ridged_fbm(vec3 p) {
+    return (ff_ridged(p) + 0.5 * ff_ridged(p * 2.13 + vec3(3.7, -1.9, 2.3))
+        + 0.25 * ff_ridged(p * 4.31 - vec3(1.2, 4.1, -0.8))) / 1.75;
+}
+
+vec4 ff_ridged_fbm_grad(vec3 p) {
+    vec4 g0 = ff_ridged_grad(p);
+    vec4 g1 = ff_ridged_grad(p * 2.13 + vec3(3.7, -1.9, 2.3));
+    vec4 g2 = ff_ridged_grad(p * 4.31 - vec3(1.2, 4.1, -0.8));
+    float val = (g0.x + 0.5 * g1.x + 0.25 * g2.x) / 1.75;
+    vec3 grad = (g0.yzw + g1.yzw * (0.5 * 2.13) + g2.yzw * (0.25 * 4.31)) / 1.75;
+    return vec4(val, grad);
+}
+
+vec3 ff_warp(vec3 p) {
+    return vec3(
+        ff_fbm(p + vec3(1.7, 9.2, 3.1)) - 0.5,
+        ff_fbm(p + vec3(8.3, 2.8, -4.5)) - 0.5,
+        ff_fbm(p + vec3(-3.4, 5.1, 7.2)) - 0.5
+    );
+}
+
+float ff_vnoise2(float x, float y, uint seed) {
+    float flx = floor(x), fly = floor(y);
+    int ix = int(flx), iy = int(fly);
+    float fx = x - flx, fy = y - fly;
+    float ux = fx * fx * (3.0 - 2.0 * fx);
+    float uy = fy * fy * (3.0 - 2.0 * fy);
+    uint sx = uint(ix), sy = uint(iy);
+    uint s = seed * 0xc2b2ae35u;
+    uint h00 = (sx * 0x9e3779b1u) ^ (sy * 0x85ebca6bu) ^ s;
+    uint h10 = ((sx + 1u) * 0x9e3779b1u) ^ (sy * 0x85ebca6bu) ^ s;
+    uint h01 = (sx * 0x9e3779b1u) ^ ((sy + 1u) * 0x85ebca6bu) ^ s;
+    uint h11 = ((sx + 1u) * 0x9e3779b1u) ^ ((sy + 1u) * 0x85ebca6bu) ^ s;
+    h00 = ((h00 ^ (h00 >> 16u)) * 0x7feb352du); h00 ^= h00 >> 15u;
+    h10 = ((h10 ^ (h10 >> 16u)) * 0x7feb352du); h10 ^= h10 >> 15u;
+    h01 = ((h01 ^ (h01 >> 16u)) * 0x7feb352du); h01 ^= h01 >> 15u;
+    h11 = ((h11 ^ (h11 >> 16u)) * 0x7feb352du); h11 ^= h11 >> 15u;
+    float a = mix(float(h00) / 4294967295.0, float(h10) / 4294967295.0, ux);
+    float b = mix(float(h01) / 4294967295.0, float(h11) / 4294967295.0, ux);
+    return mix(a, b, uy);
+}
+"#;
+
+const GLSL_LIGHTING: &str = r#"
+#define MAX_LOCAL_LIGHTS 32
+#define MAX_SHADOW_LAYERS 32
+
+uniform vec3 u_view_eye;
+uniform vec3 u_view_right;
+uniform vec3 u_view_up;
+uniform vec3 u_view_back;
+uniform float u_view_focal;
+uniform vec2 u_view_size;
+uniform int u_view_ortho;
+uniform vec2 u_view_range;
+
+uniform int u_pbr;
+uniform int u_shading_toon;
+uniform int u_lighting_dramatic;
+uniform float u_exposure;
+uniform float u_pbr_ambient_base;
+uniform vec3 u_lights_dir[3];
+uniform vec3 u_lights_color[3];
+uniform float u_lights_intensity[3];
+uniform vec3 u_lights_ambient;
+
+uniform int u_has_dir_shadow;
+uniform sampler2D u_dir_shadow_tex;
+uniform vec3 u_ds_axis_r;
+uniform vec3 u_ds_axis_u;
+uniform vec3 u_ds_axis_k;
+uniform vec3 u_ds_lo;
+uniform vec2 u_ds_scale;
+uniform vec2 u_ds_size_span; // (size, z_span)
+uniform float u_ds_texel;
+
+uniform int u_has_env;
+uniform sampler2D u_env_tex;
+uniform float u_env_max_lod;
+
+uniform int u_num_local;
+uniform vec4 u_ll_pos_range[MAX_LOCAL_LIGHTS];
+uniform vec4 u_ll_color_int[MAX_LOCAL_LIGHTS];
+uniform vec4 u_ll_dir_inner[MAX_LOCAL_LIGHTS];
+uniform vec4 u_ll_axis_len[MAX_LOCAL_LIGHTS];
+uniform vec4 u_ll_shadow_outer[MAX_LOCAL_LIGHTS]; // x: outer_cos, y: shadow_start_layer (-1 none), z: is_point (1/0), w: layer_uv_scale
+
+uniform sampler2DArray u_local_shadow_tex;
+uniform vec4 u_ls_right_tan[MAX_SHADOW_LAYERS];
+uniform vec4 u_ls_up_focal[MAX_SHADOW_LAYERS];
+uniform vec4 u_ls_fwd_near[MAX_SHADOW_LAYERS];
+uniform vec4 u_ls_origin_range[MAX_SHADOW_LAYERS];
+
+float dir_shadow_vis(vec3 p, vec3 n) {
+    if (u_has_dir_shadow == 0) return 1.0;
+    float cosine = dot(n, u_ds_axis_k);
+    vec3 nn = cosine < 0.0 ? -n : n;
+    float slope = sqrt(max(0.0, 1.0 - cosine * cosine));
+    vec3 p_off = p + nn * (u_ds_texel * 0.65 * slope);
+    float ax = 2.0 + (dot(p_off, u_ds_axis_r) - u_ds_lo.x) * u_ds_scale.x;
+    float ay = 2.0 + (dot(p_off, u_ds_axis_u) - u_ds_lo.y) * u_ds_scale.y;
+    float az = dot(p_off, u_ds_axis_k) - u_ds_lo.z;
+    if (ax < 2.0 || ay < 2.0 || ax >= u_ds_size_span.x - 2.0 || ay >= u_ds_size_span.x - 2.0) {
+        return 1.0;
+    }
+    float bias = u_ds_texel * 0.18;
+    float dz0 = -dot(nn, u_ds_axis_r) / (u_ds_scale.x * max(abs(cosine), 0.12));
+    float dz1 = -dot(nn, u_ds_axis_u) / (u_ds_scale.y * max(abs(cosine), 0.12));
+    vec2 taps[9] = vec2[](
+        vec2(0.0, 0.0), vec2(-0.64, -0.43), vec2(0.45, -0.89),
+        vec2(-0.31, 0.56), vec2(0.91, 0.22), vec2(-1.33, 0.42),
+        vec2(0.22, 1.42), vec2(1.25, -0.8), vec2(-0.53, -1.41)
+    );
+    float lit = 0.0;
+    for (int t = 0; t < 9; t++) {
+        float sx = floor(ax + taps[t].x) + 0.5;
+        float sy = floor(ay + taps[t].y) + 0.5;
+        float plane = (sx - ax) * dz0 + (sy - ay) * dz1;
+        float norm_z = 1.0 - texelFetch(u_dir_shadow_tex, ivec2(int(sx), int(sy)), 0).r;
+        float map_z = norm_z * u_ds_size_span.y;
+        if (norm_z <= 0.0001 && texelFetch(u_dir_shadow_tex, ivec2(int(sx), int(sy)), 0).r >= 0.99999) {
+            lit += 1.0;
+        } else if (az + plane + bias >= map_z) {
+            lit += 1.0;
+        }
+    }
+    return lit / 9.0;
+}
+
+float persp_shadow_vis(int layer, vec3 p, vec3 n, float uv_scale) {
+    vec3 org = u_ls_origin_range[layer].xyz;
+    float range = u_ls_origin_range[layer].w;
+    vec3 r_ax = u_ls_right_tan[layer].xyz;
+    float tan_h = u_ls_right_tan[layer].w;
+    vec3 u_ax = u_ls_up_focal[layer].xyz;
+    float sz = u_ls_up_focal[layer].w;
+    vec3 f_ax = u_ls_fwd_near[layer].xyz;
+    float near_d = u_ls_fwd_near[layer].w;
+    float texel_unit = 1.0 / (sz * 0.5 / max(tan_h, 0.05));
+    float cos_l = dot(n, f_ax);
+    vec3 p_off = p + (cos_l > 0.0 ? -n : n) * (texel_unit * 0.35);
+    vec3 q = p_off - org;
+    float lz = dot(q, f_ax);
+    if (lz <= near_d || lz > range) return 1.0;
+    float lx = dot(q, r_ax);
+    float ly = dot(q, u_ax);
+    float ux = 0.5 + 0.5 * (lx / (lz * max(tan_h, 0.05)));
+    float uy = 0.5 + 0.5 * (ly / (lz * max(tan_h, 0.05)));
+    if (ux < 0.0 || uy < 0.0 || ux >= 1.0 || uy >= 1.0) return 1.0;
+    ivec2 arr_sz = textureSize(u_local_shadow_tex, 0).xy;
+    vec2 px_coord = vec2(ux * sz, uy * sz);
+    float d_raw = texelFetch(u_local_shadow_tex, ivec3(clamp(ivec2(px_coord), ivec2(0), arr_sz - 1), layer), 0).r;
+    if (d_raw >= 0.99999) return 1.0;
+    float ndc = d_raw * 2.0 - 1.0;
+    float map_z = (2.0 * near_d * range) / max(range + near_d - ndc * (range - near_d), 1e-5);
+    float bias = max(lz * texel_unit * 0.8, 0.015);
+    return lz <= map_z + bias ? 1.0 : 0.0;
+}
+
+float local_shadow_vis(int li, vec3 p, vec3 n) {
+    int start_layer = int(u_ll_shadow_outer[li].y);
+    if (start_layer < 0) return 1.0;
+    float uv_scale = u_ll_shadow_outer[li].w;
+    if (u_ll_shadow_outer[li].z < 0.5) {
+        return persp_shadow_vis(start_layer, p, n, uv_scale);
+    }
+    vec3 d = p - u_ll_pos_range[li].xyz;
+    vec3 ad = abs(d);
+    int face = 0;
+    if (ad.x >= ad.y && ad.x >= ad.z) face = d.x < 0.0 ? 1 : 0;
+    else if (ad.y >= ad.z) face = 2 + (d.y < 0.0 ? 1 : 0);
+    else face = 4 + (d.z < 0.0 ? 1 : 0);
+    return persp_shadow_vis(start_layer + face, p, n, uv_scale);
+}
+
+vec3 shade_surface(
+    vec3 p, vec3 n, vec3 eye,
+    vec3 surf_base, float surf_rough, float surf_metal, float surf_ao,
+    vec3 surf_emit, float surf_diel, float surf_sheen,
+    int npr_ramp_mode, float npr_bands, float npr_param1, vec3 npr_tint,
+    float npr_rim_str, float npr_rim_pow, vec3 npr_rim_col, float npr_rim_back,
+    float npr_sss_wrap, vec3 npr_sss_col,
+    float visibility
+) {
+    float nv = clamp(dot(n, eye), 0.001, 1.0);
+    vec3 key = u_lights_dir[0];
+    float nl = max(dot(n, key), 0.0);
+    if (u_shading_toon != 0) {
+        nl = round(nl * 4.0) / 4.0;
+    }
+    vec3 fill = vec3(0.0);
+    for (int i = 1; i < 3; i++) {
+        float dt = max(dot(n, u_lights_dir[i]), 0.0);
+        if (u_shading_toon != 0) dt = round(dt * 4.0) / 4.0;
+        fill += u_lights_color[i] * (dt * u_lights_intensity[i]);
+    }
+    vec3 refl = n * (2.0 * nv) - eye;
+    vec3 h = normalize(eye + key);
+    float nh = max(dot(n, h), 0.0);
+    float r_clamp = max(surf_rough, 0.08);
+    float a2 = r_clamp * r_clamp * r_clamp * r_clamp;
+    float denom_d = max(1.0 + nh * nh * (a2 - 1.0), 0.00001);
+    float d_ggx = a2 / (denom_d * denom_d);
+
+    vec3 env_col = vec3(0.0);
+    if (u_has_env != 0) {
+        float eu = 0.5 + atan(refl.z, refl.x) / 6.28318530718;
+        float ev = 0.5 - asin(clamp(refl.y, -1.0, 1.0)) / 3.14159265359;
+        env_col = textureLod(u_env_tex, vec2(eu, ev), clamp(surf_rough, 0.0, 1.0) * u_env_max_lod).rgb;
+    }
+
+    vec3 f0 = vec3(surf_diel) + (surf_base - vec3(surf_diel)) * surf_metal;
+    float g1 = 1.0 - nv;
+    float grazing = g1 * g1 * g1 * g1 * g1;
+    float rough_a = r_clamp * r_clamp;
+
+    vec3 local_rgb = vec3(0.0);
+    for (int li = 0; li < u_num_local; li++) {
+        vec3 lpos = u_ll_pos_range[li].xyz;
+        float lrange = u_ll_pos_range[li].w;
+        vec3 lcol = u_ll_color_int[li].xyz;
+        float lint = u_ll_color_int[li].w;
+        vec3 ldir = u_ll_dir_inner[li].xyz;
+        float inner_c = u_ll_dir_inner[li].w;
+        vec3 laxis = u_ll_axis_len[li].xyz;
+        float llen = u_ll_axis_len[li].w;
+        float outer_c = u_ll_shadow_outer[li].x;
+        if (lint == 0.0) continue;
+
+        vec3 l_diff, l_spec, radiance;
+        float spec_norm = 1.0;
+        if (llen <= 0.0) {
+            vec3 delta = lpos - p;
+            float d2 = dot(delta, delta);
+            float t = d2 / (lrange * lrange);
+            if (t >= 1.0 || d2 < 1e-16) continue;
+            l_diff = delta / sqrt(d2);
+            float att = (1.0 - t * t);
+            att = (att * att) / max(d2, 1e-4);
+            if (outer_c > -1.5) {
+                float cs = dot(ldir, -l_diff);
+                if (cs < outer_c) continue;
+                if (cs < inner_c) {
+                    float u = (cs - outer_c) / max(inner_c - outer_c, 1e-6);
+                    att *= u * u * (3.0 - 2.0 * u);
+                }
+            }
+            l_spec = l_diff;
+            radiance = lcol * (lint * att);
+        } else {
+            vec3 half_seg = laxis * (0.5 * llen);
+            vec3 la = lpos - half_seg;
+            vec3 lb = lpos + half_seg;
+            vec3 ab = lb - la;
+            float ab2 = max(dot(ab, ab), 1e-8);
+            float td = clamp(dot(p - la, ab) / ab2, 0.0, 1.0);
+            vec3 delta = (la + ab * td) - p;
+            float d2 = dot(delta, delta);
+            float t = d2 / (lrange * lrange);
+            if (t >= 1.0 || d2 < 1e-16) continue;
+            l_diff = delta / sqrt(d2);
+            float att = (1.0 - t * t);
+            att = (att * att) / max(d2, 1e-4);
+            if (outer_c > -1.5) {
+                float cs = dot(ldir, -l_diff);
+                if (cs < outer_c) continue;
+                if (cs < inner_c) {
+                    float u = (cs - outer_c) / max(inner_c - outer_c, 1e-6);
+                    att *= u * u * (3.0 - 2.0 * u);
+                }
+            }
+            vec3 l0 = la - p;
+            float r_ab = dot(refl, ab);
+            float den = max(ab2 - r_ab * r_ab, 1e-6);
+            float ts = clamp((r_ab * dot(refl, l0) - dot(l0, ab)) / den, 0.0, 1.0);
+            vec3 sv = (la + ab * ts) - p;
+            float sd = max(length(sv), 1e-4);
+            l_spec = sv / sd;
+            float a_prime = min(rough_a + min(0.045 / (2.0 * sd), 0.35), 1.0);
+            float rn = rough_a / a_prime;
+            spec_norm = clamp(rn * rn, 0.18, 1.0);
+            radiance = lcol * (lint * att);
+        }
+
+        float nll = dot(n, l_diff);
+        if (nll <= 0.0) continue;
+        float lvis = local_shadow_vis(li, p, n);
+        if (lvis <= 0.0) continue;
+
+        vec3 lh = normalize(eye + l_spec);
+        float lnh = max(dot(n, lh), 0.0);
+        float nl_spec = max(dot(n, l_spec), 0.01);
+        float d_loc = 1.0 - lnh * lnh + lnh * lnh * a2;
+        float spec = spec_norm * a2 / (max(d_loc * d_loc, 1e-8) * 4.0 * max(nv + nl_spec - nv * nl_spec, 0.03));
+        float eh = 1.0 - clamp(dot(eye, lh), 0.0, 1.0);
+        float fh = eh * eh * eh * eh * eh;
+        vec3 f_loc = f0 + (1.0 - f0) * fh;
+        local_rgb += lvis * radiance * (nll * (surf_base * (1.0 - surf_metal) * (1.0 - f_loc) + surf_sheen * grazing) + nl_spec * f_loc * spec);
+    }
+
+    bool npr_active = npr_ramp_mode != 0 || npr_rim_str > 0.0 || npr_sss_wrap > 0.0;
+    vec3 ambient_gain = u_lights_ambient / max(u_pbr_ambient_base, 1e-5);
+    float ambient = (0.17 + 0.16 * (1.0 + n.y)) * surf_ao * (u_lighting_dramatic != 0 ? 0.45 : 1.0);
+
+    if (!npr_active) {
+        vec3 fres = f0 + (1.0 - f0) * grazing;
+        vec3 direct = visibility * nl * (u_lights_intensity[0] / 1.6) * u_lights_color[0];
+        return surf_base * (1.0 - surf_metal) * (ambient * ambient_gain + direct * 1.6 + fill)
+            + fres * (env_col * surf_ao + direct * d_ggx / (4.0 * max(nv + nl - nv * nl, 0.03)))
+            + surf_sheen * grazing * (ambient * ambient_gain + direct)
+            + local_rgb
+            + surf_emit;
+    }
+
+    float raw_nl = dot(n, key);
+    float eff_nl = max(raw_nl, 0.0);
+    float sss_band = 0.0;
+    if (npr_sss_wrap > 0.0) {
+        eff_nl = clamp((raw_nl + npr_sss_wrap) / (1.0 + npr_sss_wrap), 0.0, 1.0);
+        float sb = 1.0 - clamp(abs(raw_nl) / (npr_sss_wrap + 0.15), 0.0, 1.0);
+        sss_band = sb * sb * npr_sss_wrap * 0.55;
+    }
+    float key_lit = clamp(visibility * eff_nl, 0.0, 1.0);
+    float rim = 0.0;
+    if (npr_rim_str > 0.0) {
+        float rfres = pow(clamp(1.0 - nv, 0.0, 1.0), npr_rim_pow);
+        float rmask = (1.0 - npr_rim_back) + npr_rim_back * clamp(0.5 - 0.5 * raw_nl, 0.0, 1.0);
+        rim = rfres * rmask * npr_rim_str * (0.35 + 0.65 * visibility);
+    }
+    vec3 key_rgb = u_lights_color[0] * (u_lights_intensity[0] / 1.6);
+
+    vec3 shaded_base = vec3(0.0);
+    vec3 stylized_spec = vec3(0.0);
+    if (npr_ramp_mode == 0) {
+        vec3 fres = f0 + (1.0 - f0) * grazing;
+        vec3 direct = visibility * eff_nl * key_rgb;
+        shaded_base = surf_base * (1.0 - surf_metal) * (ambient * ambient_gain + direct * 1.6 + fill);
+        stylized_spec = fres * (env_col * surf_ao + direct * d_ggx / (4.0 * max(nv + eff_nl - nv * eff_nl, 0.03)));
+    } else if (npr_ramp_mode == 1) {
+        float nb = max(npr_bands, 2.0);
+        float scaled = key_lit * nb;
+        float base_band = floor(scaled);
+        float frac = scaled - base_band;
+        float w = max(npr_param1, 1e-4);
+        float t = clamp((frac - (0.5 - 0.5 * w)) / w, 0.0, 1.0);
+        float q = (base_band + t * t * (3.0 - 2.0 * t)) / nb;
+        vec3 lit_col = surf_base * key_rgb * (0.35 + 1.15 * q);
+        vec3 shad_col = surf_base * npr_tint * (0.45 + ambient * ambient_gain);
+        shaded_base = shad_col * (1.0 - q) + lit_col * q + surf_base * fill * 0.4;
+        float st = clamp((d_ggx * (1.0 - surf_rough * 0.7) - 0.5) * 2.5, 0.0, 1.0);
+        stylized_spec = st * st * (3.0 - 2.0 * st) * visibility * key_rgb * (0.15 + 0.45 * f0);
+    } else {
+        float nb = max(npr_bands, 2.0);
+        float nval = npr_param1 > 0.0 ? ff_fbm(p * 3.5) * npr_param1 * 0.35 : 0.0;
+        float val = clamp(key_lit + nval, 0.0, 1.0);
+        float scaled = val * nb;
+        float base_band = floor(scaled);
+        float t = clamp((scaled - base_band - 0.25) / 0.5, 0.0, 1.0);
+        float q_step = (base_band + t * t * (3.0 - 2.0 * t)) / nb;
+        float q = 0.55 * q_step + 0.45 * val;
+        float luma = 0.2126 * surf_base.r + 0.7152 * surf_base.g + 0.0722 * surf_base.b;
+        vec3 ink_col = surf_base * 0.4 + vec3(luma) * 0.6;
+        vec3 warm = vec3(1.02, 0.99, 0.92);
+        vec3 wash_col = surf_base * (1.0 + npr_tint.x * (warm - 1.0));
+        shaded_base = ink_col * (1.0 - q) * (0.28 + ambient * ambient_gain)
+            + wash_col * (0.32 + 1.05 * q) * key_rgb
+            + surf_base * fill * 0.25;
+    }
+
+    vec3 sss_term = surf_base * npr_sss_col * sss_band * key_rgb;
+    vec3 rim_term = rim * npr_rim_col;
+    return shaded_base + stylized_spec + sss_term + rim_term
+        + surf_sheen * grazing * (ambient * ambient_gain + vec3(key_lit))
+        + local_rgb + surf_emit;
+}
+"#;
+
+pub(crate) fn backdrop_floor_fs() -> String {
+    format!(
+        r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_rt0; // hdr rgb + scene alpha
+layout(location = 1) out vec4 out_rt1; // view normal + inv_z
+layout(location = 2) out vec4 out_rt2; // rough, f0, hero_mask, unused
+layout(location = 3) out vec4 out_rt3; // albedo, vfx_cover
+layout(location = 4) out vec4 out_rt4; // mask rgb + mask_id
+layout(location = 5) out vec4 out_rt5; // emission
+
+{GLSL_COMMON_NOISE}
+{GLSL_LIGHTING}
+
+uniform int u_has_backdrop;
+uniform sampler2D u_backdrop_tex;
+uniform int u_transparent;
+uniform int u_has_floor;
+uniform float u_floor_y;
+uniform vec3 u_scene_center;
+uniform float u_scene_radius;
+
+void main() {{
+    vec4 bg = u_transparent != 0
+        ? vec4(0.0, 0.0, 0.0, 0.0)
+        : (u_has_backdrop != 0
+            ? vec4(texture(u_backdrop_tex, vec2(v_uv.x, 1.0 - v_uv.y)).rgb, 0.0)
+            : vec4(0.0, 0.0, 0.0, 0.0));
+    out_rt0 = bg;
+    out_rt1 = vec4(0.0);
+    out_rt2 = vec4(1.0, 0.0, 0.0, 0.0);
+    out_rt3 = vec4(0.0);
+    out_rt4 = vec4(0.0);
+    out_rt5 = vec4(0.0);
+
+    if (u_has_floor == 0) return;
+
+    float ff_x = gl_FragCoord.x;
+    float ff_y = u_view_size.y - gl_FragCoord.y;
+    float sx = (ff_x - u_view_size.x * 0.5) / u_view_focal;
+    float sy = (u_view_size.y * 0.5 - ff_y) / u_view_focal;
+    vec3 axis = u_view_right * sx + u_view_up * sy;
+    vec3 origin = u_view_ortho != 0 ? (u_view_eye + axis) : u_view_eye;
+    vec3 ray = u_view_ortho != 0 ? (-u_view_back) : (axis - u_view_back);
+    if (ray.y >= -1e-8) return;
+
+    float d = (u_floor_y - origin.y) / ray.y;
+    if (d < 0.001) return;
+
+    vec3 p = origin + ray * d;
+    vec2 dp = vec2(p.x - u_scene_center.x, p.z - u_scene_center.z);
+    float r2 = dot(dp, dp) / max(u_scene_radius * u_scene_radius, 1e-6);
+    float f_cl = clamp(1.0 - r2 / 16.0, 0.0, 1.0);
+    float fade = f_cl * f_cl;
+    if (fade <= 0.0) return;
+
+    float lit = dir_shadow_vis(p, vec3(0.0, 1.0, 0.0));
+    vec3 wn = vec3(0.0, 1.0, 0.0);
+    vec3 n_view = vec3(dot(wn, u_view_right), dot(wn, u_view_up), -dot(wn, u_view_back));
+    if (n_view.z < 0.0) n_view = -n_view;
+
+    vec3 shaded = bg.rgb;
+    if (u_pbr != 0) {{
+        vec3 base_fl = vec3(0.11, 0.12, 0.13);
+        vec3 c = shade_surface(
+            p, wn, normalize(-ray),
+            base_fl, 0.75, 0.0, 1.0, vec3(0.0), 0.04, 0.0,
+            0, 0.0, 0.0, vec3(0.0), 0.0, 3.0, vec3(1.0), 0.35, 0.0, vec3(0.0),
+            lit
+        );
+        shaded = mix(bg.rgb, c, fade);
+    }} else {{
+        vec3 irrad = u_lights_ambient;
+        for (int i = 0; i < 3; i++) {{
+            float nl = max(dot(wn, u_lights_dir[i]), 0.0);
+            irrad += u_lights_color[i] * (u_lights_intensity[i] * nl * (i == 0 ? lit : 1.0));
+        }}
+        vec3 fl_srgb = vec3(106.0, 109.0, 114.0) / 255.0 * irrad * u_exposure;
+        shaded = mix(bg.rgb, fl_srgb, fade);
+    }}
+
+    out_rt0 = vec4(shaded, fade);
+    out_rt1 = vec4(n_view, 1.0 / d);
+    out_rt2 = vec4(0.75, 0.04, 0.0, 0.0);
+    out_rt3 = vec4(0.11, 0.12, 0.13, 0.0);
+}}
+"#
+    )
+}
+
+pub(crate) const MESH_VS: &str = r#"#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_norm;
+layout(location = 2) in vec2 a_uv0;
+layout(location = 3) in vec2 a_uv1;
+
+uniform vec3 u_view_eye;
+uniform vec3 u_view_right;
+uniform vec3 u_view_up;
+uniform vec3 u_view_back;
+uniform float u_view_focal;
+uniform vec2 u_view_size;
+uniform int u_view_ortho;
+uniform vec2 u_view_range;
+
+out vec3 v_world_pos;
+out vec3 v_world_norm;
+out vec3 v_view_norm;
+out vec2 v_uv0;
+out vec2 v_uv1;
+out float v_cam_z;
+
+void main() {
+    v_world_pos = a_pos;
+    v_world_norm = a_norm;
+    v_view_norm = vec3(dot(a_norm, u_view_right), dot(a_norm, u_view_up), -dot(a_norm, u_view_back));
+    v_uv0 = a_uv0;
+    v_uv1 = a_uv1;
+
+    vec3 d = a_pos - u_view_eye;
+    float cx = dot(d, u_view_right);
+    float cy = dot(d, u_view_up);
+    float cz = -dot(d, u_view_back);
+    v_cam_z = cz;
+
+    if (u_view_ortho != 0) {
+        float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
+        float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
+        float span = max(u_view_range.y * 2.0, 100.0);
+        float nz = (cz - 0.001) / span;
+        gl_Position = vec4(nx, ny, nz * 2.0 - 1.0, 1.0);
+    } else {
+        float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
+        float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
+        float far_d = max(u_view_range.y, 1.0);
+        float near_d = 0.001;
+        float clip_z = (cz * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
+        gl_Position = vec4(nx, ny, clip_z, cz);
+    }
+}
+"#;
+
+pub(crate) fn mesh_fs() -> String {
+    format!(
+        r#"#version 330 core
+in vec3 v_world_pos;
+in vec3 v_world_norm;
+in vec3 v_view_norm;
+in vec2 v_uv0;
+in vec2 v_uv1;
+in float v_cam_z;
+
+layout(location = 0) out vec4 out_rt0;
+layout(location = 1) out vec4 out_rt1;
+layout(location = 2) out vec4 out_rt2;
+layout(location = 3) out vec4 out_rt3;
+layout(location = 4) out vec4 out_rt4;
+layout(location = 5) out vec4 out_rt5;
+
+{GLSL_COMMON_NOISE}
+{GLSL_LIGHTING}
+
+uniform int u_flat_shading;
+uniform int u_is_emitter;
+uniform int u_is_blend;
+uniform float u_alpha_cut;
+uniform vec4 u_base_factor;
+uniform vec4 u_legacy_factor;
+uniform float u_metallic;
+uniform float u_rough;
+uniform vec3 u_emission;
+uniform float u_norm_scale;
+uniform float u_ao_tex_strength;
+uniform vec3 u_mask_rgb;
+uniform float u_mask_id;
+uniform float u_hero_mask;
+
+uniform int u_has_tex[5];
+uniform int u_tex_uv[5];
+uniform sampler2D u_tex[5];
+
+// Procedural override uniforms
+uniform int u_proc_shader; // -1 = none, 0..=11 = procedural
+uniform vec4 u_proc_color; // rgb + has_color(w > 0.5)
+uniform vec4 u_proc_sec_color; // rgb + has_sec(w > 0.5)
+uniform vec4 u_proc_emit; // rgb + has_emit(w > 0.5)
+uniform vec4 u_proc_params0; // (rough/has, metal/has, strength/has, scale)
+uniform vec4 u_proc_params1; // (sheen, wear, wetness, dado_height)
+uniform ivec4 u_proc_flags; // (has_rough, has_metal, has_strength, has_sheen)
+
+// Combined NPR uniforms (scene + override)
+uniform int u_npr_ramp; // 0=none, 1=cel, 2=ink
+uniform float u_npr_bands;
+uniform float u_npr_param1;
+uniform vec3 u_npr_tint;
+uniform vec4 u_npr_rim; // strength, power, backlit, unused
+uniform vec3 u_npr_rim_col;
+uniform float u_npr_sss_wrap;
+uniform vec3 u_npr_sss_col;
+
+vec2 sel_uv(int idx) {{
+    return idx == 1 ? v_uv1 : v_uv0;
+}}
+
+vec4 eval_proc(
+    int sh, vec3 q_in, vec3 world_p, vec3 wn, vec3 base_color,
+    float base_rough, float base_metal, float strength, float scale, float wear, float wetness,
+    float dado_height, bool has_sec, vec3 sec_color, out float out_rough, out float out_metal,
+    out int has_new_metal, out vec3 out_emit, out int has_new_emit, out vec3 out_wn
+) {{
+    out_rough = base_rough;
+    out_metal = base_metal;
+    has_new_metal = 0;
+    out_emit = vec3(0.0);
+    has_new_emit = 0;
+    out_wn = wn;
+    if (sh <= 0 || sh == 4 || sh == 5) {{
+        return vec4(base_color, 1.0);
+    }}
+    vec3 q = q_in * scale;
+    vec3 orig_n = wn;
+    bool is_horiz = abs(orig_n.y) > 0.72;
+    vec3 an = abs(wn);
+    vec3 axis = (an.x > an.y && an.x > an.z) ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 t_ax = normalize(axis - wn * dot(wn, axis));
+    vec3 b_ax = cross(wn, t_ax);
+    vec3 ax0 = (an.y >= an.x && an.y >= an.z) ? vec3(1.0, 0.0, 0.0) : (an.x > an.z ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0));
+    vec3 ax1 = (an.y >= an.x && an.y >= an.z) ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+    float u = dot(q, ax0);
+    float v = dot(q, ax1);
+    bool need_bump = strength > 0.0;
+    float eps = 0.001;
+    vec3 rgb = base_color;
+    vec3 dh_dq = vec3(0.0);
+
+    if (sh == 1) {{
+        // Wood
+        float row = floor(v / 0.18);
+        float up = u / 1.3 + 0.5 * mod(row, 2.0);
+        float joint = clamp(min(abs(up - round(up)) * 1.3, abs(v / 0.18 - round(v / 0.18)) * 0.18) / 0.004, 0.0, 1.0);
+        vec4 gg = ff_fbm_grad(vec3(up * 2.2, v * 45.0 + row * 13.0, q.y * 2.0));
+        float tone = (0.78 + gg.x * 0.42) * (0.58 + 0.42 * joint);
+        rgb = base_color * tone;
+        out_rough = clamp(base_rough + (1.0 - tone) * 0.28, 0.02, 1.0);
+        if (need_bump) {{
+            vec3 dh_g = ax0 * (gg.y * 2.2 / 1.3) + ax1 * (gg.z * 45.0) + vec3(0.0, 1.0, 0.0) * (gg.w * 2.0);
+            vec3 qt = q + t_ax * eps;
+            float rt = floor(dot(qt, ax1) / 0.18);
+            float upt = dot(qt, ax0) / 1.3 + 0.5 * mod(rt, 2.0);
+            float jt = clamp(min(abs(upt - round(upt)) * 1.3, abs(dot(qt, ax1) / 0.18 - round(dot(qt, ax1) / 0.18)) * 0.18) / 0.004, 0.0, 1.0);
+            vec3 qb = q + b_ax * eps;
+            float rb = floor(dot(qb, ax1) / 0.18);
+            float upb = dot(qb, ax0) / 1.3 + 0.5 * mod(rb, 2.0);
+            float jb = clamp(min(abs(upb - round(upb)) * 1.3, abs(dot(qb, ax1) / 0.18 - round(dot(qb, ax1) / 0.18)) * 0.18) / 0.004, 0.0, 1.0);
+            dh_dq = dh_g * 0.0025 + (t_ax * ((jt - joint) / eps) + b_ax * ((jb - joint) / eps)) * 0.003;
+        }}
+    }} else if (sh == 2) {{
+        // Plaster
+        vec4 fg = need_bump ? ff_noise_grad(q * 95.0) : vec4(0.0);
+        float tone = 0.94 + 0.12 * ff_fbm(q * 1.7);
+        rgb = base_color * tone;
+        out_rough = clamp(base_rough + (1.0 - tone) * 0.28, 0.02, 1.0);
+        dh_dq = fg.yzw * (95.0 * 0.0014);
+    }} else if (sh == 3) {{
+        // Fabric
+        float k = 6.28318530718 * 85.0;
+        float wv = sin(u * k), wfv = sin(v * k);
+        float tone = 0.95 + 0.05 * wv * wfv;
+        rgb = base_color * tone;
+        out_rough = clamp(base_rough + (1.0 - tone) * 0.28, 0.02, 1.0);
+        if (need_bump) {{
+            dh_dq = (ax0 * (k * cos(u * k) * (1.0 + wfv)) + ax1 * (k * cos(v * k) * (1.0 + wv))) * 0.0009;
+        }}
+    }} else if (sh == 6 || sh == 7) {{
+        // Concrete / WetConcrete
+        vec3 cw = q + ff_warp(q * 0.75) * 0.38;
+        float blotch = ff_fbm5(cw * 0.85 + vec3(1.3, 0.7, -2.1));
+        vec4 mg = need_bump ? ff_fbm_grad(q * 3.4 + vec3(-2.3, 1.1, 0.9)) : vec4(ff_fbm(q * 3.4 + vec3(-2.3, 1.1, 0.9)), 0.0, 0.0, 0.0);
+        vec4 sg = need_bump ? ff_noise_grad(q * 28.0) : vec4(ff_noise(q * 28.0), 0.0, 0.0, 0.0);
+        vec4 grg = need_bump ? ff_noise_grad(q * 64.0) : vec4(ff_noise(q * 64.0), 0.0, 0.0, 0.0);
+        vec4 crg = need_bump ? ff_ridged_fbm_grad(q * 1.75 + vec3(-0.9, 1.4, 2.2)) : vec4(ff_ridged_fbm(q * 1.75 + vec3(-0.9, 1.4, 2.2)), 0.0, 0.0, 0.0);
+        float crack = smoothstep(0.75, 0.94, crg.x);
+        float ju = abs(u / 1.8 - round(u / 1.8)) * 1.8;
+        float jv = abs(v / 2.2 - round(v / 2.2)) * 2.2;
+        float seam = clamp(min(ju, jv) / 0.006, 0.0, 1.0);
+        float mold_mask = smoothstep(0.42, 0.76, blotch);
+        float dry_tone = (0.78 + 0.22 * blotch + 0.14 * mg.x + 0.08 * sg.x + 0.04 * grg.x)
+            * (1.0 - wear * 0.44 * mold_mask) * (1.0 - wear * 0.42 * crack) * (0.64 + 0.36 * seam);
+        float y_w = q.y / scale;
+        if (sh == 6) {{
+            if (is_horiz) {{
+                float leak = smoothstep(0.50, 0.78, ff_fbm5(vec3(q.x * 1.1 + 1.9, q.y, q.z * 0.9 - 1.4)));
+                float pit = smoothstep(0.76, 0.90, ff_noise(q * 18.0) * 0.6 + ff_fbm(q * 4.5) * 0.4);
+                dry_tone *= (1.0 - wear * 0.34 * leak) * (1.0 - wear * 0.18 * pit);
+            }} else {{
+                vec3 sw = ff_warp(q * 0.8);
+                float runoff = ff_noise(vec3(u * 6.5 + sw.x * 1.5, q.y * 0.22, v * 0.35));
+                float bg = 1.0 - smoothstep(0.0, 0.45, max(y_w, 0.0));
+                dry_tone *= 1.0 - wear * (0.30 * smoothstep(0.46, 0.85, runoff) + 0.24 * bg);
+            }}
+        }}
+        rgb = vec3(
+            base_color.r * dry_tone * (1.0 - wear * 0.08 * mold_mask),
+            base_color.g * dry_tone * (1.0 - wear * 0.04 * mold_mask),
+            base_color.b * dry_tone * (1.0 - wear * 0.12 * mold_mask)
+        );
+        out_rough = clamp(base_rough + (0.60 - blotch) * 0.14 + 0.08 * crack, 0.10, 0.98);
+        float base_h = 0.0018 * sg.x + 0.0007 * grg.x + 0.0014 * mg.x - 0.0042 * crack + 0.0020 * seam;
+        if (need_bump) {{
+            vec3 qt = q + t_ax * eps;
+            float jut = abs(dot(qt, ax0) / 1.8 - round(dot(qt, ax0) / 1.8)) * 1.8;
+            float jvt = abs(dot(qt, ax1) / 2.2 - round(dot(qt, ax1) / 2.2)) * 2.2;
+            float st = clamp(min(jut, jvt) / 0.006, 0.0, 1.0);
+            vec3 qb = q + b_ax * eps;
+            float jub = abs(dot(qb, ax0) / 1.8 - round(dot(qb, ax0) / 1.8)) * 1.8;
+            float jvb = abs(dot(qb, ax1) / 2.2 - round(dot(qb, ax1) / 2.2)) * 2.2;
+            float sb = clamp(min(jub, jvb) / 0.006, 0.0, 1.0);
+            vec3 cg = crg.yzw * (smoothstep_deriv_ff(0.75, 0.94, crg.x) * 1.75);
+            dh_dq = sg.yzw * (0.0018 * 28.0) + grg.yzw * (0.0007 * 64.0) + mg.yzw * (0.0014 * 3.4)
+                - cg * 0.0042 + (t_ax * ((st - seam) / eps) + b_ax * ((sb - seam) / eps)) * 0.0020;
+        }}
+        if (sh == 7) {{
+            vec3 pw = q + ff_warp(q * 0.62) * 0.42;
+            vec3 pf_arg = vec3(pw.x * 0.50 + 2.4, pw.y * 0.28, pw.z * 0.58 - 1.3);
+            vec4 pfg = need_bump ? ff_fbm5_grad(pf_arg) : vec4(ff_fbm5(pf_arg), 0.0, 0.0, 0.0);
+            float th = 0.61 - wetness * 0.35;
+            float wet_core = smoothstep(th, th + 0.22, pfg.x);
+            float damp_film = smoothstep(th - 0.22, th + 0.12, pfg.x);
+            float wet_rim = damp_film * (1.0 - wet_core);
+            float gutter = smoothstep(0.86, 1.24, abs(world_p.x));
+            float trk = 1.0 - wear * 0.18 * (1.0 - smoothstep(0.0, 0.85, abs(world_p.x)));
+            float wd = (1.0 - 0.30 * wet_core - 0.16 * damp_film - 0.10 * wet_rim - 0.18 * gutter) * trk;
+            rgb = vec3(rgb.r * wd, rgb.g * wd * (1.0 - 0.04 * gutter), rgb.b * wd * (1.0 - 0.08 * gutter));
+            float dr = clamp(out_rough + (0.34 - out_rough) * damp_film + (0.5 - mg.x) * 0.10, 0.18, 0.94);
+            out_rough = dr + (0.045 - dr) * wet_core;
+            if (need_bump) {{
+                vec3 pfg_s = vec3(pfg.y * 0.50, pfg.z * 0.28, pfg.w * 0.58);
+                vec3 wcg = pfg_s * smoothstep_deriv_ff(th, th + 0.22, pfg.x);
+                vec3 dfg = pfg_s * smoothstep_deriv_ff(th - 0.22, th + 0.12, pfg.x);
+                vec3 wrg = dfg * (1.0 - wet_core) - wcg * damp_film;
+                float a = 1.0 - 0.84 * wet_core;
+                float bm = 1.0 - 0.32 * damp_film;
+                dh_dq = dh_dq * (a * bm) - wcg * (0.84 * base_h * bm) - dfg * (0.32 * base_h * a) - wrg * 0.0005;
+            }}
+        }}
+        out_rough = clamp(out_rough, 0.03, 1.0);
+    }} else if (sh == 8) {{
+        // WeatheredWall
+        float y_w = q.y / scale;
+        vec3 sw = ff_warp(q * 0.85);
+        vec3 st_arg = vec3(q.x * 1.15 + sw.x * 0.42, q.y * 0.34, q.z * 1.15 + sw.z * 0.42);
+        vec4 stg = need_bump ? ff_fbm5_grad(st_arg) : vec4(ff_fbm5(st_arg), 0.0, 0.0, 0.0);
+        float sb = ff_noise(vec3(u * 4.8 + sw.x * 1.2, q.y * 0.24, v * 0.25));
+        float sf = ff_noise(vec3(u * 14.0 + sw.x * 1.8, q.y * 0.40, v * 0.4));
+        vec4 fng = need_bump ? ff_noise_grad(q * 38.0) : vec4(0.0);
+        vec4 grg = need_bump ? ff_noise_grad(q * 92.0) : vec4(0.0);
+        vec4 crg = need_bump ? ff_ridged_fbm_grad(q * 2.2 + vec3(2.1, -0.7, 1.3)) : vec4(ff_ridged_fbm(q * 2.2 + vec3(2.1, -0.7, 1.3)), 0.0, 0.0, 0.0);
+        float crack = smoothstep(0.77, 0.95, crg.x);
+        vec3 pw = q + ff_warp(q * 0.95) * 0.28;
+        vec3 mp_arg = vec3(pw.x * 1.45 + 3.7, pw.y * 1.65, pw.z * 1.45 - 2.4);
+        vec4 mpg = need_bump ? ff_fbm5_grad(mp_arg) : vec4(ff_fbm5(mp_arg), 0.0, 0.0, 0.0);
+        vec4 frg = need_bump ? ff_ridged_fbm_grad(q * 3.6 + vec3(-1.2, 0.9, 2.1)) : vec4(ff_ridged_fbm(q * 3.6 + vec3(-1.2, 0.9, 2.1)), 0.0, 0.0, 0.0);
+        vec4 ctg = need_bump ? ff_noise_grad(q * 36.0) : vec4(ff_noise(q * 36.0), 0.0, 0.0, 0.0);
+        float flake = mpg.x + (frg.x - 0.5) * 0.30 + (ctg.x - 0.5) * 0.14;
+        bool is_dado = has_sec && y_w < dado_height + (mpg.x - 0.5) * 0.035;
+        float damp_z = (1.0 - smoothstep(0.0, 0.42, max(y_w, 0.0))) * 0.16
+            + (1.0 - smoothstep(0.0, 0.13, abs(y_w - dado_height))) * 0.13
+            + smoothstep(2.35, 2.75, y_w) * 0.12;
+        float cut = clamp(0.83 - wear * 0.13 - damp_z, 0.55, 0.90);
+        float peel = smoothstep(cut, cut + 0.022, flake);
+        float lip_lo = smoothstep(cut - 0.024, cut, flake);
+        float lip = lip_lo * (1.0 - peel);
+        float undercut = smoothstep(cut, cut + 0.032, flake) * (1.0 - smoothstep(cut + 0.032, cut + 0.068, flake));
+        vec3 paint_rgb = is_dado ? sec_color : base_color;
+        float r_damp = 1.0 - wear * 0.32 * (1.0 - smoothstep(0.0, 0.35, max(y_w, 0.0)));
+        float c_soot = 1.0 - wear * 0.24 * smoothstep(2.38, 2.76, y_w);
+        float stain_k = wear * smoothstep(0.46, 0.80, stg.x);
+        float drip = (1.0 - wear * (0.20 * smoothstep(0.46, 0.84, sb) + 0.14 * smoothstep(0.48, 0.86, sf))
+            * (0.65 + 0.35 * (1.0 - smoothstep(0.0, 1.4, max(y_w - 0.5, 0.0))))) * r_damp * c_soot;
+        float cr_dark = 1.0 - wear * 0.30 * crack;
+        vec3 exposed = is_dado ? vec3(0.18, 0.19, 0.17) : vec3(0.24, 0.23, 0.20);
+        float m_grit = 0.72 + 0.26 * ff_fbm(q * 8.5) + 0.14 * ff_noise(q * 52.0);
+        vec3 coated = paint_rgb * (0.86 + 0.16 * stg.x) * (1.0 - stain_k * (1.0 - vec3(0.82, 0.80, 0.64)) * 0.75) * drip * cr_dark
+            + 0.04 * lip * max(paint_rgb, vec3(0.15));
+        vec3 under = exposed * m_grit * cr_dark * r_damp * (1.0 - 0.34 * undercut);
+        rgb = clamp(mix(coated, under, peel), 0.0, 1.0);
+        float coat_r = is_dado ? clamp(base_rough * 0.66, 0.28, 0.88) : base_rough;
+        out_rough = clamp(coat_r + (0.94 - coat_r) * peel + 0.12 * (1.0 - drip) + 0.08 * crack, 0.05, 1.0);
+        if (need_bump) {{
+            vec3 stg_v = vec3(stg.y * 1.15, stg.z * 0.34, stg.w * 1.15);
+            vec3 mpg_v = vec3(mpg.y * 1.45, mpg.z * 1.65, mpg.w * 1.45);
+            vec3 cg = crg.yzw * (smoothstep_deriv_ff(0.77, 0.95, crg.x) * 2.2);
+            vec3 flk_g = mpg_v + frg.yzw * (0.30 * 3.6) + ctg.yzw * (0.14 * 36.0);
+            float cut_unc = 0.83 - wear * 0.13 - damp_z;
+            vec3 cut_g = vec3(0.0);
+            if (cut_unc >= 0.55 && cut_unc <= 0.90) {{
+                float dy = (y_w > 0.0 ? -smoothstep_deriv_ff(0.0, 0.42, y_w) * 0.16 : 0.0)
+                    + (abs(y_w - dado_height) > 1e-9 ? -smoothstep_deriv_ff(0.0, 0.13, abs(y_w - dado_height)) * 0.13 * sign(y_w - dado_height) : 0.0)
+                    + smoothstep_deriv_ff(2.35, 2.75, y_w) * 0.12;
+                cut_g = vec3(0.0, -dy / scale, 0.0);
+            }}
+            vec3 dpa = flk_g - cut_g;
+            vec3 pg = dpa * smoothstep_deriv_ff(cut, cut + 0.022, flake);
+            vec3 llg = dpa * smoothstep_deriv_ff(cut - 0.024, cut, flake);
+            vec3 lip_g = llg * (1.0 - peel) - pg * lip_lo;
+            dh_dq = fng.yzw * (0.0011 * 38.0) + grg.yzw * (0.0005 * 92.0) - pg * 0.0024 + lip_g * 0.0018 - cg * 0.0022 + stg_v * 0.0007;
+        }}
+    }} else if (sh == 9) {{
+        // BrushedMetal
+        bool vg = ax1.y > 0.5;
+        float bu = vg ? v : u, bv = vg ? u : v;
+        vec3 au = vg ? ax1 : ax0, av = vg ? ax0 : ax1;
+        vec4 bg = need_bump ? ff_noise_grad(vec3(bu * 145.0 + 0.137, bv * 5.5, q.z * 14.0)) : vec4(ff_noise(vec3(bu * 145.0 + 0.137, bv * 5.5, q.z * 14.0)), 0.0, 0.0, 0.0);
+        vec4 gg = need_bump ? ff_noise_grad(vec3(bu * 230.0 + 0.271, bv * 11.0, q.x * 6.0)) : vec4(ff_noise(vec3(bu * 230.0 + 0.271, bv * 11.0, q.x * 6.0)), 0.0, 0.0, 0.0);
+        vec4 scg = need_bump ? ff_ridged_grad(vec3((u + v * 0.65) * 18.0, (v - u * 0.65) * 2.5, q.z * 8.0)) : vec4(ff_ridged(vec3((u + v * 0.65) * 18.0, (v - u * 0.65) * 2.5, q.z * 8.0)), 0.0, 0.0, 0.0);
+        float sc = smoothstep(0.84, 0.97, scg.x);
+        float sm = ff_fbm5(q * 2.4 + vec3(-1.4, 0.8, 2.5));
+        float pat = 1.0 - wear * 0.38 * smoothstep(0.42, 0.78, sm);
+        float tone = (0.84 + 0.20 * bg.x + 0.06 * gg.x) * pat * (1.0 + 0.14 * sc);
+        float rust = wear * 0.30 * smoothstep(0.56, 0.86, sm);
+        rgb = base_color * tone;
+        rgb.r = min(rgb.r + rust * 0.08, 1.0);
+        rgb.g = max(rgb.g * (1.0 - rust * 0.24), 0.0);
+        rgb.b = max(rgb.b * (1.0 - rust * 0.38), 0.0);
+        out_rough = clamp(base_rough + (0.5 - bg.x) * 0.14 + wear * 0.24 * smoothstep(0.46, 0.82, sm) - 0.10 * sc, 0.14, 0.68);
+        if (need_bump) {{
+            vec3 bq = au * (bg.y * 145.0) + av * (bg.z * 5.5) + vec3(0.0, 0.0, bg.w * 14.0);
+            vec3 gq = au * (gg.y * 230.0) + av * (gg.z * 11.0) + vec3(gg.w * 6.0, 0.0, 0.0);
+            float sd = smoothstep_deriv_ff(0.84, 0.97, scg.x);
+            vec3 scq = ((ax0 + ax1 * 0.65) * (scg.y * 18.0) + (ax1 - ax0 * 0.65) * (scg.z * 2.5) + vec3(0.0, 0.0, scg.w * 8.0)) * sd;
+            dh_dq = bq * 0.0005 + gq * 0.00025 - scq * 0.0009;
+        }}
+    }} else if (sh == 10) {{
+        // PaintedMetal
+        float y_w = q.y / scale;
+        float dust = ff_fbm5(q * 2.3 + vec3(0.7, -1.5, 2.9));
+        vec4 eng = need_bump ? ff_noise_grad(q * 58.0) : vec4(ff_noise(q * 58.0), 0.0, 0.0, 0.0);
+        vec3 sw = ff_warp(q * 1.1);
+        float rain = ff_noise(vec3(u * 8.0 + sw.x * 1.4, q.y * 0.35, v * 0.3));
+        float hsm = (1.0 - smoothstep(0.0, 0.38, abs(y_w - 1.05))) * smoothstep(0.44, 0.78, ff_fbm(q * 4.2));
+        vec4 scg = need_bump ? ff_ridged_grad(vec3((u + v * 0.7) * 38.0, (v - u * 0.7) * 16.0, q.z * 12.0)) : vec4(ff_ridged(vec3((u + v * 0.7) * 38.0, (v - u * 0.7) * 16.0, q.z * 12.0)), 0.0, 0.0, 0.0);
+        float scuff = smoothstep(0.90, 0.985, scg.x);
+        vec4 cs0 = need_bump ? ff_fbm5_grad(q * 3.2 + vec3(-2.1, 1.4, 0.8)) : vec4(ff_fbm5(q * 3.2 + vec3(-2.1, 1.4, 0.8)), 0.0, 0.0, 0.0);
+        vec4 cs1 = need_bump ? ff_ridged_fbm_grad(q * 5.2 + vec3(1.3, -0.8, 2.2)) : vec4(ff_ridged_fbm(q * 5.2 + vec3(1.3, -0.8, 2.2)), 0.0, 0.0, 0.0);
+        float chip_sig = cs0.x * 0.74 + cs1.x * 0.26;
+        float edge_b = (1.0 - smoothstep(0.0, 0.22, max(y_w, 0.0))) * 0.08 + (1.0 - smoothstep(0.0, 0.30, abs(y_w - 1.0))) * 0.05;
+        float c_cut = clamp(0.83 - wear * 0.10 - edge_b, 0.62, 0.90);
+        float chip = smoothstep(c_cut, c_cut + 0.025, chip_sig);
+        float dk = wear * smoothstep(0.45, 0.78, dust);
+        float rk = wear * smoothstep(0.56, 0.85, rain) * 0.45;
+        float pt = (0.88 + 0.12 * eng.x) * (1.0 - dk * 0.26) * (1.0 - wear * 0.28 * hsm) * (1.0 - rk * 0.45) * (1.0 + 0.04 * scuff);
+        vec3 coated = clamp(base_color * pt + vec3(rk * 0.06, 0.0, 0.0), 0.0, 1.0);
+        vec3 under = vec3(0.09, 0.075, 0.068) * (0.8 + 0.35 * eng.x);
+        rgb = mix(coated, under, chip);
+        out_rough = clamp(base_rough + dk * 0.22 + wear * 0.18 * hsm + chip * 0.26 - scuff * 0.05, 0.14, 0.92);
+        out_metal = clamp(base_metal * (1.0 - dk * 0.45) + chip * 0.38, 0.0, 1.0);
+        has_new_metal = 1;
+        if (need_bump) {{
+            vec3 scq = ((ax0 + ax1 * 0.7) * (scg.y * 38.0) + (ax1 - ax0 * 0.7) * (scg.z * 16.0) + vec3(0.0, 0.0, scg.w * 12.0)) * smoothstep_deriv_ff(0.90, 0.985, scg.x);
+            float dy = (y_w > 0.0 ? -smoothstep_deriv_ff(0.0, 0.22, y_w) * 0.08 : 0.0)
+                + (abs(y_w - 1.0) > 1e-9 ? -smoothstep_deriv_ff(0.0, 0.30, abs(y_w - 1.0)) * 0.05 * sign(y_w - 1.0) : 0.0);
+            float cu = 0.83 - wear * 0.10 - edge_b;
+            vec3 cg = (cu >= 0.62 && cu <= 0.90) ? vec3(0.0, -dy / scale, 0.0) : vec3(0.0);
+            vec3 sig_g = cs0.yzw * (0.74 * 3.2) + cs1.yzw * (0.26 * 5.2);
+            vec3 chip_g = (sig_g - cg) * smoothstep_deriv_ff(c_cut, c_cut + 0.025, chip_sig);
+            dh_dq = eng.yzw * (0.0005 * 58.0) - chip_g * 0.0014 - scq * 0.00035;
+        }}
+    }} else if (sh == 11) {{
+        // BuildingFacade
+        if (is_horiz) {{
+            vec4 rt = need_bump ? ff_fbm_grad(q * 0.45 + vec3(1.1, 0.0, -2.3)) : vec4(ff_fbm(q * 0.45 + vec3(1.1, 0.0, -2.3)), 0.0, 0.0, 0.0);
+            rgb = base_color * (0.72 + 0.38 * rt.x);
+            out_rough = 0.92;
+            out_metal = 0.02;
+            has_new_metal = 1;
+            dh_dq = rt.yzw * (0.45 * 0.38 * 0.0015);
+        }} else {{
+            float uc = u / 3.2, vc = v / 2.85;
+            float lu = fract(uc), lv = fract(vc);
+            bool on_wall = lu < 0.16 || lu > 0.84 || lv < 0.24 || lv > 0.84;
+            float wu = (lu - 0.16) / 0.68, wv = (lv - 0.24) / 0.60;
+            bool is_frame = !on_wall && (wu < 0.05 || wu > 0.95 || wv < 0.06 || wv > 0.94 || abs(wu - 0.50) < 0.025 || abs(wv - 0.34) < 0.022);
+            if (on_wall) {{
+                vec4 w0 = need_bump ? ff_fbm_grad(q * 0.55 + vec3(2.3, 1.1, -1.7)) : vec4(ff_fbm(q * 0.55 + vec3(2.3, 1.1, -1.7)), 0.0, 0.0, 0.0);
+                vec4 w1 = need_bump ? ff_noise_grad(q * 4.5) : vec4(ff_noise(q * 4.5), 0.0, 0.0, 0.0);
+                float uc_dark = (lv > 0.76 && lv <= 0.84 && lu > 0.16 && lu < 0.84) ? 0.62 : 1.0;
+                rgb = base_color * ((0.78 + 0.28 * w0.x + 0.08 * w1.x) * uc_dark);
+                out_rough = 0.90;
+                out_metal = 0.04;
+                has_new_metal = 1;
+                dh_dq = (w0.yzw * (0.28 * 0.55) + w1.yzw * (0.08 * 4.5)) * 0.0012;
+            }} else if (is_frame) {{
+                rgb = vec3(0.012, 0.014, 0.018);
+                out_rough = 0.55;
+                out_metal = 0.35;
+                has_new_metal = 1;
+            }} else {{
+                int bx = int(floor(uc)), fy = int(floor(vc));
+                int face_id = abs(orig_n.x) > abs(orig_n.z) ? (orig_n.x > 0.0 ? 1 : 2) : (orig_n.z > 0.0 ? 3 : 4);
+                float h0 = ff_cell_hash(bx, fy, face_id);
+                float h1 = ff_cell_hash(bx + 17, fy * 3 - 5, face_id + 11);
+                float h2 = ff_cell_hash(bx - 29, fy * 7 + 13, face_id + 23);
+                if (h0 < clamp(wear, 0.02, 0.65)) {{
+                    vec3 tint = h1 < 0.52 ? vec3(1.00, 0.68, 0.30) : (h1 < 0.80 ? vec3(0.95, 0.86, 0.64) : vec3(0.42, 0.64, 0.98));
+                    float curt = 0.70 + 0.30 * (sin(wu * 9.0 + h2 * 6.28318530718) * 0.5 + 0.5);
+                    float pow_w = (0.55 + 0.85 * h2) * curt * (0.58 + 0.52 * wv);
+                    rgb = tint * (0.24 * curt);
+                    out_rough = 0.18;
+                    out_metal = 0.0;
+                    has_new_metal = 1;
+                    out_emit = tint * pow_w;
+                    has_new_emit = 1;
+                }} else {{
+                    rgb = vec3(0.015, 0.026, 0.045);
+                    out_rough = 0.14;
+                    out_metal = 0.10;
+                    has_new_metal = 1;
+                }}
+            }}
+        }}
+    }}
+
+    if (need_bump) {{
+        float dt = clamp(dot(dh_dq, t_ax) * strength, -0.85, 0.85);
+        float db = clamp(dot(dh_dq, b_ax) * strength, -0.85, 0.85);
+        out_wn = normalize(wn - (t_ax * dt + b_ax * db));
+    }}
+    return vec4(rgb, 1.0);
+}}
+
+void main() {{
+    vec3 wn = v_world_norm;
+    if (u_flat_shading != 0) {{
+        wn = normalize(cross(dFdx(v_world_pos), dFdy(v_world_pos)));
+    }} else {{
+        wn = normalize(wn);
+    }}
+    vec3 vn = vec3(dot(wn, u_view_right), dot(wn, u_view_up), -dot(wn, u_view_back));
+    if (vn.z < 0.0) vn = -vn;
+    wn = u_view_right * vn.x + u_view_up * vn.y - u_view_back * vn.z;
+
+    vec4 base = u_base_factor;
+    if (u_has_tex[0] != 0) {{
+        vec4 s = texture(u_tex[0], sel_uv(u_tex_uv[0]));
+        base *= vec4(pow(s.rgb, vec3(2.2)), s.a);
+    }}
+    if (u_alpha_cut > 0.0 && base.a < u_alpha_cut) discard;
+    float blend_a = clamp(base.a, 0.0, 1.0);
+    if (u_is_blend != 0 && blend_a <= 0.0) discard;
+
+    float rough = u_rough;
+    float metal = u_metallic;
+    if (u_has_tex[2] != 0) {{
+        vec4 mr = texture(u_tex[2], sel_uv(u_tex_uv[2]));
+        rough *= mr.g;
+        metal *= mr.b;
+    }}
+    float ao = 1.0;
+    if (u_has_tex[3] != 0) {{
+        ao = 1.0 + u_ao_tex_strength * (texture(u_tex[3], sel_uv(u_tex_uv[3])).r - 1.0);
+    }}
+    vec3 emit = u_emission;
+    if (u_has_tex[4] != 0) {{
+        vec3 es = pow(texture(u_tex[4], sel_uv(u_tex_uv[4])).rgb, vec3(2.2));
+        emit *= es;
+    }}
+    if (u_has_tex[1] != 0) {{
+        vec2 nuv = sel_uv(u_tex_uv[1]);
+        vec3 mapn = texture(u_tex[1], nuv).xyz * 2.0 - 1.0;
+        mapn.xy *= u_norm_scale;
+        vec3 dp1 = dFdx(v_world_pos);
+        vec3 dp2 = dFdy(v_world_pos);
+        vec2 duv1 = dFdx(nuv);
+        vec2 duv2 = dFdy(nuv);
+        vec3 dp2p = cross(wn, dp2);
+        vec3 dp1p = cross(dp1, wn);
+        vec3 T = dp2p * duv1.x + dp1p * duv2.x;
+        vec3 B = dp2p * duv1.y + dp1p * duv2.y;
+        float invm = inversesqrt(max(dot(T, T), dot(B, B)));
+        if (dot(T, T) + dot(B, B) > 1e-12) {{
+            wn = normalize(T * (invm * mapn.x) + B * (invm * mapn.y) + wn * mapn.z);
+        }}
+    }}
+
+    vec3 eye = u_view_ortho != 0 ? u_view_back : normalize(u_view_eye - v_world_pos);
+    if (dot(wn, eye) < 0.0) wn = -wn;
+
+    vec3 surf_base = base.rgb;
+    float diel = 0.04;
+    float sheen = 0.0;
+    if (u_proc_shader >= 0) {{
+        if (u_proc_color.w > 0.5) surf_base = u_proc_color.rgb;
+        if (u_proc_emit.w > 0.5) emit = u_proc_emit.rgb;
+        float r_def = rough, m_def = metal, b_def = 0.0, s_def = 0.0;
+        if (u_proc_shader == 4) {{ diel = 0.08; r_def = 0.06; m_def = 0.0; }}
+        else if (u_proc_shader == 5) {{ r_def = 0.025; m_def = 1.0; }}
+        else if (u_proc_shader == 1) {{ r_def = 0.45; b_def = 0.18; }}
+        else if (u_proc_shader == 2) {{ r_def = 0.88; b_def = 0.12; }}
+        else if (u_proc_shader == 3) {{ r_def = 0.90; b_def = 0.28; s_def = 0.35; }}
+        else if (u_proc_shader == 6) {{ r_def = 0.84; b_def = 0.22; }}
+        else if (u_proc_shader == 7) {{ r_def = 0.76; b_def = 0.18; }}
+        else if (u_proc_shader == 8) {{ r_def = 0.82; b_def = 0.24; }}
+        else if (u_proc_shader == 9) {{ r_def = 0.28; m_def = 0.92; b_def = 0.08; }}
+        else if (u_proc_shader == 10) {{ r_def = 0.42; m_def = 0.38; b_def = 0.30; s_def = 0.02; }}
+        else if (u_proc_shader == 11) {{ r_def = 0.88; m_def = 0.04; b_def = 0.30; }}
+        rough = u_proc_flags.x != 0 ? u_proc_params0.x : r_def;
+        metal = u_proc_flags.y != 0 ? u_proc_params0.y : m_def;
+        sheen = u_proc_flags.w != 0 ? u_proc_params1.x : s_def;
+        float strength = u_proc_flags.z != 0 ? u_proc_params0.z : b_def;
+        float scale = u_proc_params0.w;
+        float wear = u_proc_params1.y;
+        float wetness = u_proc_params1.z;
+        float dado = u_proc_params1.w;
+        float out_r, out_m; int hm, he; vec3 out_em, out_wn;
+        surf_base = eval_proc(
+            u_proc_shader, v_world_pos, v_world_pos, wn, surf_base, rough, metal,
+            strength, scale, wear, wetness, dado, u_proc_sec_color.w > 0.5, u_proc_sec_color.rgb,
+            out_r, out_m, hm, out_em, he, out_wn
+        ).rgb;
+        rough = out_r;
+        if (hm != 0) metal = out_m;
+        if (u_proc_emit.w < 0.5 && he != 0) emit = out_em;
+        wn = out_wn;
+    }}
+    vec3 final_vn = vec3(dot(wn, u_view_right), dot(wn, u_view_up), -dot(wn, u_view_back));
+    if (final_vn.z < 0.0) final_vn = -final_vn;
+
+    float vis = dir_shadow_vis(v_world_pos, wn);
+    vec3 rgb = vec3(0.0);
+    if (u_pbr != 0) {{
+        rgb = shade_surface(
+            v_world_pos, wn, eye, surf_base, rough, metal, ao, emit, diel, sheen,
+            u_npr_ramp, u_npr_bands, u_npr_param1, u_npr_tint,
+            u_npr_rim.x, u_npr_rim.y, u_npr_rim_col, u_npr_rim.z,
+            u_npr_sss_wrap, u_npr_sss_col, vis
+        );
+    }} else {{
+        vec3 irrad = u_lights_ambient;
+        for (int i = 0; i < 3; i++) {{
+            float nl = max(dot(wn, u_lights_dir[i]), 0.0);
+            if (u_shading_toon != 0) nl = round(nl * 4.0) / 4.0;
+            irrad += u_lights_color[i] * (u_lights_intensity[i] * nl * (i == 0 ? vis : 1.0));
+        }}
+        vec3 leg = u_legacy_factor.rgb;
+        if (u_has_tex[0] != 0) leg *= texture(u_tex[0], sel_uv(u_tex_uv[0])).rgb;
+        vec3 lit_rgb = leg * irrad * u_exposure + emit;
+        if (u_proc_shader >= 0) lit_rgb = surf_base * irrad * u_exposure + emit;
+        rgb = clamp(lit_rgb, 0.0, 1.0);
+    }}
+
+    if (u_is_blend != 0) {{
+        out_rt0 = vec4(rgb, blend_a);
+        return;
+    }}
+
+    float inv_z = 1.0 / max(v_cam_z, 0.001);
+    float avg_b = (surf_base.r + surf_base.g + surf_base.b) / 3.0;
+    float f0_avg = diel + (avg_b - diel) * metal;
+
+    out_rt0 = vec4(rgb, 1.0);
+    out_rt1 = vec4(final_vn, u_is_emitter != 0 ? -inv_z : inv_z);
+    out_rt2 = vec4(clamp(rough, 0.0, 1.0), clamp(f0_avg, 0.0, 1.0), u_hero_mask, 0.0);
+    out_rt3 = vec4(clamp(surf_base, 0.0, 1.0), 0.0);
+    out_rt4 = vec4(u_mask_rgb, u_mask_id);
+    out_rt5 = vec4(u_is_emitter != 0 ? emit : vec3(0.0), 1.0);
+}}
+"#
+    )
+}
+
+pub(crate) const GHOST_VS: &str = r#"#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_norm;
+
+uniform vec3 u_view_eye;
+uniform vec3 u_view_right;
+uniform vec3 u_view_up;
+uniform vec3 u_view_back;
+uniform float u_view_focal;
+uniform vec2 u_view_size;
+uniform int u_view_ortho;
+
+out vec3 v_view_norm;
+out float v_cam_z;
+
+void main() {
+    v_view_norm = vec3(dot(a_norm, u_view_right), dot(a_norm, u_view_up), -dot(a_norm, u_view_back));
+    vec3 d = a_pos - u_view_eye;
+    float cx = dot(d, u_view_right);
+    float cy = dot(d, u_view_up);
+    float cz = -dot(d, u_view_back);
+    v_cam_z = cz;
+    float w = u_view_ortho != 0 ? 1.0 : cz;
+    gl_Position = vec4((cx * u_view_focal) / (u_view_size.x * 0.5), (cy * u_view_focal) / (u_view_size.y * 0.5), 0.0, w);
+}
+"#;
+
+pub(crate) const GHOST_FS: &str = r#"#version 330 core
+in vec3 v_view_norm;
+in float v_cam_z;
+
+layout(location = 0) out vec4 out_rt0;
+
+uniform sampler2D u_scene_rt1;
+uniform sampler2D u_scene_rt2;
+uniform int u_cover_pass;
+uniform vec3 u_tint;
+uniform float u_alpha;
+uniform float u_rim_boost;
+uniform int u_add;
+
+void main() {
+    if (v_cam_z < 0.001) discard;
+    float inv_z = 1.0 / v_cam_z;
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    float scene_z = abs(texelFetch(u_scene_rt1, px, 0).w);
+    if (inv_z <= scene_z) discard;
+    float r_dot = 1.0 - clamp(abs(normalize(v_view_norm).z), 0.0, 1.0);
+    float rim = r_dot * r_dot;
+    float a = clamp(u_alpha * (0.65 + u_rim_boost * rim), 0.0, 1.0);
+    if (u_cover_pass != 0) {
+        float hero = texelFetch(u_scene_rt2, px, 0).b;
+        if (hero < 0.5) discard;
+        out_rt0 = vec4(0.0, 0.0, 0.0, a * 0.35);
+        return;
+    }
+    float keep = u_add != 0 ? 1.0 : (1.0 - a);
+    out_rt0 = vec4(u_tint * a, 1.0 - keep);
+}
+"#;
+
+pub(crate) const VFX_VS: &str = r#"#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec2 a_uv;
+
+uniform vec3 u_view_eye;
+uniform vec3 u_view_right;
+uniform vec3 u_view_up;
+uniform vec3 u_view_back;
+uniform float u_view_focal;
+uniform vec2 u_view_size;
+uniform int u_view_ortho;
+
+out vec2 v_uv;
+out float v_cam_z;
+
+void main() {
+    v_uv = a_uv;
+    vec3 d = a_pos - u_view_eye;
+    float cx = dot(d, u_view_right);
+    float cy = dot(d, u_view_up);
+    float cz = -dot(d, u_view_back);
+    v_cam_z = cz;
+    float w = u_view_ortho != 0 ? 1.0 : cz;
+    gl_Position = vec4((cx * u_view_focal) / (u_view_size.x * 0.5), (cy * u_view_focal) / (u_view_size.y * 0.5), 0.0, w);
+}
+"#;
+
+pub(crate) fn vfx_fs() -> String {
+    format!(
+        r#"#version 330 core
+in vec2 v_uv;
+in float v_cam_z;
+
+layout(location = 0) out vec4 out_rt0;
+
+{GLSL_COMMON_NOISE}
+
+uniform sampler2D u_scene_rt1;
+uniform sampler2D u_scene_rt2;
+uniform int u_cover_pass;
+
+uniform int u_kind; // 0=Ribbon,1=Ring,2=Disc,3=Smoke,4=InkPuff,5=Streak,6=Beam,7=Decal
+uniform float u_streak_r;
+uniform float u_erosion;
+uniform float u_ink_edge;
+uniform vec3 u_color0;
+uniform vec3 u_color1;
+uniform vec2 u_alpha;
+uniform vec2 u_longitudinal;
+uniform int u_add;
+uniform float u_noise;
+uniform vec4 u_edge_color; // rgb + has(w > 0.5)
+uniform float u_age;
+uniform uint u_seed;
+uniform float u_soft_depth;
+uniform int u_has_tex;
+uniform sampler2D u_tex;
+
+void main() {{
+    if (v_cam_z < 0.001) discard;
+    float iz = 1.0 / v_cam_z;
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    float opaque = abs(texelFetch(u_scene_rt1, px, 0).w);
+    if (iz < opaque || (abs(iz - opaque) < 1e-6 && u_kind != 7)) discard;
+
+    float local_u = v_uv.x;
+    float v = v_uv.y;
+    float opacity = mix(u_alpha.x, u_alpha.y, local_u);
+    float u = mix(u_longitudinal.x, u_longitudinal.y, local_u);
+    float x = 2.0 * u - 1.0;
+    float y = 2.0 * v - 1.0;
+    float radius = length(vec2(x, y));
+    vec3 core = mix(u_color0, u_color1, v);
+    float mask = 1.0;
+    if (u_has_tex != 0) {{
+        vec4 s = texture(u_tex, vec2(u, 1.0 - v));
+        core *= pow(s.rgb, vec3(2.2));
+        mask = s.a;
+    }}
+    float seed = float(u_seed % 65521u) + (u_kind == 4 ? 0.71 : 0.37);
+
+    vec3 out_col = vec3(0.0);
+    float out_alpha = 0.0;
+    float out_keep = 1.0;
+
+    if (u_kind == 3) {{
+        float radial = pow(clamp(1.0 - radius, 0.0, 1.0), 1.35);
+        float n = ff_fbm(vec3(x * 2.4 + u_age * 0.45, y * 2.4, seed));
+        float erode = u_age * (0.25 + 0.75 * u_erosion);
+        float d = radial * (0.55 + 0.75 * u_noise * n) - erode * (1.15 - 0.55 * n);
+        float s = clamp(d / 0.28, 0.0, 1.0);
+        float cov = s * s * (3.0 - 2.0 * s);
+        out_alpha = cov * mask * opacity;
+        out_col = core * (0.82 + 0.28 * clamp(1.0 - radius, 0.0, 1.0));
+        out_keep = u_add != 0 ? 1.0 : 1.0 - out_alpha;
+    }} else if (u_kind == 4) {{
+        float radial = pow(clamp(1.0 - radius, 0.0, 1.0), 0.95);
+        float n1 = ff_fbm(vec3(x * 3.1, y * 3.1 + u_age * 0.35, seed));
+        float n2 = ff_fbm(vec3(x * 7.5 + 1.3, y * 7.5, seed + 11.0));
+        float wisp = 0.65 * n1 + 0.35 * n2;
+        float droplets = clamp((n2 - 0.68) * 3.0, 0.0, 1.0) * max(1.0 - radius * 0.92, 0.0);
+        float erode = u_age * (0.28 + 0.72 * u_erosion);
+        float d = max(radial * (0.48 + 0.90 * u_noise * wisp) - erode * (1.08 - 0.48 * wisp), droplets * 0.32);
+        float s = clamp(d / 0.14, 0.0, 1.0);
+        float cov = s * s * (3.0 - 2.0 * s);
+        float edge_b = (1.0 - clamp(abs(d - 0.04) / 0.14, 0.0, 1.0)) * u_ink_edge;
+        out_col = core * (1.0 - 0.55 * edge_b);
+        out_alpha = cov * mask * opacity;
+        out_keep = u_add != 0 ? 1.0 : 1.0 - out_alpha;
+    }} else {{
+        float field = 0.0;
+        if (u_kind == 0 || u_kind == 6) field = 1.0 - abs(y);
+        else if (u_kind == 2) field = 1.0 - radius;
+        else if (u_kind == 1) field = 1.0 - abs(radius - 0.87) / 0.13;
+        else if (u_kind == 5) field = 1.0 - length(vec2(x, max((abs(y) - 1.0 + u_streak_r) / max(u_streak_r, 1e-9), 0.0)));
+        else if (u_kind == 7) field = u_has_tex != 0 ? 1.0 - max(abs(x), abs(y)) : 1.0 - radius;
+
+        float cov = (u_kind == 0 || (u_kind == 7 && u_has_tex != 0)) ? 1.0 : (u_kind == 7 ? clamp(field * 16.0, 0.0, 1.0) : max(field, 0.0));
+        if (u_noise > 0.0) {{
+            float n = ff_fbm(vec3(u * 7.0, v * 7.0, seed));
+            if (u_kind == 0) {{
+                float fib = ff_fbm(vec3(u * 1.8, v * 25.0 + 0.8 * n, seed));
+                field = min(field + u_noise * (n - 0.6) * 0.38, 1.0 - u_noise * (1.75 - 1.8 * fib + (1.0 - u) * 0.45));
+            }} else {{
+                field += u_noise * ((n - 0.55) * 0.85 - u_age * 0.38);
+                if (u_kind == 7 && u_has_tex == 0) {{
+                    vec3 dir = vec3(x, y, 0.0) / max(radius, 0.001);
+                    field = 1.0 - radius - u_noise * (0.42 - 0.65 * (ff_fbm(dir * 3.0 + vec3(0.0, 0.0, seed)) - 0.5) + u_age * 0.18);
+                    float drops = (ff_fbm(vec3(x * 13.0, y * 13.0, seed)) - 0.67) * 2.0;
+                    field = max(field, min(drops, min(1.0 - radius, radius - (1.0 - u_noise * 0.46))));
+                }}
+            }}
+            cov = (u_kind == 0 || u_kind == 7) ? clamp(field * 18.0, 0.0, 1.0) : clamp(field, 0.0, 1.0);
+        }}
+        float rim = 0.0;
+        if (u_edge_color.w > 0.5) {{
+            float boundary = min(field, mask);
+            if (u_has_tex != 0 && mask > 0.0) {{
+                boundary = min(boundary, 0.06 + texture(u_tex, vec2(u - 0.025, 1.0 - v)).a);
+                boundary = min(boundary, 0.06 + texture(u_tex, vec2(u + 0.025, 1.0 - v)).a);
+                boundary = min(boundary, 0.06 + texture(u_tex, vec2(u, 1.0 - v - 0.025)).a);
+                boundary = min(boundary, 0.06 + texture(u_tex, vec2(u, 1.0 - v + 0.025)).a);
+            }}
+            float width = u_kind == 6 ? 0.48 : 0.15;
+            rim = clamp(boundary * 24.0, 0.0, 1.0) * clamp((width - boundary) * 20.0 + 1.0, 0.0, 1.0) * opacity;
+            cov *= clamp((boundary - width) * 20.0, 0.0, 1.0);
+        }}
+        float a0 = cov * mask * opacity;
+        float k0 = u_add != 0 ? 1.0 : 1.0 - a0;
+        if (rim > 0.0) {{
+            out_col = core * a0 + u_edge_color.rgb * (rim * k0);
+            out_alpha = 1.0;
+            out_keep = (1.0 - rim) * k0;
+        }} else {{
+            out_col = core * a0;
+            out_alpha = 1.0;
+            out_keep = k0;
+        }}
+    }}
+
+    float fade = 1.0;
+    if (u_soft_depth > 0.0 && opaque > 0.0) {{
+        float scene_d = 1.0 / opaque;
+        float frag_d = v_cam_z;
+        float t = clamp(max(scene_d - frag_d, 0.0) / u_soft_depth, 0.0, 1.0);
+        fade = t * t * (3.0 - 2.0 * t);
+        if (u_add == 0) out_keep = 1.0 - (1.0 - out_keep) * fade;
+        if (u_kind == 3 || u_kind == 4) {{
+            out_alpha *= fade;
+            if (out_alpha <= 1e-6) discard;
+        }} else {{
+            out_col *= fade;
+            if ((u_add != 0 ? fade : 1.0 - out_keep) <= 1e-6) discard;
+        }}
+    }}
+
+    if (u_cover_pass != 0) {{
+        float hero = texelFetch(u_scene_rt2, px, 0).b;
+        if (hero < 0.5) discard;
+        float a_eff = (u_kind == 3 || u_kind == 4) ? out_alpha : fade;
+        vec3 c_eff = (u_kind == 3 || u_kind == 4) ? out_col : (out_col / max(a_eff, 1e-4));
+        float lum_cov = u_add != 0 ? clamp(dot(c_eff, vec3(0.2126, 0.7152, 0.0722)) * a_eff, 0.0, 1.0) : clamp(1.0 - out_keep, 0.0, 1.0);
+        out_rt0 = vec4(0.0, 0.0, 0.0, lum_cov);
+        return;
+    }}
+
+    vec3 premul = (u_kind == 3 || u_kind == 4) ? (out_col * out_alpha) : out_col;
+    out_rt0 = vec4(premul, 1.0 - out_keep);
+}}
+"#
+    )
+}
+
+pub(crate) const RESOLVE_FS: &str = r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_rt0;
+layout(location = 1) out vec4 out_rt1;
+layout(location = 2) out vec4 out_rt2;
+layout(location = 3) out vec4 out_rt3;
+layout(location = 4) out vec4 out_rt4;
+layout(location = 5) out vec4 out_rt5;
+
+uniform sampler2D u_rt0;
+uniform sampler2D u_rt1;
+uniform sampler2D u_rt2;
+uniform sampler2D u_rt3;
+uniform sampler2D u_rt4;
+uniform sampler2D u_rt5;
+
+void main() {
+    ivec2 dst = ivec2(gl_FragCoord.xy);
+    ivec2 b = dst * 2;
+    vec4 s00 = texelFetch(u_rt1, b + ivec2(0, 0), 0);
+    vec4 s10 = texelFetch(u_rt1, b + ivec2(1, 0), 0);
+    vec4 s01 = texelFetch(u_rt1, b + ivec2(0, 1), 0);
+    vec4 s11 = texelFetch(u_rt1, b + ivec2(1, 1), 0);
+    ivec2 near_p = b;
+    float best = abs(s00.w);
+    if (abs(s10.w) > best) { best = abs(s10.w); near_p = b + ivec2(1, 0); }
+    if (abs(s01.w) > best) { best = abs(s01.w); near_p = b + ivec2(0, 1); }
+    if (abs(s11.w) > best) { near_p = b + ivec2(1, 1); }
+
+    out_rt0 = 0.25 * (texelFetch(u_rt0, b, 0) + texelFetch(u_rt0, b + ivec2(1, 0), 0)
+        + texelFetch(u_rt0, b + ivec2(0, 1), 0) + texelFetch(u_rt0, b + ivec2(1, 1), 0));
+    out_rt1 = texelFetch(u_rt1, near_p, 0);
+    out_rt2 = texelFetch(u_rt2, near_p, 0);
+    vec4 r3_near = texelFetch(u_rt3, near_p, 0);
+    float cov = 0.25 * (texelFetch(u_rt3, b, 0).a + texelFetch(u_rt3, b + ivec2(1, 0), 0).a
+        + texelFetch(u_rt3, b + ivec2(0, 1), 0).a + texelFetch(u_rt3, b + ivec2(1, 1), 0).a);
+    out_rt3 = vec4(r3_near.rgb, cov);
+    out_rt4 = texelFetch(u_rt4, near_p, 0);
+    out_rt5 = texelFetch(u_rt5, near_p, 0);
+}
+"#;
+
+pub(crate) const SSGI_FS: &str = r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_hdr;
+
+uniform sampler2D u_hdr;
+uniform sampler2D u_rt1;
+uniform sampler2D u_rt3;
+uniform float u_strength;
+uniform float u_focal;
+uniform vec2 u_size;
+
+void main() {
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    vec4 c0 = texelFetch(u_hdr, px, 0);
+    out_hdr = c0;
+    float iz = abs(texelFetch(u_rt1, px, 0).w);
+    if (iz <= 0.0 || u_strength <= 0.0) return;
+
+    float depth = 1.0 / iz;
+    float ff_x = gl_FragCoord.x;
+    float ff_y = u_size.y - gl_FragCoord.y;
+    vec2 cen = u_size * 0.5;
+    vec3 p_cam = vec3((ff_x - cen.x) * depth / u_focal, (cen.y - ff_y) * depth / u_focal, depth);
+    vec3 nr = texelFetch(u_rt1, px, 0).xyz;
+    vec3 n_cam = vec3(nr.x, nr.y, -nr.z);
+    if (length(n_cam) < 0.5) return;
+    n_cam = normalize(n_cam);
+
+    uint hs = (uint(px.x) * 0x9e3779b1u) ^ (uint(px.y) * 0x85ebca77u);
+    hs ^= hs >> 16u; hs *= 0x7feb352du; hs ^= hs >> 15u;
+    float rot = (float(hs) / 4294967295.0) * 6.28318530718;
+
+    float md = min(u_size.x, u_size.y);
+    float r0 = clamp(md * 0.020, 2.0, 16.0);
+    float r1 = clamp(md * 0.065, 4.0, 48.0);
+    float r2 = clamp(md * 0.180, 6.0, 130.0);
+    float radii[12] = float[](r0,r0,r0,r0, r1,r1,r1,r1, r2,r2,r2,r2);
+    float mips[12] = float[](2.0,2.0,2.0,2.0, 3.0,3.0,3.0,3.0, 3.0,3.0,3.0,3.0);
+    float angs[12] = float[](0.0,1.5707963,3.1415926,4.7123889, 0.392699,1.963495,3.534291,5.105088, 0.785398,2.356194,3.92699,5.497787);
+
+    vec3 sum = vec3(0.0);
+    int hits = 0;
+    for (int t = 0; t < 12; t++) {
+        float ang = rot + angs[t];
+        vec2 off = vec2(radii[t] * cos(ang), -radii[t] * sin(ang));
+        ivec2 qx = ivec2(round(gl_FragCoord.xy + off));
+        if (qx.x < 0 || qx.y < 0 || qx.x >= int(u_size.x) || qx.y >= int(u_size.y)) continue;
+        float jz = abs(texelFetch(u_rt1, qx, 0).w);
+        if (jz <= 0.0) continue;
+        float dj = 1.0 / jz;
+        float qff_y = u_size.y - (float(qx.y) + 0.5);
+        vec3 pj = vec3(((float(qx.x) + 0.5) - cen.x) * dj / u_focal, (cen.y - qff_y) * dj / u_focal, dj);
+        vec3 diff = pj - p_cam;
+        float d2 = dot(diff, diff);
+        if (d2 < 0.01 || d2 > 30.0) continue;
+        vec3 dir = diff / sqrt(d2);
+        float facing = max(dot(n_cam, dir), 0.0);
+        if (facing <= 0.0) continue;
+        vec3 njr = texelFetch(u_rt1, qx, 0).xyz;
+        vec3 nj = vec3(njr.x, njr.y, -njr.z);
+        float back = length(nj) > 0.5 ? 0.35 + 0.65 * max(dot(normalize(nj), -dir), 0.0) : 0.5;
+        float w = facing * back / (1.0 + d2 * 0.35);
+        vec2 tuv = (vec2(qx) + 0.5) / u_size;
+        sum += min(textureLod(u_hdr, tuv, mips[t]).rgb, vec3(2.2)) * w;
+        hits++;
+    }
+    if (hits > 0) {
+        vec3 alb = texelFetch(u_rt3, px, 0).rgb;
+        float sc = u_strength * 0.42 / float(max(hits, 3));
+        out_hdr.rgb += min(sum * sc * alb, vec3(2.5));
+    }
+}
+"#;
+
+pub(crate) const SSR_FS: &str = r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_hdr;
+
+uniform sampler2D u_hdr;
+uniform sampler2D u_rt1;
+uniform sampler2D u_rt2;
+uniform float u_strength;
+uniform float u_focal;
+uniform vec2 u_size;
+
+void main() {
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    vec4 c0 = texelFetch(u_hdr, px, 0);
+    out_hdr = c0;
+    float iz = abs(texelFetch(u_rt1, px, 0).w);
+    if (iz <= 0.0 || u_strength <= 0.0) return;
+
+    vec2 surf = texelFetch(u_rt2, px, 0).rg;
+    float rough = surf.x;
+    if (rough >= 0.55) return;
+    float f0 = surf.y;
+
+    float depth = 1.0 / iz;
+    vec2 cen = u_size * 0.5;
+    float ff_x = gl_FragCoord.x;
+    float ff_y = u_size.y - gl_FragCoord.y;
+    vec3 p_cam = vec3((ff_x - cen.x) * depth / u_focal, (cen.y - ff_y) * depth / u_focal, depth);
+    vec3 nr = texelFetch(u_rt1, px, 0).xyz;
+    vec3 n_cam = vec3(nr.x, nr.y, -nr.z);
+    if (length(n_cam) < 0.5) return;
+    n_cam = normalize(n_cam);
+    vec3 v_in = normalize(p_cam);
+    float ndotv = clamp(-dot(v_in, n_cam), 0.01, 1.0);
+    vec3 r_cam = normalize(reflect(v_in, n_cam));
+    if (r_cam.z <= 0.04) return;
+
+    float ign = fract(52.9829189 * fract(0.06711056 * float(px.x) + 0.00583715 * ff_y));
+    vec3 ray_o = p_cam + n_cam * clamp(depth * 0.015, 0.02, 0.08);
+    float step_t = clamp(depth * 0.025, 0.04, 0.18);
+    float prev_t = step_t * (0.4 + 0.4 * ign);
+    float t = prev_t + step_t * (0.6 + 0.4 * ign);
+
+    bool hit = false;
+    vec3 best = vec3(0.0);
+    for (int s = 0; s < 48; s++) {
+        vec3 q = ray_o + r_cam * t;
+        if (q.z <= 0.001 || t > 16.0) break;
+        float gx = cen.x + q.x * u_focal / q.z;
+        float gy = u_size.y - (cen.y - q.y * u_focal / q.z);
+        if (gx < 0.0 || gy < 0.0 || gx >= u_size.x || gy >= u_size.y) break;
+        ivec2 hx = ivec2(int(gx), int(gy));
+        if (hx != px) {
+            float hiz = abs(texelFetch(u_rt1, hx, 0).w);
+            if (hiz > 0.0) {
+                float sd = 1.0 / hiz;
+                float thick = max(step_t * 2.4, 0.18);
+                if (q.z > sd && q.z - sd < thick) {
+                    float lo = prev_t, hi = t;
+                    best = vec3(gx, gy, hi);
+                    for (int b = 0; b < 4; b++) {
+                        float mid = 0.5 * (lo + hi);
+                        vec3 mq = ray_o + r_cam * mid;
+                        if (mq.z <= 0.001) break;
+                        float mgx = cen.x + mq.x * u_focal / mq.z;
+                        float mgy = u_size.y - (cen.y - mq.y * u_focal / mq.z);
+                        if (mgx < 0.0 || mgy < 0.0 || mgx >= u_size.x || mgy >= u_size.y) break;
+                        float miz = abs(texelFetch(u_rt1, ivec2(int(mgx), int(mgy)), 0).w);
+                        if (miz > 0.0 && mq.z > 1.0 / miz) {
+                            hi = mid; best = vec3(mgx, mgy, mid);
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    hit = true;
+                    break;
+                }
+            }
+        }
+        prev_t = t;
+        t += step_t;
+        step_t *= 1.06;
+    }
+    if (!hit) return;
+
+    float mip_lvl = clamp(rough * 6.5, 0.0, 3.0);
+    vec3 hit_rgb = textureLod(u_hdr, (best.xy + 0.5) / u_size, mip_lvl).rgb;
+    float fres = f0 + (1.0 - f0) * pow(1.0 - ndotv, 5.0);
+    float rf = max(1.0 - rough / 0.55, 0.0); rf *= rf;
+    float ex = clamp(min(best.x, u_size.x - best.x) / (u_size.x * 0.08), 0.0, 1.0);
+    float ey = clamp(min(best.y, u_size.y - best.y) / (u_size.y * 0.08), 0.0, 1.0);
+    float df = clamp(1.0 - best.z / 16.0, 0.2, 1.0);
+    float w = fres * rf * ex * ey * df * u_strength * 1.35;
+    out_hdr.rgb += min(hit_rgb * w, vec3(5.5));
+}
+"#;
+
+pub(crate) fn volumetric_fs() -> String {
+    format!(
+        r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_hdr;
+
+{GLSL_COMMON_NOISE}
+{GLSL_LIGHTING}
+
+uniform sampler2D u_hdr;
+uniform sampler2D u_rt1;
+uniform float u_ll_scatter[MAX_LOCAL_LIGHTS];
+
+void main() {{
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    vec4 c0 = texelFetch(u_hdr, px, 0);
+    out_hdr = c0;
+
+    float ff_x = gl_FragCoord.x;
+    float ff_y = u_view_size.y - gl_FragCoord.y;
+    float sx = (ff_x - u_view_size.x * 0.5) / u_view_focal;
+    float sy = (u_view_size.y * 0.5 - ff_y) / u_view_focal;
+    vec3 axis = u_view_right * sx + u_view_up * sy;
+    vec3 origin = u_view_ortho != 0 ? (u_view_eye + axis) : u_view_eye;
+    vec3 ray = u_view_ortho != 0 ? (-u_view_back) : (axis - u_view_back);
+    float rlen = length(ray);
+    vec3 rdir = ray / max(rlen, 1e-6);
+
+    float iz = abs(texelFetch(u_rt1, px, 0).w);
+    float d_surf = iz > 0.0 ? (1.0 / iz) * rlen : 40.0;
+    float ign = fract(52.9829189 * fract(0.06711056 * float(px.x) + 0.00583715 * ff_y));
+    float G = 0.55;
+    float one_m_g2 = 1.0 - G * G;
+    float inv4pi = 1.0 / (4.0 * 3.14159265359);
+
+    for (int li = 0; li < u_num_local; li++) {{
+        float scat = u_ll_scatter[li];
+        float lint = u_ll_color_int[li].w;
+        if (scat <= 0.0 || lint <= 0.0) continue;
+        vec3 lpos = u_ll_pos_range[li].xyz;
+        float range = u_ll_pos_range[li].w;
+        vec3 oc = origin - lpos;
+        float b = dot(oc, rdir);
+        float disc = b * b - (dot(oc, oc) - range * range);
+        if (disc <= 0.0) continue;
+        float root = sqrt(disc);
+        float s0 = max(-b - root, 0.05);
+        float s1 = min(-b + root, d_surf);
+        if (s1 <= s0) continue;
+        float ds = (s1 - s0) / 12.0;
+        vec3 lcol = u_ll_color_int[li].xyz;
+        vec3 ldir = u_ll_dir_inner[li].xyz;
+        float inner_c = u_ll_dir_inner[li].w;
+        float outer_c = u_ll_shadow_outer[li].x;
+        vec3 sum = vec3(0.0);
+        for (int st = 0; st < 12; st++) {{
+            float s = s0 + (float(st) + ign) * ds;
+            vec3 sp = origin + rdir * s;
+            vec3 delta = lpos - sp;
+            float d2 = dot(delta, delta);
+            float t = d2 / (range * range);
+            if (t >= 1.0 || d2 < 1e-16) continue;
+            vec3 l = delta / sqrt(d2);
+            float att = (1.0 - t * t); att = (att * att) / max(d2, 1e-4);
+            if (outer_c > -1.5) {{
+                float cs = dot(ldir, -l);
+                if (cs < outer_c) continue;
+                if (cs < inner_c) {{
+                    float u = (cs - outer_c) / max(inner_c - outer_c, 1e-6);
+                    att *= u * u * (3.0 - 2.0 * u);
+                }}
+            }}
+            if (local_shadow_vis(li, sp, -l) <= 0.0) continue;
+            float ct = dot(rdir, l);
+            float den = max(1.0 + G * G - 2.0 * G * ct, 1e-4);
+            float phase = one_m_g2 * inv4pi / (den * sqrt(den));
+            float core_sm = d2 / (d2 + 0.04);
+            sum += lcol * (lint * att * scat * 1.15 * phase * core_sm * ds);
+        }}
+        out_hdr.rgb += sum;
+    }}
+}}
+"#
+    )
+}
+
+pub(crate) const GOD_RAYS_FS: &str = r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_hdr;
+
+uniform sampler2D u_hdr;
+uniform sampler2D u_rt1;
+uniform vec2 u_size;
+uniform vec2 u_light_pos_px; // top-down FormFrame coords
+uniform float u_facing_gain;
+uniform float u_intensity;
+uniform float u_decay;
+uniform float u_density;
+uniform int u_samples;
+uniform float u_threshold;
+uniform vec3 u_color;
+
+float sample_occ_ff(vec2 ff_coord) {
+    vec2 target_coord = vec2(ff_coord.x, u_size.y - ff_coord.y);
+    vec2 uv = clamp(target_coord / u_size, vec2(0.0), vec2(1.0));
+    vec3 c = textureLod(u_hdr, uv, 1.0).rgb;
+    float zv = texture(u_rt1, uv).w;
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    if (zv == 0.0) {
+        float sky_boost = 0.65 + 0.55 * (1.0 - clamp(ff_coord.y / max(u_size.y, 1.0), 0.0, 1.0));
+        return min(max(luma - u_threshold * 0.35, 0.18) * sky_boost, 4.0);
+    } else if (zv < 0.0) {
+        return min(max(luma - u_threshold, 0.25), 4.0);
+    } else if (luma > u_threshold * 1.5) {
+        return min(luma - u_threshold * 1.5, 4.0);
+    }
+    return 0.0;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    vec4 c0 = texelFetch(u_hdr, px, 0);
+    out_hdr = c0;
+    if (u_intensity <= 0.0) return;
+
+    float fx = gl_FragCoord.x;
+    float fy = u_size.y - gl_FragCoord.y;
+    vec2 step_v = (vec2(fx, fy) - u_light_pos_px) * (u_density / float(u_samples));
+    float ign = fract(52.9829189 * fract(0.06711056 * float(px.x) + 0.00583715 * fy));
+    vec2 s = vec2(fx, fy) - step_v * ign;
+    float ill = 1.0, acc = 0.0;
+    for (int i = 0; i < 64; i++) {
+        if (i >= u_samples) break;
+        s -= step_v;
+        if (s.x < 0.0 || s.y < 0.0 || s.x >= u_size.x || s.y >= u_size.y) break;
+        acc += sample_occ_ff(s) * ill;
+        ill *= u_decay;
+    }
+    float rv = acc * ((u_intensity * u_facing_gain) / float(u_samples));
+    if (rv > 0.0) out_hdr.rgb += rv * u_color;
+}
+"#;
+
+pub(crate) const AO_FOG_FS: &str = r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_hdr;
+
+uniform sampler2D u_hdr;
+uniform sampler2D u_rt1;
+uniform sampler2D u_rt5;
+uniform vec2 u_size;
+uniform int u_ao;
+uniform float u_ao_strength;
+uniform int u_contact;
+uniform float u_focal;
+uniform int u_ortho;
+uniform vec3 u_view_key;
+uniform int u_has_fog;
+uniform vec4 u_fog_rgb_density;
+uniform vec2 u_fog_range;
+uniform int u_has_af;
+uniform vec4 u_af_near;
+uniform vec4 u_af_mid;
+uniform vec4 u_af_far;
+uniform vec4 u_af_params; // (near_start, mid_dist, far_end, density)
+uniform vec3 u_af_mods; // (desat_mid, desat_far, height_falloff)
+
+void main() {
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    vec4 col = texelFetch(u_hdr, px, 0);
+    out_hdr = col;
+    float iz = abs(texelFetch(u_rt1, px, 0).w);
+    if (iz <= 0.0) return;
+
+    float d = 1.0 / iz;
+    float vis = 1.0;
+    float w_f = u_size.x, h_f = u_size.y;
+    float ff_y = h_f - gl_FragCoord.y;
+
+    if (u_ao != 0 && u_ao_strength > 0.0) {
+        vec3 n = texelFetch(u_rt1, px, 0).xyz;
+        float unit = u_ortho != 0 ? (1.0 / u_focal) : (d / u_focal);
+        if (abs(u_ao_strength - 1.0) < 1e-6) {
+            float rad = clamp(min(w_f, h_f) * 0.013, 2.0, 16.0);
+            vec2 dt[8] = vec2[](
+                vec2(1.0, 0.0), vec2(-0.75, 0.65), vec2(0.1, -0.92), vec2(0.46, 0.61),
+                vec2(-0.56, -0.32), vec2(0.4, -0.24), vec2(-0.15, 0.32), vec2(-0.17, -0.12)
+            );
+            for (int t = 0; t < 8; t++) {
+                ivec2 off = ivec2(round(rad * dt[t].x), -round(rad * dt[t].y));
+                ivec2 sx = px + off;
+                if (sx.x < 0 || sx.y < 0 || sx.x >= int(w_f) || sx.y >= int(h_f)) continue;
+                float siz = abs(texelFetch(u_rt1, sx, 0).w);
+                if (siz <= 0.0) continue;
+                float dy_ff = round(rad * dt[t].y);
+                float dx_ff = round(rad * dt[t].x);
+                float dz = (d - 1.0 / siz) / unit;
+                float len = max(sqrt(dx_ff * dx_ff + dy_ff * dy_ff + dz * dz), 0.01);
+                float facing = (n.x * dx_ff - n.y * dy_ff + n.z * dz) / len;
+                vis -= 0.085 * max(facing - 0.12, 0.0) * max(1.0 - len / (rad * 4.0), 0.0);
+            }
+        } else {
+            float ign = fract(52.9829189 * fract(0.06711056 * float(px.x) + 0.00583715 * ff_y));
+            float ang = ign * 6.28318530718;
+            float sa = sin(ang), ca = cos(ang);
+            float rn = clamp(min(w_f, h_f) * 0.008, 2.0, 10.0);
+            float rf = clamp(min(w_f, h_f) * 0.026, 5.0, 34.0);
+            vec3 taps[12] = vec3[](
+                vec3(rn, 1.0, 0.0), vec3(rn, -0.5, 0.866), vec3(rn, -0.5, -0.866),
+                vec3(rn, 0.35, 0.62), vec3(rn, -0.68, -0.18), vec3(rn, 0.22, -0.71),
+                vec3(rf, 0.92, 0.38), vec3(rf, -0.78, 0.62), vec3(rf, 0.14, -0.98),
+                vec3(rf, -0.45, -0.89), vec3(rf, 0.64, -0.55), vec3(rf, -0.95, -0.12)
+            );
+            for (int t = 0; t < 12; t++) {
+                float rx = taps[t].y * ca - taps[t].z * sa;
+                float ry = taps[t].y * sa + taps[t].z * ca;
+                float dx_ff = round(taps[t].x * rx), dy_ff = round(taps[t].x * ry);
+                if (dx_ff == 0.0 && dy_ff == 0.0) continue;
+                ivec2 sx = px + ivec2(int(dx_ff), -int(dy_ff));
+                if (sx.x < 0 || sx.y < 0 || sx.x >= int(w_f) || sx.y >= int(h_f)) continue;
+                float siz = abs(texelFetch(u_rt1, sx, 0).w);
+                if (siz <= 0.0) continue;
+                float dz = (d - 1.0 / siz) / unit;
+                float len = max(sqrt(dx_ff * dx_ff + dy_ff * dy_ff + dz * dz), 0.01);
+                float facing = (n.x * dx_ff - n.y * dy_ff + n.z * dz) / len;
+                vis -= 0.055 * u_ao_strength * max(facing - 0.10, 0.0) * max(1.0 - len / (taps[t].x * 4.0), 0.0);
+            }
+            vis = clamp(vis, 0.14, 1.0);
+        }
+    }
+
+    if (u_contact != 0) {
+        float sc = u_ortho != 0 ? 1.0 : d;
+        float cx = w_f * 0.5, cy = h_f * 0.5;
+        float cpx = (gl_FragCoord.x - cx) * sc / u_focal;
+        float cpy = (cy - ff_y) * sc / u_focal;
+        float step_c = clamp(8.0 * sc / u_focal, 0.025, 0.22) / 6.0;
+        for (int i = 1; i <= 6; i++) {
+            float tc = step_c * float(i);
+            float rd = d - u_view_key.z * tc;
+            if (rd <= 0.001) break;
+            float f = u_ortho != 0 ? u_focal : (u_focal / rd);
+            int sx = int(floor(cx + (cpx + u_view_key.x * tc) * f));
+            int sy = int(floor(cy - (cpy + u_view_key.y * tc) * f));
+            if (sx < 0 || sy < 0 || sx >= int(w_f) || sy >= int(h_f)) break;
+            int sample_sy = int(h_f) - 1 - sy;
+            if (sx == px.x && sample_sy == px.y) continue;
+            float siz = abs(texelFetch(u_rt1, ivec2(sx, sample_sy), 0).w);
+            if (siz > 0.0) {
+                float gap = rd - 1.0 / siz;
+                if (gap > step_c * 0.35 && gap < step_c * 3.0) {
+                    vis *= 0.72;
+                    break;
+                }
+            }
+        }
+    }
+
+    vec3 e = texelFetch(u_rt5, px, 0).rgb;
+    vec3 res = max(col.rgb - e, vec3(0.0)) * vis + e;
+
+    if (u_has_fog != 0) {
+        float u = clamp((d - u_fog_range.x) / max(u_fog_range.y - u_fog_range.x, 1e-5), 0.0, 1.0);
+        float dens = u_fog_rgb_density.w;
+        float ft = dens > 0.0 ? (1.0 - exp(-u * dens)) / (1.0 - exp(-dens)) : u;
+        res = mix(res, u_fog_rgb_density.rgb, ft);
+    }
+
+    if (u_has_af != 0) {
+        float u = clamp((d - u_af_params.x) / max(u_af_params.z - u_af_params.x, 1e-5), 0.0, 1.0);
+        if (u > 0.0) {
+            float dens = u_af_params.w;
+            float opt = dens > 0.0 ? (1.0 - exp(-u * dens)) / (1.0 - exp(-dens)) : u;
+            float mu = clamp((u_af_params.y - u_af_params.x) / max(u_af_params.z - u_af_params.x, 1e-5), 0.01, 0.99);
+            vec3 af_c; float desat;
+            if (u <= mu) {
+                float k = clamp(u / mu, 0.0, 1.0);
+                af_c = mix(u_af_near.rgb, u_af_mid.rgb, k);
+                desat = u_af_mods.x * k;
+            } else {
+                float k = clamp((u - mu) / (1.0 - mu), 0.0, 1.0);
+                af_c = mix(u_af_mid.rgb, u_af_far.rgb, k);
+                desat = mix(u_af_mods.x, u_af_mods.y, k);
+            }
+            float hm = u_af_mods.z > 0.0 ? exp(-clamp((h_f - 1.0 - ff_y) / max(h_f, 1.0), 0.0, 1.0) * u_af_mods.z) : 1.0;
+            float a = clamp(opt * hm, 0.0, 1.0);
+            float lum = dot(res, vec3(0.2126, 0.7152, 0.0722));
+            res = mix(res, vec3(lum), clamp(desat * a, 0.0, 1.0));
+            res = mix(res, af_c, a);
+        }
+    }
+    out_hdr.rgb = res;
+}
+"#;
+
+pub(crate) fn outline_fs() -> String {
+    format!(
+        r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_hdr;
+
+{GLSL_COMMON_NOISE}
+
+uniform sampler2D u_hdr;
+uniform sampler2D u_rt1;
+uniform sampler2D u_rt4;
+uniform vec2 u_size;
+uniform int u_ink;
+uniform vec3 u_color;
+uniform vec4 u_params0; // width_px, depth_thresh, normal_thresh, curv_str
+uniform vec4 u_params1; // dist_falloff, light_taper, dry_brush, ink_noise
+uniform float u_opacity;
+uniform float u_focus;
+uniform vec3 u_key;
+
+void main() {{
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    vec4 col = texelFetch(u_hdr, px, 0);
+    out_hdr = col;
+    if (u_opacity <= 0.0) return;
+
+    float zc = abs(texelFetch(u_rt1, px, 0).w);
+    float mc = texelFetch(u_rt4, px, 0).w;
+    vec3 nr = texelFetch(u_rt1, px, 0).xyz;
+    vec3 nc = zc > 0.0 ? normalize(length(nr) > 1e-6 ? nr : vec3(0.0, 0.0, 1.0)) : vec3(0.0, 0.0, 1.0);
+    float ff_y = u_size.y - gl_FragCoord.y;
+
+    float eff_w = u_params0.x;
+    if (zc > 0.0) {{
+        eff_w *= clamp(pow(u_focus * zc, u_params1.x), 0.45, 1.55);
+        if (u_params1.y > 0.0) {{
+            float nl = dot(nc, u_key);
+            eff_w *= clamp(1.0 + u_params1.y * (-nl), 0.4, 1.8);
+        }}
+    }}
+    if (u_params1.w > 0.0) {{
+        float n = ff_vnoise2(float(px.x) * 0.22, ff_y * 0.22, 17u) - 0.5;
+        eff_w = max(eff_w * (1.0 + n * u_params1.w * 1.1), 0.4);
+    }}
+
+    float step_v = clamp(eff_w, 0.5, 10.0);
+    float max_e = 0.0;
+    vec2 stroke_dir = vec2(0.0, 1.0);
+
+    if (zc > 0.0 && u_params0.w > 0.0) {{
+        ivec2 cdir[4] = ivec2[](ivec2(1,0), ivec2(-1,0), ivec2(0,1), ivec2(0,-1));
+        float curv = 0.0; int cnt = 0;
+        for (int i = 0; i < 4; i++) {{
+            ivec2 q = px + cdir[i];
+            if (q.x < 0 || q.y < 0 || q.x >= int(u_size.x) || q.y >= int(u_size.y)) continue;
+            if (abs(texelFetch(u_rt1, q, 0).w) > 0.0 && abs(texelFetch(u_rt4, q, 0).w - mc) < 0.5) {{
+                vec3 qnr = texelFetch(u_rt1, q, 0).xyz;
+                vec3 nn = normalize(length(qnr) > 1e-6 ? qnr : vec3(0.0, 0.0, 1.0));
+                curv += 1.0 - clamp(dot(nc, nn), -1.0, 1.0);
+                cnt++;
+            }}
+        }}
+        if (cnt > 0) {{
+            max_e = max(max_e, clamp((curv / float(cnt) - 0.12) * u_params0.w * 3.0, 0.0, 1.0));
+        }}
+    }}
+
+    const float d4 = 0.70710678;
+    vec2 dirs[8] = vec2[](
+        vec2(1.0,0.0), vec2(-1.0,0.0), vec2(0.0,1.0), vec2(0.0,-1.0),
+        vec2(d4,d4), vec2(-d4,d4), vec2(d4,-d4), vec2(-d4,-d4)
+    );
+    for (int i = 0; i < 8; i++) {{
+        ivec2 sx = ivec2(round(float(px.x) + dirs[i].x * step_v), round(float(px.y) - dirs[i].y * step_v));
+        if (sx.x < 0 || sx.y < 0 || sx.x >= int(u_size.x) || sx.y >= int(u_size.y)) continue;
+        float zn = abs(texelFetch(u_rt1, sx, 0).w);
+        float e = 0.0;
+        if (zc > 0.0) {{
+            if (zn <= 0.0 || abs(texelFetch(u_rt4, sx, 0).w - mc) >= 0.5) {{
+                e = 1.0;
+            }} else {{
+                float dc = 1.0 / zc, dn = 1.0 / zn;
+                float graz = 1.0 + 3.0 * (1.0 - abs(nc.z));
+                float dz = abs(dc - dn) / (min(dc, dn) * u_params0.y * graz);
+                if (dz > 1.0) e = clamp(dz - 1.0, 0.0, 1.0);
+                vec3 qnr = texelFetch(u_rt1, sx, 0).xyz;
+                vec3 nn = normalize(length(qnr) > 1e-6 ? qnr : vec3(0.0, 0.0, 1.0));
+                float nd = 1.0 - dot(nc, nn);
+                if (nd > u_params0.z) {{
+                    e = max(e, clamp((nd - u_params0.z) / max(1.0 - u_params0.z, 0.05) * 2.2, 0.0, 1.0));
+                }}
+            }}
+        }} else if (zn > 0.0 && eff_w >= 1.2) {{
+            e = clamp((eff_w - 0.8) * 0.45, 0.0, 0.85);
+        }}
+        if (e > max_e) {{
+            max_e = e;
+            stroke_dir = vec2(-dirs[i].y, dirs[i].x);
+        }}
+    }}
+    if (max_e <= 1e-4) return;
+    float alpha = max_e * u_opacity;
+    if (u_params1.z > 0.0) {{
+        float tc = float(px.x) * stroke_dir.x + ff_y * stroke_dir.y;
+        float np = float(px.x) * (-stroke_dir.y) + ff_y * stroke_dir.x;
+        float br = ff_vnoise2(tc * 0.14, np * 1.15, 73u);
+        float cut = u_params1.z * 0.72;
+        float brush = clamp((br - cut * 0.5) / max(1.0 - cut * 0.5, 0.1), 0.0, 1.0);
+        alpha *= (1.0 - u_params1.z) + u_params1.z * brush;
+    }}
+    if (u_ink != 0 && zc > 0.0) {{
+        alpha *= clamp(u_focus * zc * 1.2, 0.45, 1.0);
+    }}
+    out_hdr.rgb = mix(col.rgb, u_color, clamp(alpha, 0.0, 1.0));
+}}
+"#
+    )
+}
+
+pub(crate) const DOF_FS: &str = r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_hdr;
+
+uniform sampler2D u_hdr;
+uniform sampler2D u_rt1;
+uniform float u_focus;
+uniform float u_aperture;
+uniform float u_max_rad;
+uniform int u_dir; // 0 = horiz, 1 = vert (2-pass separable approximation matching CPU radius)
+uniform vec2 u_size;
+
+void main() {
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    vec4 c0 = texelFetch(u_hdr, px, 0);
+    float iz = abs(texelFetch(u_rt1, px, 0).w);
+    if (iz <= 0.0 || u_aperture <= 0.0) {
+        out_hdr = c0;
+        return;
+    }
+    float d = 1.0 / iz;
+    float r = clamp(abs(d - u_focus) * u_aperture * 8.0 / max(d, 0.1), 0.0, u_max_rad);
+    int ir = int(round(r));
+    if (ir <= 0) {
+        out_hdr = c0;
+        return;
+    }
+    vec3 sum = vec3(0.0);
+    float wt = 0.0;
+    ivec2 dir = u_dir == 0 ? ivec2(1, 0) : ivec2(0, 1);
+    for (int i = -16; i <= 16; i++) {
+        if (abs(i) > ir) continue;
+        ivec2 sx = px + dir * i;
+        if (sx.x < 0 || sx.y < 0 || sx.x >= int(u_size.x) || sx.y >= int(u_size.y)) continue;
+        float siz = abs(texelFetch(u_rt1, sx, 0).w);
+        if (siz <= 0.0) continue;
+        float sd = 1.0 / siz;
+        if (sd < d - 0.1) continue;
+        sum += texelFetch(u_hdr, sx, 0).rgb;
+        wt += 1.0;
+    }
+    out_hdr = vec4(wt > 0.0 ? sum / wt : c0.rgb, c0.a);
+}
+"#;
+
+pub(crate) const BLOOM_EXTRACT_FS: &str = r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_hdr;
+
+uniform sampler2D u_hdr;
+uniform sampler2D u_rt1;
+uniform float u_threshold;
+uniform float u_exposure;
+uniform int u_apply_exposure;
+
+void main() {
+    vec3 c = texture(u_hdr, v_uv).rgb;
+    if (u_apply_exposure != 0) {
+        float iz = abs(texture(u_rt1, v_uv).w);
+        if (iz > 0.0) c *= u_exposure;
+    }
+    float peak = max(c.r, max(c.g, c.b));
+    float gain = max(1.0 - u_threshold / max(peak, 1e-12), 0.0);
+    out_hdr = vec4(c * gain, 1.0);
+}
+"#;
+
+pub(crate) const BLOOM_BLUR_FS: &str = r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_hdr;
+
+uniform sampler2D u_tex;
+uniform vec2 u_step;
+uniform int u_add_up;
+uniform sampler2D u_up_tex;
+
+void main() {
+    vec3 sum = texture(u_tex, clamp(v_uv - u_step, 0.0, 1.0)).rgb * 0.25
+        + texture(u_tex, clamp(v_uv, 0.0, 1.0)).rgb * 0.50
+        + texture(u_tex, clamp(v_uv + u_step, 0.0, 1.0)).rgb * 0.25;
+    if (u_add_up != 0) {
+        sum += texture(u_up_tex, v_uv).rgb;
+    }
+    out_hdr = vec4(sum, 1.0);
+}
+"#;
+
+pub(crate) const TONEMAP_GRADE_FS: &str = r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_rgba;
+
+uniform sampler2D u_hdr;
+uniform sampler2D u_rt1;
+uniform sampler2D u_rt2;
+uniform sampler2D u_rt3;
+uniform int u_pack_readability;
+uniform int u_has_bloom;
+uniform sampler2D u_bloom_tex;
+uniform float u_bloom_intensity;
+
+uniform int u_pbr;
+uniform int u_exposure_done_in_bloom;
+uniform float u_exposure;
+uniform int u_tone;
+uniform int u_agx;
+uniform int u_has_balance;
+uniform vec3 u_lift;
+uniform vec3 u_gamma;
+uniform vec3 u_gain;
+uniform int u_has_vignette;
+uniform vec3 u_vignette;
+uniform int u_has_grain;
+uniform vec2 u_grain;
+uniform uint u_frame;
+uniform vec2 u_size;
+uniform int u_flip_y;
+
+vec3 agx_tm(vec3 rgb) {
+    mat3 inset = mat3(
+        0.84248, 0.04233, 0.04238,
+        0.07843, 0.87847, 0.07843,
+        0.07922, 0.07917, 0.87914
+    );
+    mat3 outset = mat3(
+        1.19688, -0.05290, -0.05297,
+        -0.09802, 1.15190, -0.09804,
+        -0.09903, -0.09896, 1.15107
+    );
+    vec3 v = clamp((log2(max(inset * rgb, vec3(1e-10))) + 12.47393) / 16.5, 0.0, 1.0);
+    vec3 v2 = v * v;
+    vec3 v4 = v2 * v2;
+    vec3 sig = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
+    return pow(max(outset * sig, vec3(0.0)), vec3(2.2));
+}
+
+vec3 tone_color(vec3 rgb) {
+    if (u_tone == 0) return rgb;
+    if (u_agx != 0) return agx_tm(rgb);
+    vec3 v = clamp(rgb, vec3(0.0), vec3(1e15));
+    return clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), 0.0, 1.0);
+}
+
+float srgb_enc(float x) {
+    return x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+void main() {
+    vec2 uv = u_flip_y != 0 ? vec2(v_uv.x, 1.0 - v_uv.y) : v_uv;
+    vec4 h = texture(u_hdr, uv);
+    float z = abs(texture(u_rt1, uv).w);
+    vec3 c = h.rgb;
+
+    if (u_pbr != 0 && u_exposure_done_in_bloom == 0 && z > 0.0) {
+        c *= u_exposure;
+    }
+    if (u_has_bloom != 0) {
+        vec3 halo = texture(u_bloom_tex, uv).rgb * u_bloom_intensity;
+        c += (z > 0.0) ? halo : tone_color(halo);
+    }
+    if (u_pbr != 0) {
+        if (z > 0.0) c = tone_color(c);
+        if (u_has_balance != 0) {
+            c = pow(max(c + (u_lift - 1.0) * (1.0 - c), vec3(0.0)), 1.0 / u_gamma) * u_gain;
+        }
+        if (u_has_vignette != 0) {
+            float ff_y = u_size.y - (uv.y * u_size.y);
+            float dx = (2.0 * (uv.x * u_size.x) / u_size.x) - 1.0;
+            float dy = (2.0 * ff_y / u_size.y) - 1.0;
+            float t = clamp((sqrt(0.5 * (dx * dx + dy * dy)) - u_vignette.y) / u_vignette.z, 0.0, 1.0);
+            c *= 1.0 - u_vignette.x * t * t * (3.0 - 2.0 * t);
+        }
+        if (u_has_grain != 0) {
+            float x_i = floor(uv.x * u_size.x);
+            float y_i = floor(u_size.y - uv.y * u_size.y);
+            uint gh = uint(int(x_i / u_grain.y))
+                ^ (uint(int(y_i / u_grain.y)) * 0x85ebca6bu)
+                ^ (u_frame * 0xc2b2ae35u);
+            gh ^= gh >> 16u; gh *= 0x7feb352du; gh ^= gh >> 15u; gh *= 0x846ca68bu; gh ^= gh >> 16u;
+            float n = (float(gh) / 4294967295.0 - 0.5) * u_grain.x;
+            c += n * sqrt(max(c, vec3(0.0)));
+        }
+        c = clamp(c, 0.0, 1.0);
+        c = vec3(srgb_enc(c.r), srgb_enc(c.g), srgb_enc(c.b));
+    } else if (u_tone != 0) {
+        if (z > 0.0) c = tone_color(c);
+        c = clamp(c, 0.0, 1.0);
+        c = vec3(srgb_enc(c.r), srgb_enc(c.g), srgb_enc(c.b));
+    }
+    float out_a = h.a;
+    if (u_pack_readability != 0) {
+        float hero = texture(u_rt2, uv).b > 0.5 ? 1.0 : 0.0;
+        float znz = abs(z) > 0.0 ? 1.0 : 0.0;
+        float cov = clamp(texture(u_rt3, uv).a * 255.0 / 63.0, 0.0, 1.0);
+        int bits = (hero > 0.5 ? 128 : 0) | (znz > 0.5 ? 64 : 0) | (cov >= 0.09 ? 32 : 0);
+        out_a = float(bits) / 255.0;
+    }
+    out_rgba = vec4(clamp(c, 0.0, 1.0), out_a);
+}
+"#;
+
+pub(crate) const FINAL_FX_FS: &str = r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_rgba;
+
+uniform sampler2D u_tex;
+uniform sampler2D u_rt2; // b = hero_mask
+uniform vec2 u_size;
+uniform float u_ca;
+uniform float u_sharpen;
+
+// Up to 4 active impacts: flash or shockwave
+uniform int u_has_flash;
+uniform int u_flash_mode; // 0=invert, 1=flash, 2=bw_silhouette
+uniform float u_flash_strength;
+uniform float u_flash_thresh;
+uniform float u_flash_contrast;
+uniform vec4 u_flash_tint; // rgb + has(w)
+uniform int u_flash_hero_invert;
+
+uniform int u_has_shock;
+uniform vec2 u_shock_center_ff; // 0..1 top-down
+uniform float u_shock_r;
+uniform float u_shock_w;
+uniform float u_shock_amp_px;
+uniform float u_shock_ca;
+
+void main() {
+    vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y); // flip Y so glReadPixels is top-down
+    vec2 texel = 1.0 / u_size;
+    vec3 col = texture(u_tex, uv).rgb;
+
+    if (u_ca > 0.0) {
+        vec2 ff_uv = vec2(v_uv.x, 1.0 - v_uv.y);
+        float ff_x = ff_uv.x * u_size.x;
+        float ff_y = (1.0 - ff_uv.y) * u_size.y;
+        float dx = (ff_x - u_size.x * 0.5) / (u_size.x * 0.5);
+        float dy = (ff_y - u_size.y * 0.5) / (u_size.y * 0.5);
+        float r2 = dx * dx + dy * dy;
+        vec2 shift = vec2(dx, -dy) * (r2 * u_ca * 1.4) * texel;
+        col.r = texture(u_tex, clamp(uv - shift, 0.0, 1.0)).r;
+        col.b = texture(u_tex, clamp(uv + shift, 0.0, 1.0)).b;
+    }
+
+    if (u_sharpen > 0.0) {
+        float gain = u_sharpen * 0.85;
+        float lc = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        float l0 = dot(texture(u_tex, clamp(uv - vec2(texel.x, 0.0), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
+        float l1 = dot(texture(u_tex, clamp(uv + vec2(texel.x, 0.0), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
+        float l2 = dot(texture(u_tex, clamp(uv - vec2(0.0, texel.y), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
+        float l3 = dot(texture(u_tex, clamp(uv + vec2(0.0, texel.y), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
+        float delta = clamp((lc - 0.25 * (l0 + l1 + l2 + l3)) * gain, -28.0 / 255.0, 28.0 / 255.0);
+        col = clamp(col + delta, 0.0, 1.0);
+    }
+
+    if (u_has_shock != 0) {
+        float ff_x = v_uv.x * u_size.x;
+        float ff_y = v_uv.y * u_size.y; // since output is top-down at readPixels (v_uv.y = 0 -> row 0)
+        float dx = ff_x - u_shock_center_ff.x * u_size.x;
+        float dy = ff_y - u_shock_center_ff.y * u_size.y;
+        float dp = length(vec2(dx, dy));
+        if (dp >= 1e-6) {
+            float dn = dp / u_size.y;
+            float b = exp(-pow((dn - u_shock_r) / max(u_shock_w, 1e-3), 2.0));
+            if (b > 1e-4) {
+                vec2 nd = vec2(dx, -dy) / dp;
+                vec2 disp = nd * (u_shock_amp_px * b) * texel;
+                col.r = texture(u_tex, clamp(uv - disp * (1.0 + u_shock_ca), 0.0, 1.0)).r;
+                col.g = texture(u_tex, clamp(uv - disp, 0.0, 1.0)).g;
+                col.b = texture(u_tex, clamp(uv - disp * (1.0 - u_shock_ca), 0.0, 1.0)).b;
+            }
+        }
+    }
+
+    if (u_has_flash != 0) {
+        float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        float mono = 0.0;
+        if (u_flash_mode == 0) {
+            mono = 1.0 - clamp((lum - 0.5) * u_flash_contrast + 0.5, 0.0, 1.0);
+        } else if (u_flash_mode == 1) {
+            mono = lum >= u_flash_thresh
+                ? clamp((lum - u_flash_thresh) * u_flash_contrast + 0.75, 0.0, 1.0)
+                : clamp(lum * 0.25 / max(u_flash_contrast, 0.5), 0.0, 1.0);
+        } else {
+            bool is_hero = texture(u_rt2, uv).b > 0.5;
+            bool hi = u_flash_hero_invert != 0 ? is_hero : !is_hero;
+            mono = hi ? 1.0 : 0.02;
+        }
+        vec3 target = u_flash_tint.w > 0.5 ? vec3(mono) * u_flash_tint.rgb : vec3(mono);
+        col = mix(col, clamp(target, 0.0, 1.0), clamp(u_flash_strength, 0.0, 1.0));
+    }
+
+    out_rgba = vec4(col, texture(u_tex, uv).a);
+}
+"#;
+
+pub(crate) const AOV_PACK_FS: &str = r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_rgba;
+
+uniform sampler2D u_rt0;
+uniform sampler2D u_rt1;
+uniform sampler2D u_rt4;
+uniform int u_mode; // 0 = alpha (RT0.a), 1 = depth, 2 = normal, 3 = mask
+uniform vec2 u_range;
+
+void main() {
+    vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
+    if (u_mode == 0) {
+        float a = clamp(texture(u_rt0, uv).a, 0.0, 1.0);
+        out_rgba = vec4(a, a, a, 1.0);
+    } else if (u_mode == 1) {
+        float iz = abs(texture(u_rt1, uv).w);
+        float d_val = 0.0;
+        if (iz > 0.0) {
+            float d = 1.0 / iz;
+            d_val = clamp((u_range.y - d) / max(u_range.y - u_range.x, 1e-6), 0.0, 1.0);
+        }
+        out_rgba = vec4(d_val, d_val, d_val, 1.0);
+    } else if (u_mode == 2) {
+        vec4 r1 = texture(u_rt1, uv);
+        if (abs(r1.w) <= 0.0) {
+            out_rgba = vec4(0.0, 0.0, 0.0, 1.0);
+        } else {
+            out_rgba = vec4(clamp(r1.xyz * 0.5 + 0.5, 0.0, 1.0), 1.0);
+        }
+    } else {
+        vec3 m = texture(u_rt4, uv).rgb;
+        out_rgba = vec4(m, 1.0);
+    }
+}
+"#;

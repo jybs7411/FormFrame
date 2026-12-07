@@ -36,19 +36,20 @@ impl Frame {
         let r0 = (min_dim * 0.020).clamp(2.0, 16.0);
         let r1 = (min_dim * 0.065).clamp(4.0, 48.0);
         let r2 = (min_dim * 0.180).clamp(6.0, 130.0);
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_8, PI};
         let taps: [(f64, usize, f64); 12] = [
             (r0, 2, 0.0),
-            (r0, 2, 1.5707963),
-            (r0, 2, 3.1415926),
-            (r0, 2, 4.7123890),
-            (r1, 3, 0.3926991),
-            (r1, 3, 1.9634954),
-            (r1, 3, 3.5342917),
-            (r1, 3, 5.1050881),
-            (r2, 3, 0.7853982),
-            (r2, 3, 2.3561945),
-            (r2, 3, 3.9269908),
-            (r2, 3, 5.4977871),
+            (r0, 2, FRAC_PI_2),
+            (r0, 2, PI),
+            (r0, 2, 3.0 * FRAC_PI_2),
+            (r1, 3, FRAC_PI_8),
+            (r1, 3, 5.0 * FRAC_PI_8),
+            (r1, 3, 9.0 * FRAC_PI_8),
+            (r1, 3, 13.0 * FRAC_PI_8),
+            (r2, 3, FRAC_PI_4),
+            (r2, 3, 3.0 * FRAC_PI_4),
+            (r2, 3, 5.0 * FRAC_PI_4),
+            (r2, 3, 7.0 * FRAC_PI_4),
         ];
 
         crate::parallel::rows(&mut self.hdr, w, |y, row| {
@@ -371,10 +372,10 @@ impl Frame {
                         let Some((l, radiance)) = light.incident(sample_p) else {
                             continue;
                         };
-                        if let Some(m) = shadow {
-                            if m.visibility_point(sample_p) <= 0.0 {
-                                continue;
-                            }
+                        if let Some(m) = shadow
+                            && m.visibility_point(sample_p) <= 0.0
+                        {
+                            continue;
                         }
                         let cos_theta = ray_dir.dot(l);
                         let denom = (1.0 + G * G - 2.0 * G * cos_theta).max(1e-4);
@@ -382,12 +383,122 @@ impl Frame {
                         let d2 = (light.pos() - sample_p).dot(light.pos() - sample_p);
                         let core_smooth = d2 / (d2 + 0.04);
                         let weight = scatter * 1.15 * phase * core_smooth * ds;
-                        for k in 0..3 {
-                            sum[k] += radiance.a()[k] * weight;
+                        let r_a = radiance.a();
+                        for (s, &rad) in sum.iter_mut().zip(r_a.iter()) {
+                            *s += rad * weight;
                         }
                     }
                     for k in 0..3 {
                         px[k] += sum[k] as f32;
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn add_god_rays(&mut self, view: View, film: &Film, w: usize, h: usize, ss: usize) {
+        let Some(gr) = &film.god_rays else {
+            return;
+        };
+        if !film.pbr || gr.intensity <= 0.0 || self.hdr.is_empty() || w < 2 || h < 2 {
+            return;
+        }
+        let (lx, ly, facing_gain) = if let Some([nx, ny]) = gr.light_pos {
+            (nx * w as f64, ny * h as f64, 1.0_f64)
+        } else {
+            let k_cam = view.normal(view.key()).unit();
+            let fwd = -k_cam.2;
+            let denom = fwd.max(0.25);
+            let focal = view.focal / ss.max(1) as f64;
+            let sx = (w as f64 * 0.5 + (k_cam.0 / denom) * focal)
+                .clamp(-(w as f64) * 1.5, w as f64 * 2.5);
+            let sy = (h as f64 * 0.5 - (k_cam.1 / denom) * focal)
+                .clamp(-(h as f64) * 1.5, h as f64 * 2.5);
+            (sx, sy, 0.4 + 0.6 * fwd.clamp(0.0, 1.0))
+        };
+
+        let hw = (w / 2).max(1);
+        let hh = (h / 2).max(1);
+        let mut occ = vec![0.0_f32; hw * hh];
+        for hy in 0..hh {
+            let y0 = (hy * 2).min(h - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            for hx in 0..hw {
+                let x0 = (hx * 2).min(w - 1);
+                let x1 = (x0 + 1).min(w - 1);
+                let mut sum = 0.0_f64;
+                for yy in [y0, y1] {
+                    for xx in [x0, x1] {
+                        let i = yy * w + xx;
+                        let c = self.hdr[i];
+                        let luma =
+                            0.2126 * c[0] as f64 + 0.7152 * c[1] as f64 + 0.0722 * c[2] as f64;
+                        let zv = self.z[i];
+                        let contrib = if zv == 0.0 {
+                            let sky_boost = 0.65 + 0.55 * (1.0 - yy as f64 / h.max(1) as f64);
+                            (luma - gr.threshold * 0.35).max(0.18) * sky_boost
+                        } else if zv < 0.0 {
+                            (luma - gr.threshold).max(0.25)
+                        } else if luma > gr.threshold * 1.5 {
+                            luma - gr.threshold * 1.5
+                        } else {
+                            0.0
+                        };
+                        sum += contrib.min(4.0);
+                    }
+                }
+                occ[hy * hw + hx] = (sum * 0.25) as f32;
+            }
+        }
+
+        let sample_occ = |fx: f64, fy: f64| -> f64 {
+            let ux = (fx * 0.5).clamp(0.0, (hw - 1) as f64);
+            let uy = (fy * 0.5).clamp(0.0, (hh - 1) as f64);
+            let x0 = ux.floor() as usize;
+            let y0 = uy.floor() as usize;
+            let x1 = (x0 + 1).min(hw - 1);
+            let y1 = (y0 + 1).min(hh - 1);
+            let tx = ux - x0 as f64;
+            let ty = uy - y0 as f64;
+            let v00 = occ[y0 * hw + x0] as f64;
+            let v10 = occ[y0 * hw + x1] as f64;
+            let v01 = occ[y1 * hw + x0] as f64;
+            let v11 = occ[y1 * hw + x1] as f64;
+            (v00 * (1.0 - tx) + v10 * tx) * (1.0 - ty) + (v01 * (1.0 - tx) + v11 * tx) * ty
+        };
+
+        let samples = gr.samples;
+        let density = gr.density;
+        let decay = gr.decay;
+        let weight_scale = (gr.intensity * facing_gain) / samples as f64;
+        let ray_color = gr.color;
+
+        crate::parallel::rows(&mut self.hdr, w, |y, row| {
+            for (x, px) in row.iter_mut().enumerate() {
+                let fx = x as f64 + 0.5;
+                let fy = y as f64 + 0.5;
+                let step_x = (fx - lx) * (density / samples as f64);
+                let step_y = (fy - ly) * (density / samples as f64);
+                let ign = (52.9829189_f64
+                    * (0.06711056 * x as f64 + 0.00583715 * y as f64).fract())
+                .fract();
+                let mut sx = fx - step_x * ign;
+                let mut sy = fy - step_y * ign;
+                let mut ill_decay = 1.0_f64;
+                let mut acc = 0.0_f64;
+                for _ in 0..samples {
+                    sx -= step_x;
+                    sy -= step_y;
+                    if sx < 0.0 || sy < 0.0 || sx >= w as f64 || sy >= h as f64 {
+                        break;
+                    }
+                    acc += sample_occ(sx, sy) * ill_decay;
+                    ill_decay *= decay;
+                }
+                let ray_v = (acc * weight_scale) as f32;
+                if ray_v > 0.0 {
+                    for k in 0..3 {
+                        px[k] += ray_v * ray_color[k];
                     }
                 }
             }

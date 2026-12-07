@@ -465,10 +465,10 @@ pub fn execute(j: &J) -> R<J> {
         let status = child.wait()?;
         let sent = writer.join().map_err(|_| "Forma stdin worker stopped")?;
         let errors = error.join().map_err(|_| "Forma stderr worker stopped")??;
-        if let Err(e) = sent {
-            if e.kind() != std::io::ErrorKind::BrokenPipe {
-                return Err(e.into());
-            }
+        if let Err(e) = sent
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(e.into());
         }
         Ok((output?, errors, status))
     })?;
@@ -479,7 +479,7 @@ pub fn execute(j: &J) -> R<J> {
         output
     };
     Ok(obj([
-        ("exit_code", num(code as usize)),
+        ("exit_code", num(code as u32 as usize)),
         ("stdout", st(&output)),
         ("stderr", st(&errors)),
     ]))
@@ -612,5 +612,12 @@ diff: +wall (vol=1.000); +floor (vol=2.000)
         })();
         let _ = fs::remove_dir_all(&dir);
         outcome
+    }
+
+    #[test]
+    fn windows_negative_exit_code_stays_within_u32_range() {
+        let code: i32 = -1073741819; // STATUS_ACCESS_VIOLATION (0xC0000005)
+        let encoded = num(code as u32 as usize);
+        assert_eq!(encoded.u().unwrap(), 0xC000_0005usize);
     }
 }

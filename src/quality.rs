@@ -210,7 +210,9 @@ impl Fidelity {
                         line.items()?
                             .iter()
                             .map(|v| {
-                                Ok(points(v)?.map_or(V(f64::NAN, 0., 0.), |(x, y, _)| V(x, y, 0.)))
+                                Ok(points(v)?.map_or(V(f64::NAN, 0., 0.), |(x, y, c)| {
+                                    V(x, y, c.clamp(0., 1.))
+                                }))
                             })
                             .collect::<R<_>>()?,
                     );
@@ -296,15 +298,165 @@ impl Fidelity {
     ) -> R<()> {
         self.errors(f, w, false, see)
     }
-    pub fn normalized_error(&self, f: usize, w: &World) -> R<f64> {
-        let (mut sum, mut count) = (0., 0);
-        self.errors(f, w, true, |_, _, _, _, v| {
-            if v.is_finite() {
-                sum += v;
-                count += 1
+    pub fn has_views2d(&self) -> bool {
+        !self.views.is_empty()
+    }
+    pub fn soft_anchor_loss(
+        &self,
+        f: usize,
+        w: &World,
+        occluded: Option<&[bool]>,
+        min_conf: f64,
+    ) -> R<f64> {
+        use crate::tracks::track;
+        let t = self.frames[f];
+        let mut sum = 0.;
+        let mut weight_sum = 0.;
+        if !self.tracks.is_empty() {
+            for (a, b, from, to) in &self.links {
+                let v = track(&self.tracks, to, t)? - track(&self.tracks, from, t)?;
+                let d = w[*b].1 - w[*a].1;
+                if v.len() > 1e-9 && d.len() > 1e-9 {
+                    let radians = v.unit().dot(d.unit()).clamp(-1., 1.).acos();
+                    sum += radians;
+                    weight_sum += 1.;
+                }
             }
-        })?;
-        Ok(sum / count.max(1) as f64)
+        }
+        for (p, view, dimension) in &self.views {
+            for (i, key) in &self.joints {
+                if key.split('+').any(|k| !view.contains_key(k)) {
+                    continue;
+                }
+                let v = track(view, key, t)?;
+                let conf = v.2;
+                if !v.0.is_finite() || !v.1.is_finite() || conf < min_conf {
+                    continue;
+                }
+                if let Some((x, y, _)) = crate::math::projected(p, w[*i].1) {
+                    let err = (v.0 - x).hypot(v.1 - y) / dimension;
+                    let robust = if err <= 0.15 {
+                        err
+                    } else {
+                        0.15 + 0.35 * (err - 0.15)
+                    };
+                    let occ = if occluded.is_some_and(|o| o.get(*i).copied() == Some(true)) {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    let wt = conf.clamp(0.05, 1.0) * occ;
+                    sum += wt * robust;
+                    weight_sum += wt;
+                }
+            }
+        }
+        Ok(if weight_sum > 0. {
+            sum / weight_sum
+        } else {
+            0.
+        })
+    }
+    pub fn triangulated_target(
+        &self,
+        f: usize,
+        bone: usize,
+        current: V,
+        min_conf: f64,
+    ) -> R<Option<V>> {
+        if self.views.is_empty() {
+            return Ok(None);
+        }
+        let key = self
+            .joints
+            .iter()
+            .filter(|(i, _)| *i == bone)
+            .min_by_key(|(_, k)| (k.contains('+'), k.len()))
+            .map(|(_, k)| k.as_str());
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        let t = self.frames[f];
+        let mut obs = Vec::new();
+        for (p, view, _) in &self.views {
+            if key.split('+').any(|k| !view.contains_key(k)) {
+                continue;
+            }
+            let v = crate::tracks::track(view, key, t)?;
+            if v.0.is_finite() && v.1.is_finite() && v.2 >= min_conf {
+                obs.push((*p, Some((v.0, v.1, v.2.clamp(0.05, 1.0)))));
+            }
+        }
+        if obs.len() >= 2
+            && let Some((pt, _)) = crate::multiview::solve(&obs)
+        {
+            return Ok(Some(pt));
+        }
+        if let Some((p, Some((u, v, _)))) = obs.first().copied()
+            && let Some((cx, cy, w_proj)) = crate::math::projected(&p, current)
+        {
+            let r0 = V(
+                p[0][0] - u * p[2][0],
+                p[0][1] - u * p[2][1],
+                p[0][2] - u * p[2][2],
+            );
+            let r1 = V(
+                p[1][0] - v * p[2][0],
+                p[1][1] - v * p[2][1],
+                p[1][2] - v * p[2][2],
+            );
+            let n = V(p[0][0], p[0][1], p[0][2])
+                .cross(V(p[1][0], p[1][1], p[1][2]))
+                .unit();
+            let cols = [V(r0.0, r1.0, n.0), V(r0.1, r1.1, n.1), V(r0.2, r1.2, n.2)];
+            let det = cols[0].dot(cols[1].cross(cols[2]));
+            if det.abs() > 1e-12 {
+                let rhs = V((u - cx) * w_proj, (v - cy) * w_proj, 0.);
+                let delta = M(cols, V::default()).inv_dir(rhs);
+                if delta.len().is_finite() && delta.len() < 2.5 {
+                    return Ok(Some(current + delta));
+                }
+            }
+        }
+        Ok(None)
+    }
+    pub fn anchor_report(&self, worlds: &[World], min_conf: f64) -> R<J> {
+        let mut active_joints = BTreeSet::new();
+        let mut sum_w_err = 0.;
+        let mut sum_w = 0.;
+        let mut peak_px = 0.0f64;
+        for (f, w) in worlds.iter().enumerate() {
+            let t = self.frames[f];
+            for (p, view, _) in &self.views {
+                for (i, key) in &self.joints {
+                    if key.split('+').any(|k| !view.contains_key(k)) {
+                        continue;
+                    }
+                    let v = crate::tracks::track(view, key, t)?;
+                    if !v.0.is_finite() || !v.1.is_finite() || v.2 < min_conf {
+                        continue;
+                    }
+                    if let Some((x, y, _)) = crate::math::projected(p, w[*i].1) {
+                        let px = (v.0 - x).hypot(v.1 - y);
+                        let wt = v.2.clamp(0.05, 1.0);
+                        active_joints.insert(*i);
+                        sum_w_err += wt * px;
+                        sum_w += wt;
+                        peak_px = peak_px.max(px);
+                    }
+                }
+            }
+        }
+        Ok(obj([
+            ("views_used", num(self.views.len())),
+            ("active_joints", num(active_joints.len())),
+            ("min_confidence", J::Num(min_conf)),
+            (
+                "mean_weighted_reproj_px",
+                J::Num(if sum_w > 0. { sum_w_err / sum_w } else { 0. }),
+            ),
+            ("peak_weighted_reproj_px", J::Num(peak_px)),
+        ]))
     }
     fn errors(
         &self,
@@ -464,10 +616,33 @@ pub fn score(m: &Model, j: &J) -> R<J> {
     } else {
         Some(marker(m, &cfg["event_marker"], &base)?)
     };
+    let mut dyn_markers = Vec::new();
+    if j["markers"] != J::Null {
+        let mut counts = BTreeMap::<String, usize>::new();
+        for a in j["markers"].items()? {
+            let (id, off) = marker(m, a, &base)?;
+            let base_name = if let Ok(tip) = a["mesh_tip"].s() {
+                format!("{tip}:tip")
+            } else {
+                m.names[id].clone()
+            };
+            let n_seen = counts.entry(base_name.clone()).or_insert(0);
+            let label = if *n_seen == 0 {
+                base_name
+            } else {
+                format!("{base_name}#{}", *n_seen)
+            };
+            *n_seen += 1;
+            dyn_markers.push((label, id, off));
+        }
+    } else if let Some(mk) = event {
+        dyn_markers.push((m.names[mk.0].clone(), mk.0, mk.1));
+    }
     let floor = cfg["floor_y"].opt_f(0.)?;
     let expected = cfg["hit_frame"].u().ok();
     let game = cfg["game_duration_s"].f().ok();
     let mut prev = base.clone();
+    let mut worlds = Vec::with_capacity(n);
     let mut lastvel = vec![V::default(); m.names.len()];
     let mut event_speed = vec![];
     let mut event_peak = Peak::default();
@@ -580,6 +755,7 @@ pub fn score(m: &Model, j: &J) -> R<J> {
                 event_peak.see(speed, f)
             }
         }
+        worlds.push(w.clone());
         prev = w;
         crate::tick()?
     }
@@ -829,7 +1005,9 @@ pub fn score(m: &Model, j: &J) -> R<J> {
         }
         patches.insert(0,obj([("op",st("calibrate-camera")),("patch",patch),("reason",st(&format!("f0 silhouette centroid shifted by {drift:.2} px; calibrate cameras before pose fitting")))]));
     }
-    Ok(obj([
+    let dyn_out = crate::dynamics::analyze(m, j, &cfg, &worlds, fps, &dyn_markers)?;
+    patches.extend(dyn_out.suggested_patches);
+    let mut out = obj([
         ("status", st(overall)),
         ("suggested_patches", arr(patches)),
         ("warnings", arr(warnings)),
@@ -856,6 +1034,8 @@ pub fn score(m: &Model, j: &J) -> R<J> {
         ("duration_s", J::Num(clip.duration)),
         ("metrics", results),
         ("detail", detail),
+        ("arc_metrics", dyn_out.arc_metrics_json),
+        ("dynamics", dyn_out.dynamics_json),
         (
             "apparel_method",
             st(if surfaces.is_empty() {
@@ -866,7 +1046,65 @@ pub fn score(m: &Model, j: &J) -> R<J> {
                 "closed triangle surfaces and body capsules"
             }),
         ),
-    ]))
+    ]);
+    if j["framing_qa"] == J::Bool(true) || j["camera"] != J::Null || j["camera_keys"] != J::Null {
+        let mut fj = j.clone();
+        if let J::Obj(map) = &mut fj {
+            if !map.contains_key("start_frame") {
+                map.insert("start_frame".into(), num(0));
+            }
+            if !map.contains_key("end_frame") {
+                map.insert("end_frame".into(), num(n.saturating_sub(1)));
+            }
+        }
+        let clock = crate::vfx::Clock::from_job(&fj)?;
+        let (w_f, h_f) = crate::shot::dimensions(&fj)?;
+        let tl = crate::shot_beats::Timeline::new(&fj, m)?;
+        let model_arc = std::sync::Arc::new(Model {
+            deps: m.deps.clone(),
+            doc: m.doc.clone(),
+            bin: Vec::new(),
+            names: m.names.clone(),
+            parent: m.parent.clone(),
+            order: m.order.clone(),
+            rest: m.rest.clone(),
+            meshes: Vec::new(),
+        });
+        let _ = model_arc;
+        // Project via a zero-copy sample of views when m is already loaded:
+        let actor_ref: [(&Model, &crate::shot_beats::Timeline); 1] = [(m, &tl)];
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let world_rest = m.world(&m.rest);
+        for mesh in &m.meshes {
+            for p in mesh.skin(&world_rest) {
+                tl.bounds(p, &mut lo, &mut hi);
+            }
+        }
+        let lo_v = V::from(lo);
+        let hi_v = V::from(hi);
+        let mut samples = Vec::with_capacity(n);
+        for f in 0..n {
+            let sim_t = clock.at(f as f64 / fps);
+            let (ws, ps) = tl.at(m, sim_t);
+            let subj = crate::shot::SubjectFrame::from_actor(m, &ws, ps, lo_v, hi_v, None);
+            let view =
+                crate::shot::evaluate_camera(&fj, f as f64, fps, &subj, V::default(), w_f, h_f)?;
+            samples.push(crate::framing::FrameCameraSample {
+                frame: f,
+                view,
+                cut_before: false,
+            });
+        }
+        let floor_y = if fj["floor"] == J::Bool(true) || fj["floor_y"] != J::Null {
+            Some(fj["floor_y"].opt_f(lo[1])?)
+        } else {
+            None
+        };
+        out["framing_qa"] =
+            crate::framing::analyze_shot(&actor_ref, &samples, fps, &clock, floor_y, &fj)?;
+    }
+    Ok(out)
 }
 pub fn diff(m: &Model, j: &J) -> R<J> {
     let cs = j["clips"].items()?;
@@ -972,6 +1210,7 @@ fn diff_pair(m: &Model, j: &J, a: &Take, b: &Take) -> R<J> {
     ]))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measure_geometry(
     m: &Model,
     w: &World,
@@ -1062,6 +1301,7 @@ fn measure_fidelity(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rate_metrics(
     j: &J,
     cfg: &J,

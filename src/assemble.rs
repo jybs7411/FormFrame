@@ -217,6 +217,7 @@ impl<'a> Transfer<'a> {
             .iter()
             .map(|(id, bind)| prop_world[*id].mul(*bind))
             .collect();
+        let mut neg_det = 0usize;
         let mut deltas: Vec<_> = mesh
             .targets
             .iter()
@@ -262,7 +263,11 @@ impl<'a> Transfer<'a> {
             let [x, y, z] = relative.0;
             let cofactors = M([y.cross(z), z.cross(x), x.cross(y)], V::default());
             let raw_normal = cofactors.dir(mesh.normals[i]);
-            let scale = if x.dot(y.cross(z)) < 0. { -1. } else { 1. } / raw_normal.len().max(1e-15);
+            let det = x.dot(y.cross(z));
+            if det < 0.0 {
+                neg_det += 1;
+            }
+            let scale = if det < 0. { -1. } else { 1. } / raw_normal.len().max(1e-15);
             let n = raw_normal * scale;
             for ((pos, norm), (dp, dn)) in mesh.targets.iter().zip(&mut deltas) {
                 if let Some(d) = pos.get(i) {
@@ -305,13 +310,36 @@ impl<'a> Transfer<'a> {
             ("WEIGHTS_0", weights, "VEC4", 5126),
         ] {
             let id = accessor(doc, bin, &data, ty, count, component)?;
-            if k == "POSITION" {
-                if let J::Arr(v) = &mut doc["accessors"] {
-                    v[id.u()?]["min"] = nums(lo);
-                    v[id.u()?]["max"] = nums(hi)
-                }
+            if k == "POSITION"
+                && let J::Arr(v) = &mut doc["accessors"]
+            {
+                v[id.u()?]["min"] = nums(lo);
+                v[id.u()?]["max"] = nums(hi)
             }
             attrs[k] = id;
+        }
+        if neg_det * 2 > count && prim["mode"].opt_u(4)? == 4 && !mesh.triangles.is_empty() {
+            let use_u32 = count > u16::MAX as usize;
+            let comp = if use_u32 { 5125 } else { 5123 };
+            let mut idx_bytes =
+                Vec::with_capacity(mesh.triangles.len() * 3 * if use_u32 { 4 } else { 2 });
+            for &[a, b, c] in &mesh.triangles {
+                for v in [a, c, b] {
+                    if use_u32 {
+                        idx_bytes.extend(u32::try_from(v)?.to_le_bytes());
+                    } else {
+                        idx_bytes.extend(u16::try_from(v)?.to_le_bytes());
+                    }
+                }
+            }
+            prim["indices"] = accessor(
+                doc,
+                bin,
+                &idx_bytes,
+                "SCALAR",
+                mesh.triangles.len() * 3,
+                comp,
+            )?;
         }
         Ok(())
     }
@@ -324,19 +352,18 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let mut hidden = 0;
     for name in j["hide_meshes"].list()? {
         let i = base.id(name.s()?)?;
-        if let J::Arr(v) = &mut doc["nodes"] {
-            if let J::Obj(n) = &mut v[i] {
-                if let Some(mesh) = n.remove("mesh") {
-                    hidden += base.doc["meshes"]
-                        .items()?
-                        .get(mesh.u()?)
-                        .ok_or("invalid mesh")?["primitives"]
-                        .items()?
-                        .len();
-                    n.remove("skin");
-                    n.remove("weights");
-                }
-            }
+        if let J::Arr(v) = &mut doc["nodes"]
+            && let J::Obj(n) = &mut v[i]
+            && let Some(mesh) = n.remove("mesh")
+        {
+            hidden += base.doc["meshes"]
+                .items()?
+                .get(mesh.u()?)
+                .ok_or("invalid mesh")?["primitives"]
+                .items()?
+                .len();
+            n.remove("skin");
+            n.remove("weights");
         }
     }
     let scene = doc["scene"].opt_u(0)?;

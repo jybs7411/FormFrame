@@ -1,18 +1,26 @@
 use crate::{R, fail, json::*};
 use std::{collections::BTreeSet, path::Path};
-pub fn fields(v: &J, s: &J, defs: &J, name: &str) -> R<()> {
+fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
     if let Ok(key) = s["$ref"].s() {
-        return fields(v, &defs[key.rsplit('/').next().unwrap_or("")], defs, name);
+        return fields(
+            v,
+            &defs[key.rsplit('/').next().unwrap_or("")],
+            defs,
+            name,
+            allow_refs,
+        );
     }
-    if v.s().is_ok_and(|v| v.starts_with('@')) {
+    if allow_refs && v.s().is_ok_and(|s| s.starts_with('@') && s != "@rest") {
         return Ok(());
     }
-    if let Ok(options) = s["oneOf"].items() {
-        if !options.iter().any(|a| fields(v, a, defs, name).is_ok()) {
-            return fail(&format!(
-                "{name}: value does not match any documented shape; see tool describe"
-            ));
-        }
+    if let Ok(options) = s["oneOf"].items()
+        && !options
+            .iter()
+            .any(|a| fields(v, a, defs, name, allow_refs).is_ok())
+    {
+        return fail(&format!(
+            "{name}: value does not match any documented shape; see tool describe"
+        ));
     }
     let matches = match s["type"].s().unwrap_or("") {
         "string" => v.s().is_ok(),
@@ -43,10 +51,10 @@ pub fn fields(v: &J, s: &J, defs: &J, name: &str) -> R<()> {
     {
         return fail(&format!("{name}: string too short"));
     }
-    if let Ok(opts) = s["enum"].items() {
-        if !opts.contains(v) {
-            return fail(&format!("{name}: choose one of {}", s["enum"].dump()));
-        }
+    if let Ok(opts) = s["enum"].items()
+        && !opts.contains(v)
+    {
+        return fail(&format!("{name}: choose one of {}", s["enum"].dump()));
     }
     if let Ok(a) = v.items() {
         if a.len() < s["minItems"].opt_u(0)? || a.len() > s["maxItems"].opt_u(u32::MAX as usize)? {
@@ -59,7 +67,7 @@ pub fn fields(v: &J, s: &J, defs: &J, name: &str) -> R<()> {
         }
         if s["items"] != J::Null {
             for (i, v) in a.iter().enumerate() {
-                fields(v, &s["items"], defs, &format!("{name}[{i}]"))?
+                fields(v, &s["items"], defs, &format!("{name}[{i}]"), allow_refs)?
             }
         }
     }
@@ -74,15 +82,27 @@ pub fn fields(v: &J, s: &J, defs: &J, name: &str) -> R<()> {
             if *field == J::Null && s["additionalProperties"] == J::Bool(false) {
                 return fail(&format!("{name}: unknown field '{k}'; check tool describe"));
             }
-            if *v != J::Null && *field != J::Null {
-                fields(v, field, defs, &format!("{name}.{k}"))?
+            if *v != J::Null {
+                if *field != J::Null {
+                    fields(v, field, defs, &format!("{name}.{k}"), allow_refs)?;
+                } else if s["additionalProperties"].obj().is_ok() {
+                    fields(
+                        v,
+                        &s["additionalProperties"],
+                        defs,
+                        &format!("{name}.{k}"),
+                        allow_refs,
+                    )?;
+                }
             }
         }
     }
     Ok(())
 }
-pub fn inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
+
+pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
     let op = j["op"].s()?;
+    let mut paths = Vec::new();
     for k in [
         "model",
         "high",
@@ -106,28 +126,22 @@ pub fn inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
             continue;
         }
         if let Ok(p) = j[k].s() {
-            if !p.starts_with('@') && !planned.contains(p) && !Path::new(p).is_file() {
-                return fail(&format!("{k}: missing input {p}; provide an existing file"));
-            }
+            paths.push((
+                format!("{k}: missing input {p}; provide an existing file"),
+                p.to_owned(),
+            ));
         }
     }
     if !crate::shot::tracks_only(j)
         && let Ok(p) = j["background"]["image"].s()
-        && !p.starts_with('@')
-        && !planned.contains(p)
-        && !Path::new(p).is_file()
     {
-        return fail(&format!("missing background image {p}"));
+        paths.push((format!("missing background image {p}"), p.to_owned()));
     }
     for k in ["views", "views2d"] {
         if let J::Obj(views) = &j[k] {
             for value in views.values() {
-                if let Ok(p) = value.s()
-                    && !p.starts_with('@')
-                    && !planned.contains(p)
-                    && !Path::new(p).is_file()
-                {
-                    return fail(&format!("{k}: missing input {p}"));
+                if let Ok(p) = value.s() {
+                    paths.push((format!("{k}: missing input {p}"), p.to_owned()));
                 }
             }
         }
@@ -140,7 +154,9 @@ pub fn inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
         .chain(j["vfx_trails"].list()?)
         .chain(j["vfx_particles"].list()?)
         .chain(j["attach"].list()?)
+        .chain(j["cuts"].list()?)
         .chain(std::iter::once(&j["layer"]))
+        .chain(std::iter::once(&j["look_at"]["target_actor"]))
     {
         for (src, key) in [
             (c, "texture"),
@@ -151,10 +167,17 @@ pub fn inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
             (&c["overlay"], "cameras"),
         ] {
             if let Ok(p) = src[key].s() {
-                if !p.starts_with('@') && !planned.contains(p) && !Path::new(p).is_file() {
-                    return fail(&format!("comparison {key} missing: {p}"));
-                }
+                paths.push((format!("comparison {key} missing: {p}"), p.to_owned()));
             }
+        }
+    }
+    Ok(paths)
+}
+
+pub fn inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
+    for (err_msg, p) in collect_input_paths(j)? {
+        if !p.starts_with('@') && !planned.contains(&p) && !Path::new(&p).is_file() {
+            return fail(&err_msg);
         }
     }
     Ok(())
@@ -198,6 +221,14 @@ pub fn async_inputs(j: &J, planned: &BTreeSet<String>) -> R<()> {
 }
 
 pub fn request(j: &J) -> R<()> {
+    request_inner(j, false)
+}
+
+pub fn request_template(j: &J) -> R<()> {
+    request_inner(j, true)
+}
+
+fn request_inner(j: &J, allow_refs: bool) -> R<()> {
     static DESC: std::sync::OnceLock<J> = std::sync::OnceLock::new();
     let schema = DESC.get_or_init(|| {
         parse(include_bytes!(concat!(env!("OUT_DIR"), "/job.schema.json"))).unwrap()
@@ -218,7 +249,7 @@ pub fn request(j: &J) -> R<()> {
             return fail(&format!("{op}: missing required field '{name}'"));
         }
     }
-    fields(j, spec, &schema["$defs"], op)?;
+    fields(j, spec, &schema["$defs"], op, allow_refs || op == "batch")?;
     if matches!(op, "silhouette-fit" | "calibrate-camera") && j["pyramid"].items().is_ok() {
         crate::silhouette::pyramid(j)?;
     }
@@ -229,6 +260,36 @@ pub fn request(j: &J) -> R<()> {
         for tr in j["vfx_trails"].list()? {
             if tr["bone"] == J::Null && (tr["from_bone"] == J::Null || tr["to_bone"] == J::Null) {
                 return fail("trail needs bone or both from_bone and to_bone");
+            }
+        }
+        for e in j["vfx_particles"].list()? {
+            if e["pos"] != J::Null && e["attach"] != J::Null {
+                return fail("particle cannot specify both pos and attach");
+            }
+            if e["pos"] == J::Null && e["attach"] == J::Null && e["trigger"] == J::Null {
+                return fail("particle needs pos, attach, or trigger");
+            }
+        }
+        for item in j["vfx_trails"]
+            .list()?
+            .iter()
+            .chain(j["vfx_particles"].list()?)
+            .chain(j["ghost_trail"].list()?)
+            .chain(j["impact_frames"].list()?)
+        {
+            if item["trigger"] != J::Null && crate::batch::dependencies(&item["trigger"]).is_empty()
+            {
+                let trig = &item["trigger"];
+                match trig["kind"].s()? {
+                    "on_contact" | "on_hitstop" => {}
+                    "bone_speed_above" => {
+                        let th = trig["threshold"].f()?;
+                        if !th.is_finite() || th <= 0.0 {
+                            return fail("bone_speed_above threshold must be positive");
+                        }
+                    }
+                    other => return fail(&format!("unknown VFX trigger kind '{other}'")),
+                }
             }
         }
         if ["point_lights", "spot_lights", "light_keys"]
@@ -246,15 +307,21 @@ pub fn request(j: &J) -> R<()> {
             crate::material::Materials::validate_overrides(j)?;
         }
         if crate::shot::tracks_only(j) {
-            if j["camera_out"] == J::Null && j["light_track_out"] == J::Null {
-                return fail("empty passes require a track output");
+            if j["camera_out"] == J::Null
+                && j["light_track_out"] == J::Null
+                && j["framing_qa"] != J::Bool(true)
+            {
+                return fail("empty passes require a track output or framing_qa: true");
             }
         } else if j["output"] == J::Null {
             return fail("shot requires output");
         }
     }
-    if op == "shot" && j["model"] == J::Null && j["actors"].list()?.is_empty() {
-        return fail("shot needs a model or actors");
+    if (op == "shot" || op == "framing-qa")
+        && j["model"] == J::Null
+        && j["actors"].list()?.is_empty()
+    {
+        return fail("shot/framing-qa needs a model or actors");
     }
     if let Ok(limit) = j["texture_max"].u() {
         texture_limit(limit)?;
@@ -315,5 +382,36 @@ mod tests {
             job[name] = parse(value.as_bytes()).unwrap();
             assert!(request(&job).is_err(), "{name} accepted {value}");
         }
+    }
+
+    #[test]
+    fn non_batch_rejects_at_refs_and_validates_additional_properties() {
+        let bad_frame =
+            parse(br#"{"op":"shot","model":"actor.glb","output":"f.png","frame":"@invalid"}"#)
+                .unwrap();
+        assert!(request(&bad_frame).is_err());
+        let bad_tone = parse(
+            br#"{"op":"shot","model":"actor.glb","output":"f.png","frame":0,"tonemap_mode":"@bogus"}"#,
+        )
+        .unwrap();
+        assert!(request(&bad_tone).is_err());
+
+        let tmpl = parse(
+            br#"{"op":"shot","model":"@prev.product","output":"@planned","frame":"@prev.frame"}"#,
+        )
+        .unwrap();
+        assert!(request_template(&tmpl).is_ok());
+
+        let rest_clip = parse(
+            br#"{"op":"shot","model":"actor.glb","clip":"@rest","frame":0,"output":"f.png"}"#,
+        )
+        .unwrap();
+        assert!(request(&rest_clip).is_ok());
+
+        let bad_bw = parse(
+            br#"{"op":"score","model":"actor.glb","video":"v.mp4","bone_weights":{"hips":"nan"}}"#,
+        )
+        .unwrap();
+        assert!(request(&bad_bw).is_err());
     }
 }

@@ -155,6 +155,11 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         && j["auto_align_frames"] == J::Bool(true)
         && j["source_frames"] == J::Null
         && j["retime"] == J::Null;
+    let kp_weight = j["keypoint_weight"].opt_f(0.15)?;
+    let kp_min_conf = j["keypoint_confidence_min"].opt_f(0.15)?;
+    if !(0.0..=1.0).contains(&kp_min_conf) {
+        return fail("keypoint_confidence_min must be 0..=1");
+    }
     let levels = pyramid(j)?;
     spec["work_size"] = num(levels[0]);
     let mut reference = Reference::read(&spec, n, fps, auto)?;
@@ -376,7 +381,8 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
             symmetry: &symmetry,
             symmetry_weight: j["symmetry_weight"].opt_f(0.)?,
             guidance: guide.as_ref(),
-            kp_weight: j["keypoint_weight"].opt_f(0.15)?,
+            kp_weight,
+            kp_min_conf,
             rest: &rest,
         };
         let workspace = reference.panels.len() * size * size * 46
@@ -477,6 +483,7 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         }
     }
     let mut poses = vec![];
+    let mut fitted_worlds = Vec::with_capacity(n);
     let mut before = vec![];
     let mut after = vec![];
     let mut shift_before = vec![];
@@ -604,6 +611,7 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
         ]));
         after.push(iou);
         shift_after.push(d);
+        fitted_worlds.push(w);
     }
     export_animation(
         m,
@@ -683,6 +691,12 @@ pub fn fit(m: &Model, j: &J) -> R<J> {
     result["mean_shift_after_px"] = J::Num(mean(&shift_after));
     if auto || direct {
         result["matched_source_frames"] = arr(matched.into_iter().map(num));
+    }
+    if let Some(g) = &guide
+        && g.has_views2d()
+        && kp_weight > 0.
+    {
+        result["keypoint_anchor_report"] = g.anchor_report(&fitted_worlds, kp_min_conf)?;
     }
     Ok(result)
 }

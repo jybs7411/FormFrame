@@ -30,6 +30,7 @@ pub(super) struct Finish {
     wear: Option<f64>,
     wetness: Option<f64>,
     dado_height: Option<f64>,
+    npr: NprOverride,
 }
 pub(super) struct Rule<'a> {
     pattern: String,
@@ -77,7 +78,54 @@ fn matches(pattern: &str, s: &str) -> bool {
     }
     p[i..].iter().all(|&c| c == '*')
 }
+#[derive(Clone, Copy)]
+pub(crate) struct GpuFinishDesc {
+    pub shader_id: u8,
+    pub color: Option<[f64; 3]>,
+    pub secondary_color: Option<[f64; 3]>,
+    pub rough: Option<f64>,
+    pub metal: Option<f64>,
+    pub emission: Option<[f64; 3]>,
+    pub strength: Option<f64>,
+    pub scale: Option<f64>,
+    pub sheen: Option<f64>,
+    pub wear: Option<f64>,
+    pub wetness: Option<f64>,
+    pub dado_height: Option<f64>,
+    pub npr: NprOverride,
+}
 impl Finish {
+    pub(super) fn gpu_desc(&self) -> GpuFinishDesc {
+        let shader_id = match self.shader {
+            Shader::Standard => 0,
+            Shader::Wood => 1,
+            Shader::Plaster => 2,
+            Shader::Fabric => 3,
+            Shader::Glass => 4,
+            Shader::Mirror => 5,
+            Shader::Concrete => 6,
+            Shader::WetConcrete => 7,
+            Shader::WeatheredWall => 8,
+            Shader::BrushedMetal => 9,
+            Shader::PaintedMetal => 10,
+            Shader::BuildingFacade => 11,
+        };
+        GpuFinishDesc {
+            shader_id,
+            color: self.color,
+            secondary_color: self.secondary_color,
+            rough: self.rough,
+            metal: self.metal,
+            emission: self.emission,
+            strength: self.strength,
+            scale: self.scale,
+            sheen: self.sheen,
+            wear: self.wear,
+            wetness: self.wetness,
+            dado_height: self.dado_height,
+            npr: self.npr,
+        }
+    }
     pub(super) fn matched(rules: &[Rule], names: [&str; 3]) -> R<Option<Self>> {
         let mut finish = None;
         let names = names.map(str::to_lowercase);
@@ -134,7 +182,7 @@ impl Finish {
                     self.wear = Some(0.20);
                 }
                 "painted_steel" => {
-                    self.shader = Shader::BrushedMetal;
+                    self.shader = Shader::PaintedMetal;
                     self.color = Some([0.26, 0.30, 0.32]);
                     self.rough = Some(0.46);
                     self.metal = Some(0.35);
@@ -235,9 +283,11 @@ impl Finish {
                 *slot = Some(c);
             }
         }
+        self.npr.update(j)?;
         Ok(())
     }
     pub(super) fn apply(&self, surface: &mut Surface, p: V, n: &mut V) {
+        self.npr.apply_to(&mut surface.npr);
         if let Some(c) = self.color {
             surface.base = c;
         }
@@ -312,7 +362,7 @@ impl Finish {
         struct Eval {
             rgb: [f64; 3],
             rough: f64,
-            height: f64,
+            dh_dq: V,
             metal: Option<f64>,
             emit: Option<[f64; 3]>,
         }
@@ -325,317 +375,554 @@ impl Finish {
             h ^= h >> 27;
             (h & 0x00ff_ffff) as f64 / 16_777_215.0
         };
-        let profile = |q: V| -> Eval {
-            let u = q.dot(axes.0);
-            let v = q.dot(axes.1);
-            match self.shader {
-                Shader::Wood => {
-                    let row = (v / 0.18).floor();
-                    let u = u / 1.3 + 0.5 * row.rem_euclid(2.);
-                    let edge = |x: f64| (x - x.round()).abs();
-                    let seam = (edge(u) * 1.3).min(edge(v / 0.18) * 0.18);
-                    let joint = (seam / 0.004).clamp(0., 1.);
-                    let grain = fbm(V(u * 2.2, v * 45. + row * 13., q.1 * 2.));
-                    let tone = (0.78 + grain * 0.42) * (0.58 + 0.42 * joint);
-                    Eval {
-                        rgb: base_color.map(|c| c * tone),
-                        rough: (base_rough + (1. - tone) * 0.28).clamp(0.02, 1.),
-                        height: 0.0025 * grain + 0.003 * joint,
-                        metal: None,
-                        emit: None,
-                    }
+        let strength = self.strength.unwrap_or(bump);
+        let need_bump = strength > 0.;
+        let eps = 0.001;
+        let q = p;
+        let u = q.dot(axes.0);
+        let v = q.dot(axes.1);
+        let ev = match self.shader {
+            Shader::Wood => {
+                let row = (v / 0.18).floor();
+                let up = u / 1.3 + 0.5 * row.rem_euclid(2.);
+                let edge = |x: f64| (x - x.round()).abs();
+                let joint_at = |qq: V| {
+                    let uu = qq.dot(axes.0);
+                    let vv = qq.dot(axes.1);
+                    let r = (vv / 0.18).floor();
+                    let up_q = uu / 1.3 + 0.5 * r.rem_euclid(2.);
+                    let seam = (edge(up_q) * 1.3).min(edge(vv / 0.18) * 0.18);
+                    (seam / 0.004).clamp(0., 1.)
+                };
+                let joint = joint_at(q);
+                let (grain, g_grain) = fbm_grad(V(up * 2.2, v * 45. + row * 13., q.1 * 2.));
+                let tone = (0.78 + grain * 0.42) * (0.58 + 0.42 * joint);
+                let dh_dq = if need_bump {
+                    let dh_grain = axes.0 * (g_grain.0 * 2.2 / 1.3)
+                        + axes.1 * (g_grain.1 * 45.)
+                        + V::Y * (g_grain.2 * 2.);
+                    let j_dt = (joint_at(q + t * eps) - joint) / eps;
+                    let j_db = (joint_at(q + b * eps) - joint) / eps;
+                    dh_grain * 0.0025 + (t * j_dt + b * j_db) * 0.003
+                } else {
+                    V::default()
+                };
+                Eval {
+                    rgb: base_color.map(|c| c * tone),
+                    rough: (base_rough + (1. - tone) * 0.28).clamp(0.02, 1.),
+                    dh_dq,
+                    metal: None,
+                    emit: None,
                 }
-                Shader::Plaster => {
-                    let fine = noise(q * 95.);
-                    let tone = 0.94 + 0.12 * fbm(q * 1.7);
-                    Eval {
-                        rgb: base_color.map(|c| c * tone),
-                        rough: (base_rough + (1. - tone) * 0.28).clamp(0.02, 1.),
-                        height: fine * 0.0014,
-                        metal: None,
-                        emit: None,
-                    }
+            }
+            Shader::Plaster => {
+                let (fine, fine_g) = if need_bump {
+                    noise_grad(q * 95.)
+                } else {
+                    (noise(q * 95.), V::default())
+                };
+                let _ = fine;
+                let tone = 0.94 + 0.12 * fbm(q * 1.7);
+                Eval {
+                    rgb: base_color.map(|c| c * tone),
+                    rough: (base_rough + (1. - tone) * 0.28).clamp(0.02, 1.),
+                    dh_dq: fine_g * (95. * 0.0014),
+                    metal: None,
+                    emit: None,
                 }
-                Shader::Fabric => {
-                    let warp = (u * std::f64::consts::TAU * 85.).sin();
-                    let weft = (v * std::f64::consts::TAU * 85.).sin();
-                    let tone = 0.95 + 0.05 * warp * weft;
-                    Eval {
-                        rgb: base_color.map(|c| c * tone),
-                        rough: (base_rough + (1. - tone) * 0.28).clamp(0.02, 1.),
-                        height: 0.0009 * (warp + weft + warp * weft),
-                        metal: None,
-                        emit: None,
-                    }
+            }
+            Shader::Fabric => {
+                let k = std::f64::consts::TAU * 85.;
+                let warp_v = (u * k).sin();
+                let weft_v = (v * k).sin();
+                let tone = 0.95 + 0.05 * warp_v * weft_v;
+                let dh_dq = if need_bump {
+                    let du = k * (u * k).cos();
+                    let dv = k * (v * k).cos();
+                    (axes.0 * (du * (1. + weft_v)) + axes.1 * (dv * (1. + warp_v))) * 0.0009
+                } else {
+                    V::default()
+                };
+                Eval {
+                    rgb: base_color.map(|c| c * tone),
+                    rough: (base_rough + (1. - tone) * 0.28).clamp(0.02, 1.),
+                    dh_dq,
+                    metal: None,
+                    emit: None,
                 }
-                Shader::Concrete | Shader::WetConcrete => {
-                    let cw = q + warp(q * 0.75) * 0.38;
-                    let blotch = fbm5(cw * 0.85 + V(1.3, 0.7, -2.1));
-                    let mottle = fbm(q * 3.4 + V(-2.3, 1.1, 0.9));
-                    let sand = noise(q * 28.);
-                    let grit = noise(q * 64.);
-                    let crack = smoothstep(0.75, 0.94, ridged_fbm(q * 1.75 + V(-0.9, 1.4, 2.2)));
-                    let joint_u = ((u / 1.8) - (u / 1.8).round()).abs() * 1.8;
-                    let joint_v = ((v / 2.2) - (v / 2.2).round()).abs() * 2.2;
-                    let seam = (joint_u.min(joint_v) / 0.006).clamp(0., 1.);
-                    let mold_mask = smoothstep(0.42, 0.76, blotch);
-                    let mold = 1. - wear * 0.44 * mold_mask;
-                    let crack_dark = 1. - wear * 0.42 * crack;
-                    let mut dry_tone =
-                        (0.78 + 0.22 * blotch + 0.14 * mottle + 0.08 * sand + 0.04 * grit)
-                            * mold
-                            * crack_dark
-                            * (0.64 + 0.36 * seam);
-                    let y_w = q.1 / scale;
-                    if !matches!(self.shader, Shader::WetConcrete) {
-                        if is_horiz {
-                            let leak = smoothstep(
-                                0.50,
-                                0.78,
-                                fbm5(V(q.0 * 1.1 + 1.9, q.1, q.2 * 0.9 - 1.4)),
-                            );
-                            let pit =
-                                smoothstep(0.76, 0.90, noise(q * 18.) * 0.6 + fbm(q * 4.5) * 0.4);
-                            dry_tone *= (1. - wear * 0.34 * leak) * (1. - wear * 0.18 * pit);
-                        } else {
-                            let sw = warp(q * 0.8);
-                            let runoff = noise(V(u * 6.5 + sw.0 * 1.5, q.1 * 0.22, v * 0.35));
-                            let bottom_grime = 1. - smoothstep(0.0, 0.45, y_w.max(0.));
-                            dry_tone *= 1.
-                                - wear
-                                    * (0.30 * smoothstep(0.46, 0.85, runoff) + 0.24 * bottom_grime);
-                        }
-                    }
-                    let mut rgb = [
-                        base_color[0] * dry_tone * (1. - wear * 0.08 * mold_mask),
-                        base_color[1] * dry_tone * (1. - wear * 0.04 * mold_mask),
-                        base_color[2] * dry_tone * (1. - wear * 0.12 * mold_mask),
-                    ];
-                    let mut rough_val =
-                        (base_rough + (0.60 - blotch) * 0.14 + 0.08 * crack).clamp(0.10, 0.98);
-                    let mut height = 0.0018 * sand + 0.0007 * grit + 0.0014 * mottle
-                        - 0.0042 * crack
-                        + 0.0020 * seam;
-                    if matches!(self.shader, Shader::WetConcrete) {
-                        let pw = q + warp(q * 0.62) * 0.42;
-                        let puddle_field =
-                            fbm5(V(pw.0 * 0.50 + 2.4, pw.1 * 0.28, pw.2 * 0.58 - 1.3));
-                        let thresh = 0.61 - wetness * 0.35;
-                        let wet_core = smoothstep(thresh, thresh + 0.22, puddle_field);
-                        let damp_film = smoothstep(thresh - 0.22, thresh + 0.12, puddle_field);
-                        let wet_rim = damp_film * (1. - wet_core);
-                        let gutter_grime = smoothstep(0.86, 1.24, world_p.0.abs());
-                        let track =
-                            1. - wear * 0.18 * (1. - smoothstep(0.0, 0.85, world_p.0.abs()));
-                        let water_darken = (1.
-                            - 0.30 * wet_core
-                            - 0.16 * damp_film
-                            - 0.10 * wet_rim
-                            - 0.18 * gutter_grime)
-                            * track;
-                        rgb = [
-                            rgb[0] * water_darken,
-                            rgb[1] * water_darken * (1. - 0.04 * gutter_grime),
-                            rgb[2] * water_darken * (1. - 0.08 * gutter_grime),
-                        ];
-                        let damp_rough =
-                            (rough_val + (0.34 - rough_val) * damp_film + (0.5 - mottle) * 0.10)
-                                .clamp(0.18, 0.94);
-                        rough_val = damp_rough + (0.045 - damp_rough) * wet_core;
-                        height = height * (1. - 0.84 * wet_core) * (1. - 0.32 * damp_film)
-                            - 0.0005 * wet_rim;
-                    }
-                    Eval {
-                        rgb,
-                        rough: rough_val.clamp(0.03, 1.),
-                        height,
-                        metal: None,
-                        emit: None,
-                    }
-                }
-                Shader::WeatheredWall => {
-                    let y_w = q.1 / scale;
-                    let sw = warp(q * 0.85);
-                    let stain_field = fbm5(V(
-                        q.0 * 1.15 + sw.0 * 0.42,
-                        q.1 * 0.34,
-                        q.2 * 1.15 + sw.2 * 0.42,
-                    ));
-                    let streak_b = noise(V(u * 4.8 + sw.0 * 1.2, q.1 * 0.24, v * 0.25));
-                    let streak_f = noise(V(u * 14. + sw.0 * 1.8, q.1 * 0.40, v * 0.4));
-                    let fine = noise(q * 38.);
-                    let grit_w = noise(q * 92.);
-                    let crack = smoothstep(0.77, 0.95, ridged_fbm(q * 2.2 + V(2.1, -0.7, 1.3)));
-                    let pw = q + warp(q * 0.95) * 0.28;
-                    let macro_peel = fbm5(V(pw.0 * 1.45 + 3.7, pw.1 * 1.65, pw.2 * 1.45 - 2.4));
-                    let fracture = ridged_fbm(q * 3.6 + V(-1.2, 0.9, 2.1));
-                    let chip_teeth = noise(q * 36.);
-                    let flake_signal =
-                        macro_peel + (fracture - 0.5) * 0.30 + (chip_teeth - 0.5) * 0.14;
-                    let dado_y = self.dado_height.unwrap_or(1.12);
-                    let is_dado =
-                        self.secondary_color.is_some() && y_w < dado_y + (macro_peel - 0.5) * 0.035;
-                    let damp_zone = (1. - smoothstep(0.0, 0.42, y_w.max(0.))) * 0.16
-                        + (1. - smoothstep(0.0, 0.13, (y_w - dado_y).abs())) * 0.13
-                        + smoothstep(2.35, 2.75, y_w) * 0.12;
-                    let cut = (0.83 - wear * 0.13 - damp_zone).clamp(0.55, 0.90);
-                    let peel = smoothstep(cut, cut + 0.022, flake_signal);
-                    let lip = smoothstep(cut - 0.024, cut, flake_signal) * (1. - peel);
-                    let undercut = smoothstep(cut, cut + 0.032, flake_signal)
-                        * (1. - smoothstep(cut + 0.032, cut + 0.068, flake_signal));
-                    let paint_rgb = if is_dado {
-                        self.secondary_color.unwrap_or(base_color)
-                    } else {
-                        base_color
-                    };
-                    let rising_damp = 1. - wear * 0.32 * (1. - smoothstep(0.0, 0.35, y_w.max(0.)));
-                    let ceil_soot = 1. - wear * 0.24 * smoothstep(2.38, 2.76, y_w);
-                    let stain_k = wear * smoothstep(0.46, 0.80, stain_field);
-                    let drip = (1.
-                        - wear
-                            * (0.20 * smoothstep(0.46, 0.84, streak_b)
-                                + 0.14 * smoothstep(0.48, 0.86, streak_f))
-                            * (0.65 + 0.35 * (1. - smoothstep(0.0, 1.4, (y_w - 0.5).max(0.)))))
-                        * rising_damp
-                        * ceil_soot;
-                    let crack_dark = 1. - wear * 0.30 * crack;
-                    let exposed_base = if is_dado {
-                        [0.18, 0.19, 0.17]
-                    } else {
-                        [0.24, 0.23, 0.20]
-                    };
-                    let mortar_grit = 0.72 + 0.26 * fbm(q * 8.5) + 0.14 * noise(q * 52.);
-                    let mut rgb = [0.; 3];
-                    let stain_tint = [0.82, 0.80, 0.64];
-                    for i in 0..3 {
-                        let coated = paint_rgb[i]
-                            * (0.86 + 0.16 * stain_field)
-                            * (1. - stain_k * (1. - stain_tint[i]) * 0.75)
-                            * drip
-                            * crack_dark
-                            + 0.04 * lip * paint_rgb[i].max(0.15);
-                        let under = exposed_base[i]
-                            * mortar_grit
-                            * crack_dark
-                            * rising_damp
-                            * (1. - 0.34 * undercut);
-                        rgb[i] = (coated + (under - coated) * peel).clamp(0., 1.);
-                    }
-                    let coat_rough = if is_dado {
-                        (base_rough * 0.66).clamp(0.28, 0.88)
-                    } else {
-                        base_rough
-                    };
-                    let rough_val = (coat_rough
-                        + (0.94 - coat_rough) * peel
-                        + 0.12 * (1. - drip)
-                        + 0.08 * crack)
-                        .clamp(0.05, 1.);
-                    let height =
-                        0.0011 * fine + 0.0005 * grit_w + 0.0024 * (1. - peel) + 0.0018 * lip
-                            - 0.0022 * crack
-                            + 0.0007 * stain_field;
-                    Eval {
-                        rgb,
-                        rough: rough_val,
-                        height,
-                        metal: None,
-                        emit: None,
-                    }
-                }
-                Shader::BrushedMetal => {
-                    let vert_grain = axes.1.1 > 0.5;
-                    let (bu, bv) = if vert_grain { (v, u) } else { (u, v) };
-                    let brush = noise(V(bu * 145., bv * 5.5, q.2 * 14.));
-                    let grain = noise(V(bu * 230., bv * 11., q.0 * 6.));
-                    let scratch = smoothstep(
-                        0.84,
-                        0.97,
-                        ridged(V((u + v * 0.65) * 18., (v - u * 0.65) * 2.5, q.2 * 8.)),
-                    );
-                    let smudge = fbm5(q * 2.4 + V(-1.4, 0.8, 2.5));
-                    let patina = 1. - wear * 0.38 * smoothstep(0.42, 0.78, smudge);
-                    let tone =
-                        (0.84 + 0.20 * brush + 0.06 * grain) * patina * (1. + 0.14 * scratch);
-                    let rust = wear * 0.30 * smoothstep(0.56, 0.86, smudge);
-                    let mut rgb = base_color.map(|c| c * tone);
-                    rgb[0] = (rgb[0] + rust * 0.08).min(1.);
-                    rgb[1] = (rgb[1] * (1. - rust * 0.24)).max(0.);
-                    rgb[2] = (rgb[2] * (1. - rust * 0.38)).max(0.);
-                    let rough_val = (base_rough
-                        + (0.5 - brush) * 0.14
-                        + wear * 0.24 * smoothstep(0.46, 0.82, smudge)
-                        - 0.10 * scratch)
-                        .clamp(0.14, 0.68);
-                    Eval {
-                        rgb,
-                        rough: rough_val,
-                        height: 0.0005 * brush + 0.00025 * grain - 0.0009 * scratch,
-                        metal: None,
-                        emit: None,
-                    }
-                }
-                Shader::PaintedMetal => {
-                    let y_w = q.1 / scale;
-                    let dust = fbm5(q * 2.3 + V(0.7, -1.5, 2.9));
-                    let enamel = noise(q * 58.);
-                    let sw = warp(q * 1.1);
-                    let rain = noise(V(u * 8. + sw.0 * 1.4, q.1 * 0.35, v * 0.3));
-                    let handle_smudge = (1. - smoothstep(0.0, 0.38, (y_w - 1.05).abs()))
-                        * smoothstep(0.44, 0.78, fbm(q * 4.2));
-                    let scuff = smoothstep(
-                        0.90,
-                        0.985,
-                        ridged(V((u + v * 0.7) * 38., (v - u * 0.7) * 16., q.2 * 12.)),
-                    );
-                    let chip_sig = fbm5(q * 3.2 + V(-2.1, 1.4, 0.8)) * 0.74
-                        + ridged_fbm(q * 5.2 + V(1.3, -0.8, 2.2)) * 0.26;
-                    let edge_bias = (1. - smoothstep(0.0, 0.22, y_w.max(0.))) * 0.08
-                        + (1. - smoothstep(0.0, 0.30, (y_w - 1.0).abs())) * 0.05;
-                    let chip_cut = (0.83 - wear * 0.10 - edge_bias).clamp(0.62, 0.90);
-                    let chip = smoothstep(chip_cut, chip_cut + 0.025, chip_sig);
-                    let dust_k = wear * smoothstep(0.45, 0.78, dust);
-                    let rust_k = wear * smoothstep(0.56, 0.85, rain) * 0.45;
-                    let paint_tone = (0.88 + 0.12 * enamel)
-                        * (1. - dust_k * 0.26)
-                        * (1. - wear * 0.28 * handle_smudge)
-                        * (1. - rust_k * 0.45)
-                        * (1. + 0.04 * scuff);
-                    let bare_steel = [0.09, 0.075, 0.068];
-                    let mut rgb = [0.; 3];
-                    for i in 0..3 {
-                        let coated = (base_color[i] * paint_tone
-                            + if i == 0 { rust_k * 0.06 } else { 0. })
-                        .clamp(0., 1.);
-                        let under = bare_steel[i] * (0.8 + 0.35 * enamel);
-                        rgb[i] = coated + (under - coated) * chip;
-                    }
-                    let rough_val =
-                        (base_rough + dust_k * 0.22 + wear * 0.18 * handle_smudge + chip * 0.26
-                            - scuff * 0.05)
-                            .clamp(0.14, 0.92);
-                    let metal_val = (base_metal * (1. - dust_k * 0.45) + chip * 0.38).clamp(0., 1.);
-                    Eval {
-                        rgb,
-                        rough: rough_val,
-                        height: 0.0005 * enamel + 0.0014 * (1. - chip) - 0.00035 * scuff,
-                        metal: Some(metal_val),
-                        emit: None,
-                    }
-                }
-                Shader::BuildingFacade => {
+            }
+            Shader::Concrete | Shader::WetConcrete => {
+                let cw = q + warp(q * 0.75) * 0.38;
+                let blotch = fbm5(cw * 0.85 + V(1.3, 0.7, -2.1));
+                let (mottle, mottle_g) = if need_bump {
+                    fbm_grad(q * 3.4 + V(-2.3, 1.1, 0.9))
+                } else {
+                    (fbm(q * 3.4 + V(-2.3, 1.1, 0.9)), V::default())
+                };
+                let (sand, sand_g) = if need_bump {
+                    noise_grad(q * 28.)
+                } else {
+                    (noise(q * 28.), V::default())
+                };
+                let (grit, grit_g) = if need_bump {
+                    noise_grad(q * 64.)
+                } else {
+                    (noise(q * 64.), V::default())
+                };
+                let (crack_raw, crack_raw_g) = if need_bump {
+                    ridged_fbm_grad(q * 1.75 + V(-0.9, 1.4, 2.2))
+                } else {
+                    (ridged_fbm(q * 1.75 + V(-0.9, 1.4, 2.2)), V::default())
+                };
+                let crack = smoothstep(0.75, 0.94, crack_raw);
+                let seam_at = |qq: V| {
+                    let uu = qq.dot(axes.0);
+                    let vv = qq.dot(axes.1);
+                    let joint_u = ((uu / 1.8) - (uu / 1.8).round()).abs() * 1.8;
+                    let joint_v = ((vv / 2.2) - (vv / 2.2).round()).abs() * 2.2;
+                    (joint_u.min(joint_v) / 0.006).clamp(0., 1.)
+                };
+                let seam = seam_at(q);
+                let mold_mask = smoothstep(0.42, 0.76, blotch);
+                let mold = 1. - wear * 0.44 * mold_mask;
+                let crack_dark = 1. - wear * 0.42 * crack;
+                let mut dry_tone =
+                    (0.78 + 0.22 * blotch + 0.14 * mottle + 0.08 * sand + 0.04 * grit)
+                        * mold
+                        * crack_dark
+                        * (0.64 + 0.36 * seam);
+                let y_w = q.1 / scale;
+                if !matches!(self.shader, Shader::WetConcrete) {
                     if is_horiz {
-                        let roof_tex = 0.72 + 0.38 * fbm(q * 0.45 + V(1.1, 0.0, -2.3));
-                        return Eval {
-                            rgb: base_color.map(|c| c * roof_tex),
-                            rough: 0.92,
-                            height: 0.0015 * roof_tex,
-                            metal: Some(0.02),
-                            emit: None,
-                        };
+                        let leak =
+                            smoothstep(0.50, 0.78, fbm5(V(q.0 * 1.1 + 1.9, q.1, q.2 * 0.9 - 1.4)));
+                        let pit = smoothstep(0.76, 0.90, noise(q * 18.) * 0.6 + fbm(q * 4.5) * 0.4);
+                        dry_tone *= (1. - wear * 0.34 * leak) * (1. - wear * 0.18 * pit);
+                    } else {
+                        let sw = warp(q * 0.8);
+                        let runoff = noise(V(u * 6.5 + sw.0 * 1.5, q.1 * 0.22, v * 0.35));
+                        let bottom_grime = 1. - smoothstep(0.0, 0.45, y_w.max(0.));
+                        dry_tone *= 1.
+                            - wear * (0.30 * smoothstep(0.46, 0.85, runoff) + 0.24 * bottom_grime);
                     }
-                    let bw = 3.2 / scale;
-                    let fh = 2.85 / scale;
+                }
+                let mut rgb = [
+                    base_color[0] * dry_tone * (1. - wear * 0.08 * mold_mask),
+                    base_color[1] * dry_tone * (1. - wear * 0.04 * mold_mask),
+                    base_color[2] * dry_tone * (1. - wear * 0.12 * mold_mask),
+                ];
+                let mut rough_val =
+                    (base_rough + (0.60 - blotch) * 0.14 + 0.08 * crack).clamp(0.10, 0.98);
+                let base_h = 0.0018 * sand + 0.0007 * grit + 0.0014 * mottle - 0.0042 * crack
+                    + 0.0020 * seam;
+                let mut dh_dq = if need_bump {
+                    let seam_dt = (seam_at(q + t * eps) - seam) / eps;
+                    let seam_db = (seam_at(q + b * eps) - seam) / eps;
+                    let crack_g = crack_raw_g * (smoothstep_deriv(0.75, 0.94, crack_raw) * 1.75);
+                    sand_g * (0.0018 * 28.) + grit_g * (0.0007 * 64.) + mottle_g * (0.0014 * 3.4)
+                        - crack_g * 0.0042
+                        + (t * seam_dt + b * seam_db) * 0.0020
+                } else {
+                    V::default()
+                };
+                if matches!(self.shader, Shader::WetConcrete) {
+                    let pw_off = warp(q * 0.62) * 0.42;
+                    let pw = q + pw_off;
+                    let pf_arg = V(pw.0 * 0.50 + 2.4, pw.1 * 0.28, pw.2 * 0.58 - 1.3);
+                    let (puddle_field, pf_raw_g) = if need_bump {
+                        fbm5_grad(pf_arg)
+                    } else {
+                        (fbm5(pf_arg), V::default())
+                    };
+                    let thresh = 0.61 - wetness * 0.35;
+                    let wet_core = smoothstep(thresh, thresh + 0.22, puddle_field);
+                    let damp_film = smoothstep(thresh - 0.22, thresh + 0.12, puddle_field);
+                    let wet_rim = damp_film * (1. - wet_core);
+                    let gutter_grime = smoothstep(0.86, 1.24, world_p.0.abs());
+                    let track = 1. - wear * 0.18 * (1. - smoothstep(0.0, 0.85, world_p.0.abs()));
+                    let water_darken = (1.
+                        - 0.30 * wet_core
+                        - 0.16 * damp_film
+                        - 0.10 * wet_rim
+                        - 0.18 * gutter_grime)
+                        * track;
+                    rgb = [
+                        rgb[0] * water_darken,
+                        rgb[1] * water_darken * (1. - 0.04 * gutter_grime),
+                        rgb[2] * water_darken * (1. - 0.08 * gutter_grime),
+                    ];
+                    let damp_rough =
+                        (rough_val + (0.34 - rough_val) * damp_film + (0.5 - mottle) * 0.10)
+                            .clamp(0.18, 0.94);
+                    rough_val = damp_rough + (0.045 - damp_rough) * wet_core;
+                    if need_bump {
+                        let pf_g = V(pf_raw_g.0 * 0.50, pf_raw_g.1 * 0.28, pf_raw_g.2 * 0.58);
+                        let wc_g = pf_g * smoothstep_deriv(thresh, thresh + 0.22, puddle_field);
+                        let df_g =
+                            pf_g * smoothstep_deriv(thresh - 0.22, thresh + 0.12, puddle_field);
+                        let wr_g = df_g * (1. - wet_core) - wc_g * damp_film;
+                        let a = 1. - 0.84 * wet_core;
+                        let bm = 1. - 0.32 * damp_film;
+                        dh_dq = dh_dq * (a * bm)
+                            - wc_g * (0.84 * base_h * bm)
+                            - df_g * (0.32 * base_h * a)
+                            - wr_g * 0.0005;
+                    }
+                }
+                Eval {
+                    rgb,
+                    rough: rough_val.clamp(0.03, 1.),
+                    dh_dq,
+                    metal: None,
+                    emit: None,
+                }
+            }
+            Shader::WeatheredWall => {
+                let y_w = q.1 / scale;
+                let sw = warp(q * 0.85);
+                let stain_arg = V(
+                    q.0 * 1.15 + sw.0 * 0.42,
+                    q.1 * 0.34,
+                    q.2 * 1.15 + sw.2 * 0.42,
+                );
+                let (stain_field, stain_raw_g) = if need_bump {
+                    fbm5_grad(stain_arg)
+                } else {
+                    (fbm5(stain_arg), V::default())
+                };
+                let streak_b = noise(V(u * 4.8 + sw.0 * 1.2, q.1 * 0.24, v * 0.25));
+                let streak_f = noise(V(u * 14. + sw.0 * 1.8, q.1 * 0.40, v * 0.4));
+                let (fine, fine_g) = if need_bump {
+                    noise_grad(q * 38.)
+                } else {
+                    (noise(q * 38.), V::default())
+                };
+                let (grit_w, grit_g) = if need_bump {
+                    noise_grad(q * 92.)
+                } else {
+                    (noise(q * 92.), V::default())
+                };
+                let (crack_raw, crack_raw_g) = if need_bump {
+                    ridged_fbm_grad(q * 2.2 + V(2.1, -0.7, 1.3))
+                } else {
+                    (ridged_fbm(q * 2.2 + V(2.1, -0.7, 1.3)), V::default())
+                };
+                let crack = smoothstep(0.77, 0.95, crack_raw);
+                let pw_off = warp(q * 0.95) * 0.28;
+                let pw = q + pw_off;
+                let mp_arg = V(pw.0 * 1.45 + 3.7, pw.1 * 1.65, pw.2 * 1.45 - 2.4);
+                let (macro_peel, mp_raw_g) = if need_bump {
+                    fbm5_grad(mp_arg)
+                } else {
+                    (fbm5(mp_arg), V::default())
+                };
+                let (fracture, frac_raw_g) = if need_bump {
+                    ridged_fbm_grad(q * 3.6 + V(-1.2, 0.9, 2.1))
+                } else {
+                    (ridged_fbm(q * 3.6 + V(-1.2, 0.9, 2.1)), V::default())
+                };
+                let (chip_teeth, teeth_g) = if need_bump {
+                    noise_grad(q * 36.)
+                } else {
+                    (noise(q * 36.), V::default())
+                };
+                let _ = (fine, grit_w);
+                let flake_signal = macro_peel + (fracture - 0.5) * 0.30 + (chip_teeth - 0.5) * 0.14;
+                let dado_y = self.dado_height.unwrap_or(1.12);
+                let is_dado =
+                    self.secondary_color.is_some() && y_w < dado_y + (macro_peel - 0.5) * 0.035;
+                let damp_zone = (1. - smoothstep(0.0, 0.42, y_w.max(0.))) * 0.16
+                    + (1. - smoothstep(0.0, 0.13, (y_w - dado_y).abs())) * 0.13
+                    + smoothstep(2.35, 2.75, y_w) * 0.12;
+                let cut = (0.83 - wear * 0.13 - damp_zone).clamp(0.55, 0.90);
+                let peel = smoothstep(cut, cut + 0.022, flake_signal);
+                let lip_lo = smoothstep(cut - 0.024, cut, flake_signal);
+                let lip = lip_lo * (1. - peel);
+                let undercut = smoothstep(cut, cut + 0.032, flake_signal)
+                    * (1. - smoothstep(cut + 0.032, cut + 0.068, flake_signal));
+                let paint_rgb = if is_dado {
+                    self.secondary_color.unwrap_or(base_color)
+                } else {
+                    base_color
+                };
+                let rising_damp = 1. - wear * 0.32 * (1. - smoothstep(0.0, 0.35, y_w.max(0.)));
+                let ceil_soot = 1. - wear * 0.24 * smoothstep(2.38, 2.76, y_w);
+                let stain_k = wear * smoothstep(0.46, 0.80, stain_field);
+                let drip = (1.
+                    - wear
+                        * (0.20 * smoothstep(0.46, 0.84, streak_b)
+                            + 0.14 * smoothstep(0.48, 0.86, streak_f))
+                        * (0.65 + 0.35 * (1. - smoothstep(0.0, 1.4, (y_w - 0.5).max(0.)))))
+                    * rising_damp
+                    * ceil_soot;
+                let crack_dark = 1. - wear * 0.30 * crack;
+                let exposed_base = if is_dado {
+                    [0.18, 0.19, 0.17]
+                } else {
+                    [0.24, 0.23, 0.20]
+                };
+                let mortar_grit = 0.72 + 0.26 * fbm(q * 8.5) + 0.14 * noise(q * 52.);
+                let mut rgb = [0.; 3];
+                let stain_tint = [0.82, 0.80, 0.64];
+                for i in 0..3 {
+                    let coated = paint_rgb[i]
+                        * (0.86 + 0.16 * stain_field)
+                        * (1. - stain_k * (1. - stain_tint[i]) * 0.75)
+                        * drip
+                        * crack_dark
+                        + 0.04 * lip * paint_rgb[i].max(0.15);
+                    let under = exposed_base[i]
+                        * mortar_grit
+                        * crack_dark
+                        * rising_damp
+                        * (1. - 0.34 * undercut);
+                    rgb[i] = (coated + (under - coated) * peel).clamp(0., 1.);
+                }
+                let coat_rough = if is_dado {
+                    (base_rough * 0.66).clamp(0.28, 0.88)
+                } else {
+                    base_rough
+                };
+                let rough_val =
+                    (coat_rough + (0.94 - coat_rough) * peel + 0.12 * (1. - drip) + 0.08 * crack)
+                        .clamp(0.05, 1.);
+                let dh_dq = if need_bump {
+                    let stain_g = V(
+                        stain_raw_g.0 * 1.15,
+                        stain_raw_g.1 * 0.34,
+                        stain_raw_g.2 * 1.15,
+                    );
+                    let mp_g = V(mp_raw_g.0 * 1.45, mp_raw_g.1 * 1.65, mp_raw_g.2 * 1.45);
+                    let crack_g = crack_raw_g * (smoothstep_deriv(0.77, 0.95, crack_raw) * 2.2);
+                    let flake_g = mp_g + frac_raw_g * (0.30 * 3.6) + teeth_g * (0.14 * 36.);
+                    let mut damp_dy = 0.0;
+                    if y_w > 0. {
+                        damp_dy += -smoothstep_deriv(0.0, 0.42, y_w) * 0.16;
+                    }
+                    let dy_dado = y_w - dado_y;
+                    if dy_dado.abs() > 1e-9 {
+                        damp_dy +=
+                            -smoothstep_deriv(0.0, 0.13, dy_dado.abs()) * 0.13 * dy_dado.signum();
+                    }
+                    damp_dy += smoothstep_deriv(2.35, 2.75, y_w) * 0.12;
+                    let cut_unclamped = 0.83 - wear * 0.13 - damp_zone;
+                    let cut_g = if (0.55..0.90).contains(&cut_unclamped) {
+                        V(0., -damp_dy / scale, 0.)
+                    } else {
+                        V::default()
+                    };
+                    let d_peel_arg = flake_g - cut_g;
+                    let peel_g = d_peel_arg * smoothstep_deriv(cut, cut + 0.022, flake_signal);
+                    let lip_lo_g = d_peel_arg * smoothstep_deriv(cut - 0.024, cut, flake_signal);
+                    let lip_g = lip_lo_g * (1. - peel) - peel_g * lip_lo;
+                    fine_g * (0.0011 * 38.) + grit_g * (0.0005 * 92.) - peel_g * 0.0024
+                        + lip_g * 0.0018
+                        - crack_g * 0.0022
+                        + stain_g * 0.0007
+                } else {
+                    V::default()
+                };
+                Eval {
+                    rgb,
+                    rough: rough_val,
+                    dh_dq,
+                    metal: None,
+                    emit: None,
+                }
+            }
+            Shader::BrushedMetal => {
+                let vert_grain = axes.1.1 > 0.5;
+                let (bu, bv, ax_u, ax_v) = if vert_grain {
+                    (v, u, axes.1, axes.0)
+                } else {
+                    (u, v, axes.0, axes.1)
+                };
+                let brush_arg = V(bu * 145. + 0.137, bv * 5.5, q.2 * 14.);
+                let (brush, brush_g) = if need_bump {
+                    noise_grad(brush_arg)
+                } else {
+                    (noise(brush_arg), V::default())
+                };
+                let grain_arg = V(bu * 230. + 0.271, bv * 11., q.0 * 6.);
+                let (grain, grain_g) = if need_bump {
+                    noise_grad(grain_arg)
+                } else {
+                    (noise(grain_arg), V::default())
+                };
+                let _ = grain;
+                let sc_arg = V((u + v * 0.65) * 18., (v - u * 0.65) * 2.5, q.2 * 8.);
+                let (sc_raw, sc_raw_g) = if need_bump {
+                    ridged_grad(sc_arg)
+                } else {
+                    (ridged(sc_arg), V::default())
+                };
+                let scratch = smoothstep(0.84, 0.97, sc_raw);
+                let smudge = fbm5(q * 2.4 + V(-1.4, 0.8, 2.5));
+                let patina = 1. - wear * 0.38 * smoothstep(0.42, 0.78, smudge);
+                let tone = (0.84 + 0.20 * brush + 0.06 * grain) * patina * (1. + 0.14 * scratch);
+                let rust = wear * 0.30 * smoothstep(0.56, 0.86, smudge);
+                let mut rgb = base_color.map(|c| c * tone);
+                rgb[0] = (rgb[0] + rust * 0.08).min(1.);
+                rgb[1] = (rgb[1] * (1. - rust * 0.24)).max(0.);
+                rgb[2] = (rgb[2] * (1. - rust * 0.38)).max(0.);
+                let rough_val = (base_rough
+                    + (0.5 - brush) * 0.14
+                    + wear * 0.24 * smoothstep(0.46, 0.82, smudge)
+                    - 0.10 * scratch)
+                    .clamp(0.14, 0.68);
+                let dh_dq = if need_bump {
+                    let b_q = ax_u * (brush_g.0 * 145.)
+                        + ax_v * (brush_g.1 * 5.5)
+                        + V(0., 0., brush_g.2 * 14.);
+                    let g_q = ax_u * (grain_g.0 * 230.)
+                        + ax_v * (grain_g.1 * 11.)
+                        + V(grain_g.2 * 6., 0., 0.);
+                    let sd = smoothstep_deriv(0.84, 0.97, sc_raw);
+                    let sc_q = ((axes.0 + axes.1 * 0.65) * (sc_raw_g.0 * 18.)
+                        + (axes.1 - axes.0 * 0.65) * (sc_raw_g.1 * 2.5)
+                        + V(0., 0., sc_raw_g.2 * 8.))
+                        * sd;
+                    b_q * 0.0005 + g_q * 0.00025 - sc_q * 0.0009
+                } else {
+                    V::default()
+                };
+                Eval {
+                    rgb,
+                    rough: rough_val,
+                    dh_dq,
+                    metal: None,
+                    emit: None,
+                }
+            }
+            Shader::PaintedMetal => {
+                let y_w = q.1 / scale;
+                let dust = fbm5(q * 2.3 + V(0.7, -1.5, 2.9));
+                let (enamel, enamel_g) = if need_bump {
+                    noise_grad(q * 58.)
+                } else {
+                    (noise(q * 58.), V::default())
+                };
+                let sw = warp(q * 1.1);
+                let rain = noise(V(u * 8. + sw.0 * 1.4, q.1 * 0.35, v * 0.3));
+                let handle_smudge = (1. - smoothstep(0.0, 0.38, (y_w - 1.05).abs()))
+                    * smoothstep(0.44, 0.78, fbm(q * 4.2));
+                let sc_arg = V((u + v * 0.7) * 38., (v - u * 0.7) * 16., q.2 * 12.);
+                let (sc_raw, sc_raw_g) = if need_bump {
+                    ridged_grad(sc_arg)
+                } else {
+                    (ridged(sc_arg), V::default())
+                };
+                let scuff = smoothstep(0.90, 0.985, sc_raw);
+                let (cs0, cs0_g) = if need_bump {
+                    fbm5_grad(q * 3.2 + V(-2.1, 1.4, 0.8))
+                } else {
+                    (fbm5(q * 3.2 + V(-2.1, 1.4, 0.8)), V::default())
+                };
+                let (cs1, cs1_g) = if need_bump {
+                    ridged_fbm_grad(q * 5.2 + V(1.3, -0.8, 2.2))
+                } else {
+                    (ridged_fbm(q * 5.2 + V(1.3, -0.8, 2.2)), V::default())
+                };
+                let chip_sig = cs0 * 0.74 + cs1 * 0.26;
+                let edge_bias = (1. - smoothstep(0.0, 0.22, y_w.max(0.))) * 0.08
+                    + (1. - smoothstep(0.0, 0.30, (y_w - 1.0).abs())) * 0.05;
+                let chip_cut = (0.83 - wear * 0.10 - edge_bias).clamp(0.62, 0.90);
+                let chip = smoothstep(chip_cut, chip_cut + 0.025, chip_sig);
+                let dust_k = wear * smoothstep(0.45, 0.78, dust);
+                let rust_k = wear * smoothstep(0.56, 0.85, rain) * 0.45;
+                let paint_tone = (0.88 + 0.12 * enamel)
+                    * (1. - dust_k * 0.26)
+                    * (1. - wear * 0.28 * handle_smudge)
+                    * (1. - rust_k * 0.45)
+                    * (1. + 0.04 * scuff);
+                let bare_steel = [0.09, 0.075, 0.068];
+                let mut rgb = [0.; 3];
+                for i in 0..3 {
+                    let coated = (base_color[i] * paint_tone
+                        + if i == 0 { rust_k * 0.06 } else { 0. })
+                    .clamp(0., 1.);
+                    let under = bare_steel[i] * (0.8 + 0.35 * enamel);
+                    rgb[i] = coated + (under - coated) * chip;
+                }
+                let rough_val =
+                    (base_rough + dust_k * 0.22 + wear * 0.18 * handle_smudge + chip * 0.26
+                        - scuff * 0.05)
+                        .clamp(0.14, 0.92);
+                let metal_val = (base_metal * (1. - dust_k * 0.45) + chip * 0.38).clamp(0., 1.);
+                let dh_dq = if need_bump {
+                    let sc_q = ((axes.0 + axes.1 * 0.7) * (sc_raw_g.0 * 38.)
+                        + (axes.1 - axes.0 * 0.7) * (sc_raw_g.1 * 16.)
+                        + V(0., 0., sc_raw_g.2 * 12.))
+                        * smoothstep_deriv(0.90, 0.985, sc_raw);
+                    let mut edge_dy = 0.0;
+                    if y_w > 0. {
+                        edge_dy += -smoothstep_deriv(0.0, 0.22, y_w) * 0.08;
+                    }
+                    let dy_m = y_w - 1.0;
+                    if dy_m.abs() > 1e-9 {
+                        edge_dy += -smoothstep_deriv(0.0, 0.30, dy_m.abs()) * 0.05 * dy_m.signum();
+                    }
+                    let cut_unclamped = 0.83 - wear * 0.10 - edge_bias;
+                    let cut_g = if (0.62..0.90).contains(&cut_unclamped) {
+                        V(0., -edge_dy / scale, 0.)
+                    } else {
+                        V::default()
+                    };
+                    let sig_g = cs0_g * (0.74 * 3.2) + cs1_g * (0.26 * 5.2);
+                    let chip_g =
+                        (sig_g - cut_g) * smoothstep_deriv(chip_cut, chip_cut + 0.025, chip_sig);
+                    enamel_g * (0.0005 * 58.) - chip_g * 0.0014 - sc_q * 0.00035
+                } else {
+                    V::default()
+                };
+                Eval {
+                    rgb,
+                    rough: rough_val,
+                    dh_dq,
+                    metal: Some(metal_val),
+                    emit: None,
+                }
+            }
+            Shader::BuildingFacade => {
+                if is_horiz {
+                    let (roof_tex, roof_g) = if need_bump {
+                        fbm_grad(q * 0.45 + V(1.1, 0.0, -2.3))
+                    } else {
+                        (fbm(q * 0.45 + V(1.1, 0.0, -2.3)), V::default())
+                    };
+                    let roof_val = 0.72 + 0.38 * roof_tex;
+                    Eval {
+                        rgb: base_color.map(|c| c * roof_val),
+                        rough: 0.92,
+                        dh_dq: roof_g * (0.45 * 0.38 * 0.0015),
+                        metal: Some(0.02),
+                        emit: None,
+                    }
+                } else {
+                    let bw = 3.2;
+                    let fh = 2.85;
+                    let facade_geom_h = |qq: V| {
+                        let uc = qq.dot(axes.0) / bw;
+                        let vc = qq.dot(axes.1) / fh;
+                        let lu_q = uc - uc.floor();
+                        let lv_q = vc - vc.floor();
+                        if lu_q < 0.16 || lu_q > 0.84 || lv_q < 0.24 || lv_q > 0.84 {
+                            return (0.010 * (if lv_q < 0.24 { 1.0 } else { 0.85 }), true);
+                        }
+                        let wuq = (lu_q - 0.16) / 0.68;
+                        let wvq = (lv_q - 0.24) / 0.60;
+                        if wuq < 0.05
+                            || wuq > 0.95
+                            || wvq < 0.06
+                            || wvq > 0.94
+                            || (wuq - 0.50).abs() < 0.025
+                            || (wvq - 0.34).abs() < 0.022
+                        {
+                            (0.002, false)
+                        } else {
+                            (-0.007, false)
+                        }
+                    };
                     let u_cell = u / bw;
                     let v_cell = v / fh;
                     let bx = u_cell.floor() as i64;
@@ -649,211 +936,106 @@ impl Finish {
                     } else {
                         4
                     };
-                    let wall_tex =
-                        0.78 + 0.28 * fbm(q * 0.55 + V(2.3, 1.1, -1.7)) + 0.08 * noise(q * 4.5);
-                    if lu < 0.16 || lu > 0.84 || lv < 0.24 || lv > 0.84 {
+                    let (gh0, on_wall) = facade_geom_h(q);
+                    if on_wall {
+                        let (w0, w0_g) = if need_bump {
+                            fbm_grad(q * 0.55 + V(2.3, 1.1, -1.7))
+                        } else {
+                            (fbm(q * 0.55 + V(2.3, 1.1, -1.7)), V::default())
+                        };
+                        let (w1, w1_g) = if need_bump {
+                            noise_grad(q * 4.5)
+                        } else {
+                            (noise(q * 4.5), V::default())
+                        };
+                        let wall_tex = 0.78 + 0.28 * w0 + 0.08 * w1;
                         let undercut = if lv > 0.76 && lv <= 0.84 && lu > 0.16 && lu < 0.84 {
                             0.62
                         } else {
                             1.0
                         };
-                        return Eval {
+                        let dh_dq = if need_bump {
+                            let gt = (facade_geom_h(q + t * eps).0 - gh0) / eps;
+                            let gb = (facade_geom_h(q + b * eps).0 - gh0) / eps;
+                            (w0_g * (0.28 * 0.55) + w1_g * (0.08 * 4.5)) * 0.0012
+                                + (t * gt + b * gb)
+                        } else {
+                            V::default()
+                        };
+                        Eval {
                             rgb: base_color.map(|c| c * wall_tex * undercut),
                             rough: 0.90,
-                            height: 0.010 * (if lv < 0.24 { 1.0 } else { 0.85 })
-                                + 0.0012 * wall_tex,
+                            dh_dq,
                             metal: Some(0.04),
                             emit: None,
-                        };
-                    }
-                    let wu = (lu - 0.16) / 0.68;
-                    let wv = (lv - 0.24) / 0.60;
-                    if wu < 0.05
-                        || wu > 0.95
-                        || wv < 0.06
-                        || wv > 0.94
-                        || (wu - 0.50).abs() < 0.025
-                        || (wv - 0.34).abs() < 0.022
-                    {
-                        return Eval {
-                            rgb: [0.012, 0.014, 0.018],
-                            rough: 0.55,
-                            height: 0.002,
-                            metal: Some(0.35),
-                            emit: None,
-                        };
-                    }
-                    let h0 = cell_hash(bx, fy, face_id);
-                    let h1 = cell_hash(bx + 17, fy * 3 - 5, face_id + 11);
-                    let h2 = cell_hash(bx - 29, fy * 7 + 13, face_id + 23);
-                    let lit_prob = wear.clamp(0.02, 0.65);
-                    if h0 < lit_prob {
-                        let tint = if h1 < 0.52 {
-                            [1.00, 0.68, 0.30]
-                        } else if h1 < 0.80 {
-                            [0.95, 0.86, 0.64]
-                        } else {
-                            [0.42, 0.64, 0.98]
-                        };
-                        let curtain = 0.70 + 0.30 * ((wu * 9.0 + h2 * 6.28).sin() * 0.5 + 0.5);
-                        let lamp_grad = 0.58 + 0.52 * wv;
-                        let power = (0.55 + 0.85 * h2) * curtain * lamp_grad;
-                        let em = tint.map(|c| c * power);
-                        Eval {
-                            rgb: tint.map(|c| c * 0.24 * curtain),
-                            rough: 0.18,
-                            height: -0.007,
-                            metal: Some(0.0),
-                            emit: Some(em),
                         }
                     } else {
-                        Eval {
-                            rgb: [0.015, 0.026, 0.045],
-                            rough: 0.14,
-                            height: -0.007,
-                            metal: Some(0.10),
-                            emit: None,
+                        let wu = (lu - 0.16) / 0.68;
+                        let wv = (lv - 0.24) / 0.60;
+                        let dh_dq = if need_bump {
+                            let gt = (facade_geom_h(q + t * eps).0 - gh0) / eps;
+                            let gb = (facade_geom_h(q + b * eps).0 - gh0) / eps;
+                            t * gt + b * gb
+                        } else {
+                            V::default()
+                        };
+                        if wu < 0.05
+                            || wu > 0.95
+                            || wv < 0.06
+                            || wv > 0.94
+                            || (wu - 0.50).abs() < 0.025
+                            || (wv - 0.34).abs() < 0.022
+                        {
+                            Eval {
+                                rgb: [0.012, 0.014, 0.018],
+                                rough: 0.55,
+                                dh_dq,
+                                metal: Some(0.35),
+                                emit: None,
+                            }
+                        } else {
+                            let h0 = cell_hash(bx, fy, face_id);
+                            let h1 = cell_hash(bx + 17, fy * 3 - 5, face_id + 11);
+                            let h2 = cell_hash(bx - 29, fy * 7 + 13, face_id + 23);
+                            let lit_prob = wear.clamp(0.02, 0.65);
+                            if h0 < lit_prob {
+                                let tint = if h1 < 0.52 {
+                                    [1.00, 0.68, 0.30]
+                                } else if h1 < 0.80 {
+                                    [0.95, 0.86, 0.64]
+                                } else {
+                                    [0.42, 0.64, 0.98]
+                                };
+                                let curtain = 0.70
+                                    + 0.30
+                                        * ((wu * 9.0 + h2 * std::f64::consts::TAU).sin() * 0.5
+                                            + 0.5);
+                                let lamp_grad = 0.58 + 0.52 * wv;
+                                let power = (0.55 + 0.85 * h2) * curtain * lamp_grad;
+                                let em = tint.map(|c| c * power);
+                                Eval {
+                                    rgb: tint.map(|c| c * 0.24 * curtain),
+                                    rough: 0.18,
+                                    dh_dq,
+                                    metal: Some(0.0),
+                                    emit: Some(em),
+                                }
+                            } else {
+                                Eval {
+                                    rgb: [0.015, 0.026, 0.045],
+                                    rough: 0.14,
+                                    dh_dq,
+                                    metal: Some(0.10),
+                                    emit: None,
+                                }
+                            }
                         }
                     }
                 }
-                _ => unreachable!(),
             }
+            _ => unreachable!(),
         };
         let _ = world_p;
-        let height_at = |q: V| -> f64 {
-            let u = q.dot(axes.0);
-            let v = q.dot(axes.1);
-            match self.shader {
-                Shader::Wood => {
-                    let row = (v / 0.18).floor();
-                    let u = u / 1.3 + 0.5 * row.rem_euclid(2.);
-                    let edge = |x: f64| (x - x.round()).abs();
-                    let seam = (edge(u) * 1.3).min(edge(v / 0.18) * 0.18);
-                    let joint = (seam / 0.004).clamp(0., 1.);
-                    let grain = fbm(V(u * 2.2, v * 45. + row * 13., q.1 * 2.));
-                    0.0025 * grain + 0.003 * joint
-                }
-                Shader::Plaster => noise(q * 95.) * 0.0014,
-                Shader::Fabric => {
-                    let warp = (u * std::f64::consts::TAU * 85.).sin();
-                    let weft = (v * std::f64::consts::TAU * 85.).sin();
-                    0.0009 * (warp + weft + warp * weft)
-                }
-                Shader::Concrete | Shader::WetConcrete => {
-                    let mottle = fbm(q * 3.4 + V(-2.3, 1.1, 0.9));
-                    let sand = noise(q * 28.);
-                    let grit = noise(q * 64.);
-                    let crack = smoothstep(0.75, 0.94, ridged_fbm(q * 1.75 + V(-0.9, 1.4, 2.2)));
-                    let joint_u = ((u / 1.8) - (u / 1.8).round()).abs() * 1.8;
-                    let joint_v = ((v / 2.2) - (v / 2.2).round()).abs() * 2.2;
-                    let seam = (joint_u.min(joint_v) / 0.006).clamp(0., 1.);
-                    let mut height = 0.0018 * sand + 0.0007 * grit + 0.0014 * mottle
-                        - 0.0042 * crack
-                        + 0.0020 * seam;
-                    if matches!(self.shader, Shader::WetConcrete) {
-                        let pw = q + warp(q * 0.62) * 0.42;
-                        let puddle_field =
-                            fbm5(V(pw.0 * 0.50 + 2.4, pw.1 * 0.28, pw.2 * 0.58 - 1.3));
-                        let thresh = 0.61 - wetness * 0.35;
-                        let wet_core = smoothstep(thresh, thresh + 0.22, puddle_field);
-                        let damp_film = smoothstep(thresh - 0.22, thresh + 0.12, puddle_field);
-                        let wet_rim = damp_film * (1. - wet_core);
-                        height = height * (1. - 0.84 * wet_core) * (1. - 0.32 * damp_film)
-                            - 0.0005 * wet_rim;
-                    }
-                    height
-                }
-                Shader::WeatheredWall => {
-                    let y_w = q.1 / scale;
-                    let sw = warp(q * 0.85);
-                    let stain_field = fbm5(V(
-                        q.0 * 1.15 + sw.0 * 0.42,
-                        q.1 * 0.34,
-                        q.2 * 1.15 + sw.2 * 0.42,
-                    ));
-                    let fine = noise(q * 38.);
-                    let grit_w = noise(q * 92.);
-                    let crack = smoothstep(0.77, 0.95, ridged_fbm(q * 2.2 + V(2.1, -0.7, 1.3)));
-                    let pw = q + warp(q * 0.95) * 0.28;
-                    let macro_peel = fbm5(V(pw.0 * 1.45 + 3.7, pw.1 * 1.65, pw.2 * 1.45 - 2.4));
-                    let fracture = ridged_fbm(q * 3.6 + V(-1.2, 0.9, 2.1));
-                    let chip_teeth = noise(q * 36.);
-                    let flake_signal =
-                        macro_peel + (fracture - 0.5) * 0.30 + (chip_teeth - 0.5) * 0.14;
-                    let dado_y = self.dado_height.unwrap_or(1.12);
-                    let damp_zone = (1. - smoothstep(0.0, 0.42, y_w.max(0.))) * 0.16
-                        + (1. - smoothstep(0.0, 0.13, (y_w - dado_y).abs())) * 0.13
-                        + smoothstep(2.35, 2.75, y_w) * 0.12;
-                    let cut = (0.83 - wear * 0.13 - damp_zone).clamp(0.55, 0.90);
-                    let peel = smoothstep(cut, cut + 0.022, flake_signal);
-                    let lip = smoothstep(cut - 0.024, cut, flake_signal) * (1. - peel);
-                    0.0011 * fine + 0.0005 * grit_w + 0.0024 * (1. - peel) + 0.0018 * lip
-                        - 0.0022 * crack
-                        + 0.0007 * stain_field
-                }
-                Shader::BrushedMetal => {
-                    let vert_grain = axes.1.1 > 0.5;
-                    let (bu, bv) = if vert_grain { (v, u) } else { (u, v) };
-                    let brush = noise(V(bu * 145., bv * 5.5, q.2 * 14.));
-                    let grain = noise(V(bu * 230., bv * 11., q.0 * 6.));
-                    let scratch = smoothstep(
-                        0.84,
-                        0.97,
-                        ridged(V((u + v * 0.65) * 18., (v - u * 0.65) * 2.5, q.2 * 8.)),
-                    );
-                    0.0005 * brush + 0.00025 * grain - 0.0009 * scratch
-                }
-                Shader::PaintedMetal => {
-                    let y_w = q.1 / scale;
-                    let enamel = noise(q * 58.);
-                    let scuff = smoothstep(
-                        0.90,
-                        0.985,
-                        ridged(V((u + v * 0.7) * 38., (v - u * 0.7) * 16., q.2 * 12.)),
-                    );
-                    let chip_sig = fbm5(q * 3.2 + V(-2.1, 1.4, 0.8)) * 0.74
-                        + ridged_fbm(q * 5.2 + V(1.3, -0.8, 2.2)) * 0.26;
-                    let edge_bias = (1. - smoothstep(0.0, 0.22, y_w.max(0.))) * 0.08
-                        + (1. - smoothstep(0.0, 0.30, (y_w - 1.0).abs())) * 0.05;
-                    let chip_cut = (0.83 - wear * 0.10 - edge_bias).clamp(0.62, 0.90);
-                    let chip = smoothstep(chip_cut, chip_cut + 0.025, chip_sig);
-                    0.0005 * enamel + 0.0014 * (1. - chip) - 0.00035 * scuff
-                }
-                Shader::BuildingFacade => {
-                    if is_horiz {
-                        let roof_tex = 0.72 + 0.38 * fbm(q * 0.45 + V(1.1, 0.0, -2.3));
-                        return 0.0015 * roof_tex;
-                    }
-                    let bw = 3.2 / scale;
-                    let fh = 2.85 / scale;
-                    let u_cell = u / bw;
-                    let v_cell = v / fh;
-                    let lu = u_cell - u_cell.floor();
-                    let lv = v_cell - v_cell.floor();
-                    if lu < 0.16 || lu > 0.84 || lv < 0.24 || lv > 0.84 {
-                        let wall_tex =
-                            0.78 + 0.28 * fbm(q * 0.55 + V(2.3, 1.1, -1.7)) + 0.08 * noise(q * 4.5);
-                        return 0.010 * (if lv < 0.24 { 1.0 } else { 0.85 }) + 0.0012 * wall_tex;
-                    }
-                    let wu = (lu - 0.16) / 0.68;
-                    let wv = (lv - 0.24) / 0.60;
-                    if wu < 0.05
-                        || wu > 0.95
-                        || wv < 0.06
-                        || wv > 0.94
-                        || (wu - 0.50).abs() < 0.025
-                        || (wv - 0.34).abs() < 0.022
-                    {
-                        0.002
-                    } else {
-                        -0.007
-                    }
-                }
-                _ => unreachable!(),
-            }
-        };
-        let ev = profile(p);
-        let h0 = ev.height;
         surface.base = ev.rgb;
         surface.rough = ev.rough;
         if let Some(m) = ev.metal {
@@ -864,11 +1046,9 @@ impl Finish {
         {
             surface.emission = em;
         }
-        let strength = self.strength.unwrap_or(bump);
-        if strength > 0. {
-            let eps = 0.001;
-            let dt = ((height_at(p + t * eps) - h0) / eps * strength).clamp(-0.85, 0.85);
-            let db = ((height_at(p + b * eps) - h0) / eps * strength).clamp(-0.85, 0.85);
+        if need_bump {
+            let dt = (ev.dh_dq.dot(t) * strength).clamp(-0.85, 0.85);
+            let db = (ev.dh_dq.dot(b) * strength).clamp(-0.85, 0.85);
             *n = (*n - (t * dt + b * db)).unit();
         }
     }
@@ -876,6 +1056,15 @@ impl Finish {
 fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
     let t = ((x - e0) / (e1 - e0)).clamp(0., 1.);
     t * t * (3. - 2. * t)
+}
+fn smoothstep_deriv(e0: f64, e1: f64, x: f64) -> f64 {
+    if x <= e0 || x >= e1 {
+        0.
+    } else {
+        let span = e1 - e0;
+        let t = (x - e0) / span;
+        6. * t * (1. - t) / span
+    }
 }
 fn noise(p: V) -> f64 {
     let [x, y, z] = p.a().map(|c| c.floor() as i64 as u32);
@@ -900,8 +1089,58 @@ fn noise(p: V) -> f64 {
     };
     lerp(plane(0), plane(1), w)
 }
+fn noise_grad(p: V) -> (f64, V) {
+    let [x, y, z] = p.a().map(|c| c.floor() as i64 as u32);
+    let [fx, fy, fz] = p.a().map(|c| c - c.floor());
+    let u = fx * fx * (3. - 2. * fx);
+    let v = fy * fy * (3. - 2. * fy);
+    let w = fz * fz * (3. - 2. * fz);
+    let du = 6. * fx * (1. - fx);
+    let dv = 6. * fy * (1. - fy);
+    let dw = 6. * fz * (1. - fz);
+    let sample = |i: u32, j: u32, k: u32| {
+        let mut h = x.wrapping_add(i).wrapping_mul(0x8da6b343)
+            ^ y.wrapping_add(j).wrapping_mul(0xd8163841)
+            ^ z.wrapping_add(k).wrapping_mul(0xcb1ab31f);
+        h = (h ^ (h >> 16)).wrapping_mul(0x7feb352d);
+        (h ^ (h >> 15)) as f64 / u32::MAX as f64
+    };
+    let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+    let c000 = sample(0, 0, 0);
+    let c100 = sample(1, 0, 0);
+    let c010 = sample(0, 1, 0);
+    let c110 = sample(1, 1, 0);
+    let c001 = sample(0, 0, 1);
+    let c101 = sample(1, 0, 1);
+    let c011 = sample(0, 1, 1);
+    let c111 = sample(1, 1, 1);
+    let x0 = lerp(c000, c100, u);
+    let x1 = lerp(c010, c110, u);
+    let x2 = lerp(c001, c101, u);
+    let x3 = lerp(c011, c111, u);
+    let y0 = lerp(x0, x1, v);
+    let y1 = lerp(x2, x3, v);
+    let val = lerp(y0, y1, w);
+    let dx0 = c100 - c000;
+    let dx1 = c110 - c010;
+    let dx2 = c101 - c001;
+    let dx3 = c111 - c011;
+    let gx = du * lerp(lerp(dx0, dx1, v), lerp(dx2, dx3, v), w);
+    let gy = dv * lerp(x1 - x0, x3 - x2, w);
+    let gz = dw * (y1 - y0);
+    (val, V(gx, gy, gz))
+}
 pub(crate) fn fbm(p: V) -> f64 {
     (noise(p) + 0.5 * noise(p * 2.03) + 0.25 * noise(p * 4.11)) / 1.75
+}
+fn fbm_grad(p: V) -> (f64, V) {
+    let (v0, g0) = noise_grad(p);
+    let (v1, g1) = noise_grad(p * 2.03);
+    let (v2, g2) = noise_grad(p * 4.11);
+    (
+        (v0 + 0.5 * v1 + 0.25 * v2) / 1.75,
+        (g0 + g1 * (0.5 * 2.03) + g2 * (0.25 * 4.11)) * (1. / 1.75),
+    )
 }
 fn fbm5(p: V) -> f64 {
     (noise(p)
@@ -911,14 +1150,42 @@ fn fbm5(p: V) -> f64 {
         + 0.0625 * noise(p * 16.31))
         / 1.9375
 }
+fn fbm5_grad(p: V) -> (f64, V) {
+    let (v0, g0) = noise_grad(p);
+    let (v1, g1) = noise_grad(p * 2.03);
+    let (v2, g2) = noise_grad(p * 4.11);
+    let (v3, g3) = noise_grad(p * 8.17);
+    let (v4, g4) = noise_grad(p * 16.31);
+    let val = (v0 + 0.5 * v1 + 0.25 * v2 + 0.125 * v3 + 0.0625 * v4) / 1.9375;
+    let g =
+        (g0 + g1 * (0.5 * 2.03) + g2 * (0.25 * 4.11) + g3 * (0.125 * 8.17) + g4 * (0.0625 * 16.31))
+            * (1. / 1.9375);
+    (val, g)
+}
 fn ridged(p: V) -> f64 {
     (1.0 - (2.0 * noise(p) - 1.0).abs()).powi(2)
+}
+fn ridged_grad(p: V) -> (f64, V) {
+    let (n, g) = noise_grad(p);
+    let r = 2.0 * n - 1.0;
+    let t = 1.0 - r.abs();
+    let s = if r == 0.0 { 0.0 } else { r.signum() };
+    (t * t, g * (-4.0 * t * s))
 }
 fn ridged_fbm(p: V) -> f64 {
     (ridged(p)
         + 0.5 * ridged(p * 2.13 + V(3.7, -1.9, 2.3))
         + 0.25 * ridged(p * 4.31 - V(1.2, 4.1, -0.8)))
         / 1.75
+}
+fn ridged_fbm_grad(p: V) -> (f64, V) {
+    let (v0, g0) = ridged_grad(p);
+    let (v1, g1) = ridged_grad(p * 2.13 + V(3.7, -1.9, 2.3));
+    let (v2, g2) = ridged_grad(p * 4.31 - V(1.2, 4.1, -0.8));
+    (
+        (v0 + 0.5 * v1 + 0.25 * v2) / 1.75,
+        (g0 + g1 * (0.5 * 2.13) + g2 * (0.25 * 4.31)) * (1. / 1.75),
+    )
 }
 fn warp(p: V) -> V {
     V(
@@ -1096,5 +1363,46 @@ mod tests {
         let bad =
             parse(br#"{"material_overrides":[{"match":"wall","preset":"unknown"}]}"#).unwrap();
         assert!(Rule::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn painted_steel_preset_facade_linear_scale_and_noise_grad() {
+        // Issue #3.2: painted_steel maps to PaintedMetal
+        let j = parse(br#"{"material_overrides":[{"match":"door","preset":"painted_steel"}]}"#)
+            .unwrap();
+        let rules = Rule::parse(&j).unwrap();
+        let f = Finish::matched(&rules, ["door", "", ""]).unwrap().unwrap();
+        assert!(matches!(f.shader, Shader::PaintedMetal));
+
+        // BuildingFacade scales linearly with scale rather than quadratically
+        let b1 = parse(
+            br#"{"material_overrides":[{"match":"b","shader":"building_facade","bump_scale":2.0,"wear":0.0}]}"#,
+        )
+        .unwrap();
+        let r1 = Rule::parse(&b1).unwrap();
+        let fb = Finish::matched(&r1, ["b", "", ""]).unwrap().unwrap();
+        // With scale=2.0, world x = 0.6 -> scaled u = 1.2 -> lu = 0.375 -> wu = 0.316 (glass pane, not 0.50 mullion).
+        let mut s_a = Surface::clay();
+        let mut n_a = V(0., 0., 1.);
+        fb.apply(&mut s_a, V(0.6, 0.75, 0.0), &mut n_a);
+        let mut s_b = Surface::clay();
+        let mut n_b = V(0., 0., 1.);
+        fb.apply(&mut s_b, V(0.6 + 1.6, 0.75, 0.0), &mut n_b); // shifted by 1 world period (3.2/2.0)
+        // Both fall inside window region rather than jumping cell periods quadratically
+        assert!(s_a.rough < 0.25 && s_b.rough < 0.25);
+
+        // Issue #4.5: noise_grad matches central finite differences
+        let pts = [V(1.23, -0.47, 3.81), V(-4.12, 2.75, -0.63)];
+        let eps = 1e-6;
+        for p in pts {
+            let (v0, g) = noise_grad(p);
+            assert!((v0 - noise(p)).abs() < 1e-12);
+            let gx = (noise(p + V(eps, 0., 0.)) - noise(p - V(eps, 0., 0.))) / (2. * eps);
+            let gy = (noise(p + V(0., eps, 0.)) - noise(p - V(0., eps, 0.))) / (2. * eps);
+            let gz = (noise(p + V(0., 0., eps)) - noise(p - V(0., 0., eps))) / (2. * eps);
+            assert!((g.0 - gx).abs() < 1e-5, "gx={} vs {}", g.0, gx);
+            assert!((g.1 - gy).abs() < 1e-5, "gy={} vs {}", g.1, gy);
+            assert!((g.2 - gz).abs() < 1e-5, "gz={} vs {}", g.2, gz);
+        }
     }
 }

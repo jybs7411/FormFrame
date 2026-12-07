@@ -6,10 +6,65 @@ use crate::{
 };
 use std::mem::size_of;
 
-pub struct Clock(Vec<(f64, f64)>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScaleCurve {
+    Linear,
+    Step,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+}
+
+impl ScaleCurve {
+    fn parse(j: &J) -> R<Self> {
+        if *j == J::Null {
+            return Ok(Self::Linear);
+        }
+        match j.s()? {
+            "linear" => Ok(Self::Linear),
+            "hold" | "step" => Ok(Self::Step),
+            "ease_in" => Ok(Self::EaseIn),
+            "ease_out" => Ok(Self::EaseOut),
+            "ease" | "ease_in_out" | "smoothstep" => Ok(Self::EaseInOut),
+            other => fail(&format!("unknown time_scale_keys curve '{other}'")),
+        }
+    }
+
+    fn integral(self, x: f64) -> f64 {
+        let x = x.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => 0.5 * x * x,
+            Self::Step => 0.0,
+            Self::EaseIn => (x * x * x) / 3.0,
+            Self::EaseOut => x * x - (x * x * x) / 3.0,
+            Self::EaseInOut => x * x * x - 0.5 * x * x * x * x,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScaleKey {
+    t: f64,
+    scale: f64,
+    curve: ScaleCurve,
+}
+
+pub struct Clock {
+    stops: Vec<(f64, f64)>,
+    scales: Vec<ScaleKey>,
+}
+
 impl Clock {
     pub fn new(j: &J) -> R<Self> {
-        let mut stops = j
+        Self::from_parts(j, &J::Null)
+    }
+
+    pub fn from_job(j: &J) -> R<Self> {
+        Self::from_parts(&j["hitstops"], &j["time_scale_keys"])
+    }
+
+    fn from_parts(hitstops_j: &J, scales_j: &J) -> R<Self> {
+        let mut stops = hitstops_j
             .list()?
             .iter()
             .map(|s| Ok((s["t"].f()?, s["duration_s"].f()?)))
@@ -20,29 +75,161 @@ impl Clock {
         {
             return fail("hitstops must be positive and non-overlapping");
         }
-        Ok(Self(stops))
+        let mut scales = Vec::new();
+        for entry in scales_j.list()? {
+            let t = entry["t"].f()?;
+            let scale = entry["scale"].f()?;
+            if !t.is_finite() || t < 0.0 {
+                return fail("time_scale_keys t must be >= 0");
+            }
+            if !scale.is_finite() || !(0.0..=10.0).contains(&scale) {
+                return fail("time_scale_keys scale must be in 0..=10");
+            }
+            if scales.last().is_some_and(|p: &ScaleKey| p.t >= t) {
+                return fail("time_scale_keys t values must strictly increase");
+            }
+            scales.push(ScaleKey {
+                t,
+                scale,
+                curve: ScaleCurve::parse(&entry["curve"])?,
+            });
+        }
+        Ok(Self { stops, scales })
     }
+
+    pub fn has_speed_ramp(&self) -> bool {
+        !self.scales.is_empty()
+    }
+
+    pub fn scale_bounds(&self) -> (f64, f64) {
+        if self.scales.is_empty() {
+            return (1.0, 1.0);
+        }
+        let lo = self
+            .scales
+            .iter()
+            .map(|k| k.scale)
+            .fold(f64::INFINITY, f64::min);
+        let hi = self.scales.iter().map(|k| k.scale).fold(0.0f64, f64::max);
+        (lo, hi)
+    }
+
+    fn raw_integral(&self, t: f64) -> f64 {
+        if t <= 0.0 {
+            return 0.0;
+        }
+        if self.scales.is_empty() {
+            return t;
+        }
+        let first = self.scales[0];
+        if t <= first.t {
+            return t * first.scale;
+        }
+        let mut acc = first.t * first.scale;
+        for w in self.scales.windows(2) {
+            let a = w[0];
+            let b = w[1];
+            let dt = b.t - a.t;
+            if t <= b.t {
+                let x = ((t - a.t) / dt).clamp(0.0, 1.0);
+                return acc + dt * (a.scale * x + (b.scale - a.scale) * a.curve.integral(x));
+            }
+            acc += dt * (a.scale + (b.scale - a.scale) * a.curve.integral(1.0));
+        }
+        let last = *self.scales.last().unwrap();
+        acc + (t - last.t) * last.scale
+    }
+
     pub fn at(&self, t: f64) -> f64 {
-        let mut held = 0.;
-        for &(s, d) in &self.0 {
-            if t < s {
+        if self.scales.is_empty() {
+            let mut held = 0.;
+            for &(s, d) in &self.stops {
+                if t < s {
+                    break;
+                }
+                if t < s + d {
+                    return s - held;
+                }
+                held += d
+            }
+            return t - held;
+        }
+        let mut paused = 0.0;
+        for &(s, d) in &self.stops {
+            if t <= s {
                 break;
             }
-            if t < s + d {
-                return s - held;
-            }
-            held += d
+            paused += self.raw_integral(t.min(s + d)) - self.raw_integral(s);
         }
-        t - held
+        (self.raw_integral(t) - paused).max(0.0)
     }
+
     pub fn duration(&self, mut t: f64) -> f64 {
-        for &(s, d) in &self.0 {
-            if s > t {
-                break;
+        if self.scales.is_empty() {
+            for &(s, d) in &self.stops {
+                if s > t {
+                    break;
+                }
+                t += d
             }
-            t += d
+            return t;
         }
-        t
+        self.duration_checked(t).unwrap_or(t)
+    }
+
+    pub fn duration_checked(&self, sim_dur: f64) -> R<f64> {
+        if self.scales.is_empty() {
+            return Ok(self.duration(sim_dur));
+        }
+        if sim_dur <= 0.0 {
+            return Ok(0.0);
+        }
+        let mut hi = sim_dur
+            .max(self.scales.last().map_or(0.0, |k| k.t))
+            .max(self.stops.last().map_or(0.0, |s| s.0 + s.1))
+            + 1.0;
+        while self.at(hi) + 1e-12 < sim_dur {
+            hi *= 2.0;
+            if hi > 1e6 {
+                return fail("time_scale_keys stall prevents reaching simulation duration");
+            }
+        }
+        let mut lo = 0.0;
+        for _ in 0..72 {
+            let mid = 0.5 * (lo + hi);
+            if self.at(mid) < sim_dur {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(0.5 * (lo + hi))
+    }
+
+    pub fn stops(&self) -> &[(f64, f64)] {
+        &self.stops
+    }
+
+    pub fn active_frames(
+        &self,
+        start: usize,
+        end: usize,
+        fps: f64,
+        t0: f64,
+        t1: f64,
+    ) -> Option<(usize, usize)> {
+        let mut first = None;
+        let mut last = None;
+        for f in start..=end {
+            let st = self.at(f as f64 / fps);
+            if st >= t0 - 1e-12 && st <= t1 + 1e-12 {
+                if first.is_none() {
+                    first = Some(f);
+                }
+                last = Some(f);
+            }
+        }
+        first.zip(last)
     }
 }
 
@@ -77,13 +264,15 @@ struct Paint {
 impl Paint {
     fn new(j: &J, colors: [V; 2], bright: f64, add: bool, texture: Option<usize>) -> R<Self> {
         let intensity = j["intensity"].opt_f(bright)?;
+        let default_noise = match j["kind"].s().ok() {
+            Some("decal") => 0.5,
+            Some("smoke") => 0.65,
+            Some("ink_puff") => 0.80,
+            _ => 0.,
+        };
         Ok(Self {
             colors: colors.map(|c| c * intensity),
-            noise: j["noise"].opt_f(if j["kind"].s().ok() == Some("decal") {
-                0.5
-            } else {
-                0.
-            })?,
+            noise: j["noise"].opt_f(default_noise)?,
             edge: (j["edge_color"] != J::Null)
                 .then(|| j["edge_color"].numbers::<3>().map(V::from))
                 .transpose()?,
@@ -106,6 +295,8 @@ enum Kind {
     Embers,
     Rain,
     Ring,
+    Smoke { alpha_erosion: f64 },
+    InkPuff { alpha_erosion: f64, ink_edge: f64 },
     Bolt(Bolt),
     Decal { rotation: f64, spin: f64 },
 }
@@ -123,6 +314,80 @@ struct Emitter {
     size: [f64; 2],
     normal: Option<V>,
     life: f64,
+    soft_depth: f64,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FlashMode {
+    Invert,
+    BwSilhouette,
+    Flash,
+}
+#[derive(Clone)]
+pub enum ImpactKind {
+    Flash {
+        mode: FlashMode,
+        strength: f64,
+        threshold: f64,
+        contrast: f64,
+        tint: Option<V>,
+        hero_invert: bool,
+    },
+    Shockwave {
+        center: Option<[f64; 2]>,
+        resolved_pos: Option<V>,
+        strength: f64,
+        radius_start: f64,
+        radius_end: f64,
+        ring_width: f64,
+        ca: f64,
+    },
+}
+#[derive(Clone)]
+pub struct ImpactInstance {
+    pub start_frame: usize,
+    pub duration_frames: usize,
+    pub kind: ImpactKind,
+}
+pub struct GhostTrail {
+    pub actor: usize,
+    pub t0: f64,
+    pub t1: f64,
+    pub active_frames: Option<Vec<bool>>,
+    pub step_frames: usize,
+    pub count: usize,
+    pub tint: V,
+    pub end_tint: V,
+    pub intensity: f64,
+    pub opacity: f64,
+    pub fade_power: f64,
+    pub rim_boost: f64,
+    pub add: bool,
+    pub match_meshes: Vec<String>,
+}
+impl GhostTrail {
+    pub fn active_at(&self, frame: usize, start: usize, vfx_t: f64) -> bool {
+        if let Some(mask) = &self.active_frames {
+            frame >= start && mask.get(frame - start).copied().unwrap_or(false)
+        } else {
+            vfx_t >= self.t0 - 1e-12 && vfx_t <= self.t1 + 1e-12
+        }
+    }
+}
+struct TriggerEvent {
+    frame: usize,
+    vfx_t: f64,
+    pos: Option<V>,
+    bone: Option<usize>,
+}
+struct ResolvedTrigger {
+    kind: &'static str,
+    active_frames: Vec<bool>,
+    events: Vec<TriggerEvent>,
+}
+struct TriggerRecord {
+    source: &'static str,
+    kind: &'static str,
+    frames: Vec<usize>,
 }
 #[derive(Clone, Copy)]
 struct Particle {
@@ -145,11 +410,19 @@ struct Birth {
 }
 pub struct Effects {
     pub points: Vec<Request>,
+    pub ghost_trails: Vec<GhostTrail>,
+    pub impacts: Vec<ImpactInstance>,
     textures: Vec<Texture>,
     trails: Vec<Trail>,
     emitters: Vec<Emitter>,
     births: Vec<Birth>,
     frames: Vec<Vec<Particle>>,
+    trigger_records: Vec<TriggerRecord>,
+}
+impl Effects {
+    pub(crate) fn textures(&self) -> &[Texture] {
+        &self.textures
+    }
 }
 fn reserve(budget: &mut usize, bytes: usize) -> R<()> {
     *budget = budget
@@ -168,22 +441,247 @@ fn velocity(seed: &mut u32, dir: V, spread: f64, speed: f64) -> V {
     (dir * cos + (axis * theta.cos() + dir.cross(axis) * theta.sin()) * (1. - cos * cos).sqrt())
         * (speed * (0.65 + 0.7 * random(seed)))
 }
+#[allow(clippy::too_many_arguments)]
+fn evaluate_trigger(
+    trig: &J,
+    default_actor: usize,
+    default_bone: Option<usize>,
+    default_offset: V,
+    start: usize,
+    end: usize,
+    fps: f64,
+    clock: &Clock,
+    resolve: &impl Fn(usize, Option<&str>) -> R<Option<usize>>,
+    sample_world: &impl Fn(usize, Option<usize>, V, f64) -> V,
+    auto_bones: &impl Fn(usize) -> Vec<usize>,
+) -> R<ResolvedTrigger> {
+    let kind_s = trig["kind"].s()?;
+    let actor = trig["actor"].opt_u(default_actor)?;
+    let offset = vector(&trig["offset"], default_offset)?;
+    let n_frames = end - start + 1;
+    let mut active_frames = vec![false; n_frames];
+    let mut events = Vec::new();
+    let vfx_time = |f: usize| -> f64 {
+        if clock.has_speed_ramp() {
+            clock.at(f as f64 / fps)
+        } else {
+            f as f64 / fps
+        }
+    };
+    let sim_time = |f: usize| -> f64 { clock.at(f as f64 / fps) };
+
+    match kind_s {
+        "on_contact" => {
+            let mut bones: Vec<usize> = Vec::new();
+            if trig["bones"] != J::Null {
+                for item in trig["bones"].items()? {
+                    if let Some(b) = resolve(actor, Some(item.s()?))? {
+                        bones.push(b);
+                    }
+                }
+            } else if trig["bone"] != J::Null {
+                if let Some(b) = resolve(actor, Some(trig["bone"].s()?))? {
+                    bones.push(b);
+                }
+            } else if let Some(b) = default_bone {
+                bones.push(b);
+            } else {
+                bones = auto_bones(actor);
+            }
+            if bones.is_empty() {
+                return fail("on_contact trigger could not resolve any contact bones");
+            }
+            let height = trig["height"].opt_f(0.045)?;
+            let max_speed = trig["speed"].opt_f(1.2)?;
+            let edge = trig["edge"].s().unwrap_or("enter");
+            if !matches!(edge, "enter" | "stay") {
+                return fail("on_contact trigger edge must be enter or stay");
+            }
+            let cooldown_s = trig["cooldown_s"].opt_f(0.12)?;
+            for b in bones {
+                let mut pts = Vec::with_capacity(n_frames);
+                let mut ts = Vec::with_capacity(n_frames);
+                for f in start..=end {
+                    let st = sim_time(f);
+                    ts.push(st);
+                    pts.push(sample_world(actor, Some(b), offset, st));
+                }
+                let ground = if trig["ground"] != J::Null {
+                    trig["ground"].f()?
+                } else {
+                    let mut ys: Vec<f64> = pts.iter().map(|p| p.1).collect();
+                    ys.sort_by(f64::total_cmp);
+                    ys[(ys.len() - 1) / 20]
+                };
+                let mut prev_on = false;
+                let mut last_fire_t = -1e9_f64;
+                for i in 0..n_frames {
+                    let f = start + i;
+                    let dt = if i > 0 {
+                        (ts[i] - ts[i - 1]).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let spd = if i > 0 && dt > 1e-6 {
+                        (pts[i] - pts[i - 1]).len() / dt
+                    } else {
+                        0.0
+                    };
+                    let on = (pts[i].1 - ground) <= height && spd <= max_speed;
+                    if on {
+                        active_frames[i] = true;
+                        let fire_edge = if edge == "stay" { on } else { !prev_on };
+                        let cur_t = f as f64 / fps;
+                        if fire_edge && (cur_t - last_fire_t) >= cooldown_s - 1e-9 {
+                            last_fire_t = cur_t;
+                            events.push(TriggerEvent {
+                                frame: f,
+                                vfx_t: vfx_time(f),
+                                pos: Some(pts[i]),
+                                bone: Some(b),
+                            });
+                        }
+                    }
+                    prev_on = on;
+                }
+            }
+            events.sort_by_key(|e| (e.frame, e.bone.unwrap_or(usize::MAX)));
+            Ok(ResolvedTrigger {
+                kind: "on_contact",
+                active_frames,
+                events,
+            })
+        }
+        "on_hitstop" => {
+            let offset_frames = trig["offset_frames"].opt_f(0.)?.round() as isize;
+            let filter_idx = (trig["index"] != J::Null)
+                .then(|| trig["index"].u())
+                .transpose()?;
+            let bone = if trig["bone"] != J::Null {
+                resolve(actor, Some(trig["bone"].s()?))?
+            } else {
+                default_bone
+            };
+            for (idx, &(s, d)) in clock.stops().iter().enumerate() {
+                if filter_idx.is_some_and(|want| want != idx) {
+                    continue;
+                }
+                let f_entry = ((s * fps).round() as isize + offset_frames).max(0) as usize;
+                let f_exit = (((s + d) * fps).floor() as isize + offset_frames)
+                    .max(f_entry as isize) as usize;
+                for f in f_entry.max(start)..=f_exit.min(end) {
+                    active_frames[f - start] = true;
+                }
+                if f_entry >= start && f_entry <= end {
+                    let pos = bone.map(|b| sample_world(actor, Some(b), offset, sim_time(f_entry)));
+                    events.push(TriggerEvent {
+                        frame: f_entry,
+                        vfx_t: vfx_time(f_entry),
+                        pos,
+                        bone,
+                    });
+                }
+            }
+            Ok(ResolvedTrigger {
+                kind: "on_hitstop",
+                active_frames,
+                events,
+            })
+        }
+        "bone_speed_above" => {
+            let threshold = trig["threshold"].f()?;
+            if !threshold.is_finite() || threshold <= 0.0 {
+                return fail("bone_speed_above threshold must be positive");
+            }
+            let hyst = trig["hysteresis"].opt_f(0.85)?;
+            let min_frames = trig["min_frames"].opt_u(1)?.max(1);
+            let bone = if trig["bone"] != J::Null {
+                resolve(actor, Some(trig["bone"].s()?))?
+            } else {
+                default_bone
+            };
+            let Some(b) = bone else {
+                return fail("bone_speed_above trigger requires a bone");
+            };
+            let mut pts = Vec::with_capacity(n_frames);
+            let mut ts = Vec::with_capacity(n_frames);
+            for f in start..=end {
+                let st = sim_time(f);
+                ts.push(st);
+                pts.push(sample_world(actor, Some(b), offset, st));
+            }
+            let mut active = false;
+            let exit_thresh = threshold * hyst;
+            for i in 1..n_frames {
+                let dt = (ts[i] - ts[i - 1]).max(0.0);
+                if dt > 1e-6 {
+                    let spd = (pts[i] - pts[i - 1]).len() / dt;
+                    if !active && spd >= threshold {
+                        active = true;
+                    } else if active && spd < exit_thresh {
+                        active = false;
+                    }
+                }
+                active_frames[i] = active;
+            }
+            // Enforce min_frames contiguous run duration
+            let mut i = 0usize;
+            while i < n_frames {
+                if active_frames[i] {
+                    let j0 = i;
+                    while i < n_frames && active_frames[i] {
+                        i += 1;
+                    }
+                    if i - j0 < min_frames {
+                        for flag in &mut active_frames[j0..i] {
+                            *flag = false;
+                        }
+                    } else {
+                        let f = start + j0;
+                        events.push(TriggerEvent {
+                            frame: f,
+                            vfx_t: vfx_time(f),
+                            pos: Some(pts[j0]),
+                            bone: Some(b),
+                        });
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            Ok(ResolvedTrigger {
+                kind: "bone_speed_above",
+                active_frames,
+                events,
+            })
+        }
+        other => fail(&format!("unknown VFX trigger kind '{other}'")),
+    }
+}
+
 impl Effects {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         j: &J,
         start: usize,
         end: usize,
         fps: f64,
+        clock: &Clock,
         budget: &mut usize,
         resolve: impl Fn(usize, Option<&str>) -> R<Option<usize>>,
+        sample_world: impl Fn(usize, Option<usize>, V, f64) -> V,
+        auto_bones: impl Fn(usize) -> Vec<usize>,
     ) -> R<Self> {
         let mut fx = Self {
             points: vec![],
+            ghost_trails: vec![],
+            impacts: vec![],
             textures: vec![],
             trails: vec![],
             emitters: vec![],
             births: vec![],
             frames: vec![],
+            trigger_records: vec![],
         };
         let mut textures = std::collections::BTreeMap::new();
         let limit = j["texture_max"].opt_u(512)?;
@@ -240,9 +738,6 @@ impl Effects {
             }
             let history = tr["trail_s"].opt_f(0.16)?;
             let hz = (fps * tr["samples"].opt_u(4)? as f64).max(120.);
-            let from = (start as f64 / fps - history).max(t0);
-            let to = (end as f64 / fps).min(t1);
-            let first = fx.points.len();
             let color = vector(&tr["color"], V(0.4, 0.85, 1.))?;
             let mut paint = Paint::new(
                 tr,
@@ -252,21 +747,79 @@ impl Effects {
                 texture(tr),
             )?;
             paint.opacity = tr["opacity"].opt_f(0.85)?;
-            if from <= to {
-                let a = (from * hz).ceil() as usize;
-                let b = (to * hz).floor() as usize;
-                for k in a..=b {
-                    let t = k as f64 / hz;
-                    point(&mut fx.points, &base, t, budget)?;
-                    point(&mut fx.points, &tip, t, budget)?;
+
+            let vfx_time = |f: usize| -> f64 {
+                if clock.has_speed_ramp() {
+                    clock.at(f as f64 / fps)
+                } else {
+                    f as f64 / fps
                 }
+            };
+            let spans: Vec<(f64, f64)> = if tr["trigger"] != J::Null {
+                let res = evaluate_trigger(
+                    &tr["trigger"],
+                    actor,
+                    tip.bone,
+                    tip.offset,
+                    start,
+                    end,
+                    fps,
+                    clock,
+                    &resolve,
+                    &sample_world,
+                    &auto_bones,
+                )?;
+                let mut runs = Vec::new();
+                let mut fired = Vec::new();
+                let mut i = 0;
+                while i < res.active_frames.len() {
+                    if res.active_frames[i] {
+                        let a = i;
+                        while i < res.active_frames.len() && res.active_frames[i] {
+                            i += 1;
+                        }
+                        let fa = start + a;
+                        let fb = start + i - 1;
+                        fired.push(fa);
+                        let from = vfx_time(fa).max(t0);
+                        let to = vfx_time(fb).min(t1);
+                        if from <= to {
+                            runs.push((from, to));
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                fx.trigger_records.push(TriggerRecord {
+                    source: "vfx_trail",
+                    kind: res.kind,
+                    frames: fired,
+                });
+                runs
+            } else {
+                let from_t = vfx_time(start);
+                let to_t = vfx_time(end);
+                vec![((from_t - history).max(t0), to_t.min(t1))]
+            };
+
+            for (from, to) in spans {
+                let first = fx.points.len();
+                if from <= to {
+                    let a = (from * hz).ceil() as usize;
+                    let b = (to * hz).floor() as usize;
+                    for k in a..=b {
+                        let t = k as f64 / hz;
+                        point(&mut fx.points, &base, t, budget)?;
+                        point(&mut fx.points, &tip, t, budget)?;
+                    }
+                }
+                fx.trails.push(Trail {
+                    first,
+                    count: (fx.points.len() - first) / 2,
+                    history,
+                    paint,
+                });
             }
-            fx.trails.push(Trail {
-                first,
-                count: (fx.points.len() - first) / 2,
-                history,
-                paint,
-            });
         }
         for e in j["vfx_particles"].list()? {
             let name = e["kind"].s()?;
@@ -278,6 +831,13 @@ impl Effects {
                 "embers" => Kind::Embers,
                 "rain" => Kind::Rain,
                 "ring" => Kind::Ring,
+                "smoke" => Kind::Smoke {
+                    alpha_erosion: e["alpha_erosion"].opt_f(0.72)?,
+                },
+                "ink_puff" => Kind::InkPuff {
+                    alpha_erosion: e["alpha_erosion"].opt_f(0.85)?,
+                    ink_edge: e["ink_edge"].opt_f(0.55)?,
+                },
                 "decal" => Kind::Decal {
                     rotation: e["rotation_deg"].opt_f(0.)?.to_radians(),
                     spin: e["spin_deg_s"].opt_f(0.)?.to_radians(),
@@ -301,16 +861,24 @@ impl Effects {
             let rain = kind == Kind::Rain;
             let ring = kind == Kind::Ring;
             let dust = kind == Kind::Dust;
+            let smoke = matches!(kind, Kind::Smoke { .. });
+            let ink_puff = matches!(kind, Kind::InkPuff { .. });
             let bolt = matches!(kind, Kind::Bolt(_));
             let decal = matches!(kind, Kind::Decal { .. });
             let stationary = ring || bolt || decal;
-            let add = !rain && !dust && !decal;
+            let add = !rain && !dust && !decal && !smoke && !ink_puff;
+            let has_pos = e["pos"] != J::Null;
+            let has_attach = e["attach"] != J::Null;
+            let has_trig = e["trigger"] != J::Null;
+            if has_pos && has_attach {
+                return fail("particle cannot specify both pos and attach");
+            }
+            if !has_pos && !has_attach && !has_trig {
+                return fail("particle needs pos, attach, or trigger");
+            }
             let pos = vector(&e["pos"], V::default())?;
             let at = &e["attach"];
-            if (*at == J::Null) == (e["pos"] == J::Null) {
-                return fail("particle needs exactly one of pos or attach");
-            }
-            let attached = if *at != J::Null {
+            let attached = if has_attach {
                 Some(anchor(
                     at["actor"].opt_u(0)?,
                     at["bone"].s().ok(),
@@ -328,6 +896,10 @@ impl Effects {
                 [V(0.7, 0.8, 1.); 2]
             } else if dust {
                 [V(0.7, 0.55, 0.4); 2]
+            } else if smoke {
+                [V(0.78, 0.78, 0.80), V(0.42, 0.44, 0.48)]
+            } else if ink_puff {
+                [V(0.05, 0.05, 0.07), V(0.16, 0.17, 0.20)]
             } else {
                 [V(1., 0.9, 0.45), V(1., 0.25, 0.04)]
             };
@@ -343,83 +915,365 @@ impl Effects {
                 e["size"].numbers()?
             } else if ring || decal {
                 [0.04, 0.8]
+            } else if smoke {
+                [0.12, 0.48]
+            } else if ink_puff {
+                [0.08, 0.42]
             } else if dust {
                 [0.04, 0.16]
             } else {
                 [0.025, 0.009]
             };
+            let soft_depth = e["soft_depth"].opt_f(if smoke {
+                0.35
+            } else if ink_puff {
+                0.28
+            } else {
+                0.0
+            })?;
             let emitter = fx.emitters.len();
-            let life = e["life_s"].opt_f(0.45)?;
+            let life = e["life_s"].opt_f(if smoke {
+                0.85
+            } else if ink_puff {
+                0.65
+            } else {
+                0.45
+            })?;
+            let default_bright = if add {
+                3.
+            } else if decal || ink_puff {
+                1.
+            } else {
+                0.6
+            };
+            let mut paint = Paint::new(e, colors, default_bright, add, texture(e))?;
+            if e["opacity"] == J::Null {
+                if smoke {
+                    paint.opacity = 0.72;
+                } else if ink_puff {
+                    paint.opacity = 0.88;
+                }
+            }
             fx.emitters.push(Emitter {
                 life,
                 kind,
                 size,
                 normal,
-                paint: Paint::new(
-                    e,
-                    colors,
-                    if add {
-                        3.
-                    } else if decal {
-                        1.
-                    } else {
-                        0.6
-                    },
-                    add,
-                    texture(e),
-                )?,
+                soft_depth,
+                paint,
             });
             let t0 = e["t0"].opt_f(0.)?;
             let t1 = e["t1"].opt_f(t0)?.max(t0);
+            let burst_span = t1 - t0;
             let count = e["count"].opt_u(if stationary { 1 } else { 24 })?;
-            let mut seed = e["seed"].opt_u(0)? as u32;
+            let base_seed = e["seed"].opt_u(0)? as u32;
             let spread = e["spread_deg"]
                 .opt_f(if rain { 4. } else { 55. })?
                 .to_radians();
             let speed = e["speed"].opt_f(if stationary {
                 0.
+            } else if smoke {
+                0.55
+            } else if ink_puff {
+                0.95
             } else if dust {
                 0.45
             } else {
                 2.5
             })?;
-            let gravity = e["gravity"].opt_f(if kind == Kind::Sparks { -5. } else { 0. })?;
-            let drag = e["drag"].opt_f(0.6)?;
-            for k in 0..count {
-                let time = t0 + (t1 - t0) * (k as f64 / (count.saturating_sub(1).max(1) as f64));
-                let velocity = velocity(&mut seed, dir, spread, speed);
-                if time > end as f64 / fps || time + life < start as f64 / fps {
-                    continue;
-                }
-                reserve(budget, 2 * size_of::<Birth>())?;
-                let origin = if let Some(a) = &attached {
-                    if bolt {
-                        let first = start.max((time * fps).ceil() as usize);
-                        let last = end.min(((time + life) * fps).floor() as usize);
-                        if first > last {
-                            continue;
-                        }
-                        let index = fx.points.len();
-                        for frame in first..=last {
-                            point(&mut fx.points, a, frame as f64 / fps, budget)?;
-                        }
-                        Some(index)
+            let gravity = e["gravity"].opt_f(if kind == Kind::Sparks {
+                -5.
+            } else if smoke {
+                0.25
+            } else if ink_puff {
+                0.05
+            } else {
+                0.
+            })?;
+            let drag = e["drag"].opt_f(if smoke {
+                1.4
+            } else if ink_puff {
+                2.2
+            } else {
+                0.6
+            })?;
+
+            let bursts: Vec<(f64, Option<V>, u32)> = if has_trig {
+                let res = evaluate_trigger(
+                    &e["trigger"],
+                    attached.as_ref().map_or(0, |a| a.actor),
+                    attached.as_ref().and_then(|a| a.bone),
+                    attached.as_ref().map_or(V::default(), |a| a.offset),
+                    start,
+                    end,
+                    fps,
+                    clock,
+                    &resolve,
+                    &sample_world,
+                    &auto_bones,
+                )?;
+                let fired_frames: Vec<usize> = res.events.iter().map(|ev| ev.frame).collect();
+                fx.trigger_records.push(TriggerRecord {
+                    source: "vfx_particle",
+                    kind: res.kind,
+                    frames: fired_frames,
+                });
+                let mut out = Vec::new();
+                for (ev_i, ev) in res.events.into_iter().enumerate() {
+                    let ev_pos = if has_pos {
+                        Some(pos)
+                    } else if has_attach {
+                        None
+                    } else if let Some(ep) = ev.pos {
+                        Some(ep)
                     } else {
-                        Some(point(&mut fx.points, a, time, budget)?)
+                        return fail(
+                            "triggered particle needs pos, attach, or a trigger with contact/bone position",
+                        );
+                    };
+                    let ev_seed =
+                        base_seed ^ ((ev_i as u32).wrapping_add(1).wrapping_mul(0x9e3779b9));
+                    out.push((ev.vfx_t, ev_pos, ev_seed));
+                }
+                out
+            } else {
+                vec![(t0, Some(pos), base_seed)]
+            };
+
+            for (bt0, bpos_opt, seed_init) in bursts {
+                let mut seed = seed_init;
+                let bt1 = bt0 + burst_span;
+                for k in 0..count {
+                    let time =
+                        bt0 + (bt1 - bt0) * (k as f64 / (count.saturating_sub(1).max(1) as f64));
+                    let velocity = velocity(&mut seed, dir, spread, speed);
+                    let out_bounds = if clock.has_speed_ramp() {
+                        clock
+                            .active_frames(start, end, fps, time, time + life)
+                            .is_none()
+                    } else {
+                        time > end as f64 / fps || time + life < start as f64 / fps
+                    };
+                    if out_bounds {
+                        continue;
                     }
+                    reserve(budget, 2 * size_of::<Birth>())?;
+                    let origin = if let Some(a) = &attached {
+                        if bolt {
+                            let Some((first, last)) = (if clock.has_speed_ramp() {
+                                clock.active_frames(start, end, fps, time, time + life)
+                            } else {
+                                let first = start.max((time * fps).ceil() as usize);
+                                let last = end.min(((time + life) * fps).floor() as usize);
+                                (first <= last).then_some((first, last))
+                            }) else {
+                                continue;
+                            };
+                            let index = fx.points.len();
+                            for frame in first..=last {
+                                let sample_t = if clock.has_speed_ramp() {
+                                    clock.at(frame as f64 / fps)
+                                } else {
+                                    frame as f64 / fps
+                                };
+                                point(&mut fx.points, a, sample_t, budget)?;
+                            }
+                            Some(index)
+                        } else {
+                            Some(point(&mut fx.points, a, time, budget)?)
+                        }
+                    } else {
+                        None
+                    };
+                    fx.births.push(Birth {
+                        time,
+                        origin,
+                        seed,
+                        pos: bpos_opt.unwrap_or_default(),
+                        velocity,
+                        life,
+                        gravity,
+                        drag,
+                        emitter,
+                    });
+                }
+            }
+        }
+        for gt in j["ghost_trail"].list()? {
+            let actor = gt["actor"].opt_u(0)?;
+            let t0 = gt["t0"].opt_f(0.)?;
+            let t1 = gt["t1"].opt_f(f64::INFINITY)?;
+            if t1 < t0 {
+                return fail("ghost_trail t1 precedes t0");
+            }
+            let step_frames = gt["step_frames"].opt_u(2)?.max(1);
+            let count = gt["count"].opt_u(4)?.clamp(1, 16);
+            let tint = vector(&gt["tint"], V(0.25, 0.65, 1.0))?;
+            let end_tint = vector(&gt["end_tint"], tint * 0.5)?;
+            let intensity = gt["intensity"].opt_f(1.2)?;
+            let opacity = gt["opacity"].opt_f(0.55)?;
+            let fade_power = gt["fade_power"].opt_f(1.4)?;
+            let rim_boost = gt["rim_boost"].opt_f(0.6)?;
+            let add = gt["blend"].s().is_ok_and(|s| s == "add");
+            let mut match_meshes = Vec::new();
+            for m in gt["match_meshes"].list()? {
+                match_meshes.push(m.s()?.to_string());
+            }
+            let active_frames = if gt["trigger"] != J::Null {
+                let res = evaluate_trigger(
+                    &gt["trigger"],
+                    actor,
+                    None,
+                    V::default(),
+                    start,
+                    end,
+                    fps,
+                    clock,
+                    &resolve,
+                    &sample_world,
+                    &auto_bones,
+                )?;
+                let fired: Vec<usize> = res.events.iter().map(|ev| ev.frame).collect();
+                fx.trigger_records.push(TriggerRecord {
+                    source: "ghost_trail",
+                    kind: res.kind,
+                    frames: fired,
+                });
+                Some(res.active_frames)
+            } else {
+                None
+            };
+            fx.ghost_trails.push(GhostTrail {
+                actor,
+                t0,
+                t1,
+                active_frames,
+                step_frames,
+                count,
+                tint,
+                end_tint,
+                intensity,
+                opacity,
+                fade_power,
+                rim_boost,
+                add,
+                match_meshes,
+            });
+        }
+        for imp in j["impact_frames"].list()? {
+            let kind_s = imp["kind"].s()?;
+            let duration_frames = imp["duration_frames"].opt_u(2)?.clamp(1, 12);
+            let make_kind = |ev_pos: Option<V>, sample_f: usize| -> R<ImpactKind> {
+                match kind_s {
+                    "impact_flash" => {
+                        let mode = match imp["mode"].s().unwrap_or("invert") {
+                            "invert" => FlashMode::Invert,
+                            "bw_silhouette" => FlashMode::BwSilhouette,
+                            "flash" => FlashMode::Flash,
+                            other => {
+                                return fail(&format!("unknown impact_flash mode '{other}'"));
+                            }
+                        };
+                        let strength = imp["strength"].opt_f(0.9)?;
+                        let threshold = imp["threshold"].opt_f(0.48)?;
+                        let contrast = imp["contrast"].opt_f(2.4)?;
+                        let tint = (imp["tint"] != J::Null)
+                            .then(|| imp["tint"].numbers::<3>().map(V::from))
+                            .transpose()?;
+                        let hero_invert = imp["hero_invert"].flag().unwrap_or(true);
+                        Ok(ImpactKind::Flash {
+                            mode,
+                            strength,
+                            threshold,
+                            contrast,
+                            tint,
+                            hero_invert,
+                        })
+                    }
+                    "shockwave_warp" => {
+                        if imp["pos"] != J::Null && imp["attach"] != J::Null {
+                            return fail("shockwave_warp cannot specify both pos and attach");
+                        }
+                        let center = if imp["center"] != J::Null {
+                            Some(imp["center"].numbers::<2>()?)
+                        } else {
+                            None
+                        };
+                        let resolved_pos = if imp["pos"] != J::Null {
+                            Some(vector(&imp["pos"], V::default())?)
+                        } else if imp["attach"] != J::Null {
+                            let at = &imp["attach"];
+                            let actor = at["actor"].opt_u(0)?;
+                            let bone = resolve(actor, at["bone"].s().ok())?;
+                            let offset = vector(&at["offset"], V::default())?;
+                            Some(sample_world(
+                                actor,
+                                bone,
+                                offset,
+                                clock.at(sample_f as f64 / fps),
+                            ))
+                        } else {
+                            ev_pos
+                        };
+                        let strength = imp["strength"].opt_f(0.035)?;
+                        let radius_start = imp["radius_start"].opt_f(0.05)?;
+                        let radius_end = imp["radius_end"].opt_f(0.65)?;
+                        let ring_width = imp["ring_width"].opt_f(0.10)?;
+                        let ca = imp["ca"].opt_f(0.35)?;
+                        Ok(ImpactKind::Shockwave {
+                            center,
+                            resolved_pos,
+                            strength,
+                            radius_start,
+                            radius_end,
+                            ring_width,
+                            ca,
+                        })
+                    }
+                    other => fail(&format!("unknown impact_frames kind '{other}'")),
+                }
+            };
+
+            if imp["trigger"] != J::Null {
+                let def_actor = if imp["attach"] != J::Null {
+                    imp["attach"]["actor"].opt_u(0)?
                 } else {
-                    None
+                    0
                 };
-                fx.births.push(Birth {
-                    time,
-                    origin,
-                    seed,
-                    pos,
-                    velocity,
-                    life,
-                    gravity,
-                    drag,
-                    emitter,
+                let res = evaluate_trigger(
+                    &imp["trigger"],
+                    def_actor,
+                    None,
+                    V::default(),
+                    start,
+                    end,
+                    fps,
+                    clock,
+                    &resolve,
+                    &sample_world,
+                    &auto_bones,
+                )?;
+                let mut fired = Vec::new();
+                for ev in res.events {
+                    fired.push(ev.frame);
+                    fx.impacts.push(ImpactInstance {
+                        start_frame: ev.frame,
+                        duration_frames,
+                        kind: make_kind(ev.pos, ev.frame)?,
+                    });
+                }
+                fx.trigger_records.push(TriggerRecord {
+                    source: "impact_frames",
+                    kind: res.kind,
+                    frames: fired,
+                });
+            } else {
+                let t0 = imp["t0"].opt_f(0.0)?;
+                let sf = (t0 * fps).round() as usize;
+                fx.impacts.push(ImpactInstance {
+                    start_frame: sf,
+                    duration_frames,
+                    kind: make_kind(None, sf)?,
                 });
             }
         }
@@ -427,16 +1281,20 @@ impl Effects {
             reserve(budget, (end - start + 1) * size_of::<Vec<Particle>>())?;
             fx.frames.resize_with(end - start + 1, Vec::new);
             for b in &fx.births {
-                let first = start.max((b.time * fps).ceil() as usize);
-                let last = end.min(((b.time + b.life) * fps).floor() as usize);
-                if last >= first {
+                if let Some((first, last)) = if clock.has_speed_ramp() {
+                    clock.active_frames(start, end, fps, b.time, b.time + b.life)
+                } else {
+                    let first = start.max((b.time * fps).ceil() as usize);
+                    let last = end.min(((b.time + b.life) * fps).floor() as usize);
+                    (first <= last).then_some((first, last))
+                } {
                     reserve(budget, (last - first + 1) * size_of::<Particle>() * 4)?;
                 }
             }
         }
         Ok(fx)
     }
-    pub fn simulate(&mut self, start: usize, end: usize, fps: f64) -> R<()> {
+    pub fn simulate(&mut self, start: usize, end: usize, fps: f64, clock: &Clock) -> R<()> {
         for b in self.births.drain(..) {
             crate::tick()?;
             let mut p = b.origin.map_or(b.pos, |i| self.points[i].pos);
@@ -444,10 +1302,22 @@ impl Effects {
             let dt = 1. / 120.;
             let damping = (-b.drag * dt).exp();
             let mut tick = 0;
-            let first = start.max((b.time * fps).ceil() as usize);
-            let last = end.min(((b.time + b.life) * fps).floor() as usize);
+            let Some((first, last)) = (if clock.has_speed_ramp() {
+                clock.active_frames(start, end, fps, b.time, b.time + b.life)
+            } else {
+                let first = start.max((b.time * fps).ceil() as usize);
+                let last = end.min(((b.time + b.life) * fps).floor() as usize);
+                (first <= last).then_some((first, last))
+            }) else {
+                continue;
+            };
             for f in first..=last {
-                let age = (f as f64 / fps - b.time).max(0.);
+                let sample_t = if clock.has_speed_ramp() {
+                    clock.at(f as f64 / fps)
+                } else {
+                    f as f64 / fps
+                };
+                let age = (sample_t - b.time).max(0.);
                 let target = (age * 120.).floor() as usize;
                 while tick < target {
                     v = (v + V::Y * (b.gravity * dt)) * damping;
@@ -470,6 +1340,18 @@ impl Effects {
             }
         }
         Ok(())
+    }
+    pub fn trigger_summary(&self) -> Option<J> {
+        if self.trigger_records.is_empty() {
+            return None;
+        }
+        Some(arr(self.trigger_records.iter().map(|r| {
+            obj([
+                ("source", st(r.source)),
+                ("kind", st(r.kind)),
+                ("fired_frames", arr(r.frames.iter().map(|&f| num(f)))),
+            ])
+        })))
     }
     pub fn draw(&self, i: usize, t: f64, right: V, up: V, mut quad: impl FnMut([V; 4], Sprite)) {
         for tr in &self.trails {
@@ -502,6 +1384,7 @@ impl Effects {
                             .map(|s| (1. - (t - s) / tr.history).clamp(0., 1.)),
                         age: 0.,
                         seed: 0,
+                        soft_depth: 0.,
                     },
                 );
             }
@@ -523,6 +1406,7 @@ impl Effects {
                 seed: p.seed,
                 texture: paint.texture.map(|id| &self.textures[id]),
                 profile: Profile::Disc,
+                soft_depth: e.soft_depth,
             };
             let (x, y, profile) = match e.kind {
                 Kind::Bolt(bolt) => {
@@ -565,6 +1449,20 @@ impl Effects {
                     });
                     continue;
                 }
+                Kind::Smoke { alpha_erosion } => {
+                    (right * r, up * r, Profile::Smoke { alpha_erosion })
+                }
+                Kind::InkPuff {
+                    alpha_erosion,
+                    ink_edge,
+                } => (
+                    right * r,
+                    up * r,
+                    Profile::InkPuff {
+                        alpha_erosion,
+                        ink_edge,
+                    },
+                ),
                 Kind::Decal { rotation, spin } => {
                     let (x, y) =
                         decal_axes(e.normal.unwrap_or(V::Y), rotation + spin * p.u * e.life);
@@ -665,6 +1563,8 @@ enum Profile {
     Ribbon,
     Ring,
     Disc,
+    Smoke { alpha_erosion: f64 },
+    InkPuff { alpha_erosion: f64, ink_edge: f64 },
     Streak(f64),
     Beam,
     Decal,
@@ -678,10 +1578,73 @@ pub struct Sprite<'a> {
     age: f64,
     seed: u32,
     texture: Option<&'a Texture>,
+    soft_depth: f64,
 }
-impl Sprite<'_> {
+#[derive(Clone, Copy)]
+pub(crate) enum GpuSpriteKind {
+    Ribbon,
+    Ring,
+    Disc,
+    Smoke { alpha_erosion: f64 },
+    InkPuff { alpha_erosion: f64, ink_edge: f64 },
+    Streak(f64),
+    Beam,
+    Decal,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct GpuSpriteDesc<'a> {
+    pub colors: [V; 2],
+    pub add: bool,
+    pub noise: f64,
+    pub edge_color: Option<V>,
+    pub alpha: [f64; 2],
+    pub longitudinal: [f64; 2],
+    pub age: f64,
+    pub seed: u32,
+    pub soft_depth: f64,
+    pub kind: GpuSpriteKind,
+    pub texture: Option<&'a Texture>,
+}
+impl<'a> Sprite<'a> {
+    pub(crate) fn gpu_desc(self) -> GpuSpriteDesc<'a> {
+        let kind = match self.profile {
+            Profile::Ribbon => GpuSpriteKind::Ribbon,
+            Profile::Ring => GpuSpriteKind::Ring,
+            Profile::Disc => GpuSpriteKind::Disc,
+            Profile::Smoke { alpha_erosion } => GpuSpriteKind::Smoke { alpha_erosion },
+            Profile::InkPuff {
+                alpha_erosion,
+                ink_edge,
+            } => GpuSpriteKind::InkPuff {
+                alpha_erosion,
+                ink_edge,
+            },
+            Profile::Streak(r) => GpuSpriteKind::Streak(r),
+            Profile::Beam => GpuSpriteKind::Beam,
+            Profile::Decal => GpuSpriteKind::Decal,
+        };
+        GpuSpriteDesc {
+            colors: self.paint.colors,
+            add: self.paint.add,
+            noise: self.paint.noise,
+            edge_color: self.paint.edge,
+            alpha: self.alpha,
+            longitudinal: self.longitudinal,
+            age: self.age,
+            seed: self.seed,
+            soft_depth: self.soft_depth,
+            kind,
+            texture: self.texture,
+        }
+    }
     pub fn coplanar(self) -> bool {
         self.profile == Profile::Decal
+    }
+    pub fn soft_depth(self) -> f64 {
+        self.soft_depth
+    }
+    pub fn is_add(self) -> bool {
+        self.paint.add
     }
     // Source color, source weight and destination transmission (including the alpha rim).
     pub fn shade(self, local_u: f64, v: f64) -> (V, f64, f64) {
@@ -690,14 +1653,6 @@ impl Sprite<'_> {
         let x = 2. * u - 1.;
         let y = 2. * v - 1.;
         let radius = x.hypot(y);
-        let mut field = match self.profile {
-            Profile::Ribbon | Profile::Beam => 1. - y.abs(),
-            Profile::Disc => 1. - radius,
-            Profile::Ring => 1. - (radius - 0.87).abs() / 0.13,
-            Profile::Streak(r) => 1. - x.hypot(((y.abs() - 1. + r) / r.max(1e-9)).max(0.)),
-            Profile::Decal if self.texture.is_some() => 1. - x.abs().max(y.abs()),
-            Profile::Decal => 1. - radius,
-        };
         let noise = self.paint.noise;
         let mut core = self.paint.colors[0].lerp(self.paint.colors[1], v);
         let mut mask = 1.;
@@ -706,6 +1661,50 @@ impl Sprite<'_> {
             core = V(core.0 * r, core.1 * g, core.2 * b);
             mask = a;
         }
+        if let Profile::Smoke { alpha_erosion } = self.profile {
+            let seed = (self.seed % 65521) as f64 + 0.37;
+            let radial = (1. - radius).clamp(0., 1.).powf(1.35);
+            let n = fbm(V(x * 2.4 + self.age * 0.45, y * 2.4, seed));
+            let erode = self.age * (0.25 + 0.75 * alpha_erosion);
+            let d = radial * (0.55 + 0.75 * noise * n) - erode * (1.15 - 0.55 * n);
+            let s = (d / 0.28).clamp(0., 1.);
+            let coverage = s * s * (3. - 2. * s);
+            let alpha = coverage * mask * opacity;
+            let lit = core * (0.82 + 0.28 * (1. - radius).clamp(0., 1.));
+            let keep = if self.paint.add { 1. } else { 1. - alpha };
+            return (lit, alpha, keep);
+        }
+        if let Profile::InkPuff {
+            alpha_erosion,
+            ink_edge,
+        } = self.profile
+        {
+            let seed = (self.seed % 65521) as f64 + 0.71;
+            let radial = (1. - radius).clamp(0., 1.).powf(0.95);
+            let n1 = fbm(V(x * 3.1, y * 3.1 + self.age * 0.35, seed));
+            let n2 = fbm(V(x * 7.5 + 1.3, y * 7.5, seed + 11.0));
+            let wisp = 0.65 * n1 + 0.35 * n2;
+            let droplets = ((n2 - 0.68) * 3.0).clamp(0.0, 1.0) * (1.0 - radius * 0.92).max(0.0);
+            let erode = self.age * (0.28 + 0.72 * alpha_erosion);
+            let d = (radial * (0.48 + 0.90 * noise * wisp) - erode * (1.08 - 0.48 * wisp))
+                .max(droplets * 0.32);
+            let s = (d / 0.14).clamp(0., 1.);
+            let coverage = s * s * (3. - 2. * s);
+            let edge_band = (1.0 - ((d - 0.04).abs() / 0.14).clamp(0.0, 1.0)) * ink_edge;
+            let ink_pool = core * (1.0 - 0.55 * edge_band);
+            let alpha = coverage * mask * opacity;
+            let keep = if self.paint.add { 1. } else { 1. - alpha };
+            return (ink_pool, alpha, keep);
+        }
+        let mut field = match self.profile {
+            Profile::Ribbon | Profile::Beam => 1. - y.abs(),
+            Profile::Disc => 1. - radius,
+            Profile::Ring => 1. - (radius - 0.87).abs() / 0.13,
+            Profile::Streak(r) => 1. - x.hypot(((y.abs() - 1. + r) / r.max(1e-9)).max(0.)),
+            Profile::Decal if self.texture.is_some() => 1. - x.abs().max(y.abs()),
+            Profile::Decal => 1. - radius,
+            Profile::Smoke { .. } | Profile::InkPuff { .. } => 0.,
+        };
         let mut coverage = match self.profile {
             Profile::Ribbon => 1.,
             Profile::Decal if self.texture.is_some() => 1.,
@@ -779,12 +1778,23 @@ impl Sprite<'_> {
 mod tests {
     use super::*;
     #[test]
-    fn hitstop_warp() -> R<()> {
+    fn hitstop_and_speed_ramp_integral() -> R<()> {
         let c = Clock::new(&parse(br#"[{"t":1,"duration_s":0.5}]"#)?)?;
         assert_eq!(
             [c.at(1.), c.at(1.25), c.at(1.5), c.at(2.)],
             [1., 1., 1., 1.5]
         );
+        // Piecewise linear ramp: 0..1 at 1.0 -> 0.2, 1..2 at 0.2 -> 1.0
+        let j = parse(
+            br#"{"time_scale_keys":[{"t":0,"scale":1.0,"curve":"linear"},{"t":1,"scale":0.2,"curve":"linear"},{"t":2,"scale":1.0,"curve":"linear"}]}"#,
+        )?;
+        let r = Clock::from_job(&j)?;
+        assert!((r.at(0.0) - 0.0).abs() < 1e-12);
+        assert!((r.at(1.0) - 0.6).abs() < 1e-12);
+        assert!((r.at(2.0) - 1.2).abs() < 1e-12);
+        let dur_out = r.duration_checked(1.2)?;
+        assert!((dur_out - 2.0).abs() < 1e-9);
+        assert_eq!(ScaleCurve::EaseInOut.integral(1.0), 0.5);
         Ok(())
     }
     #[test]
@@ -804,6 +1814,7 @@ mod tests {
             age: 0.,
             seed: 0,
             texture: None,
+            soft_depth: 0.,
         };
         let line = |u| {
             (0..128)
@@ -881,5 +1892,65 @@ mod tests {
         let [a, b, c, d] = ribbon(&points, 2);
         assert_eq!((b - a).cross(c - a).2, 1.);
         assert_eq!((c - a).cross(d - a).2, 1.);
+    }
+    #[test]
+    fn smoke_and_ink_puff_alpha_erodes_with_age() -> R<()> {
+        let paint = Paint::new(
+            &parse(br#"{"kind":"smoke","noise":0.7}"#)?,
+            [V(0.8, 0.8, 0.8), V(0.5, 0.5, 0.5)],
+            1.,
+            false,
+            None,
+        )?;
+        let sample_alpha = |profile: Profile, age: f64| -> f64 {
+            let s = Sprite {
+                paint,
+                alpha: [1.; 2],
+                profile,
+                longitudinal: [0., 1.],
+                age,
+                seed: 9,
+                texture: None,
+                soft_depth: 0.35,
+            };
+            let mut sum = 0.0;
+            for iy in 0..16 {
+                for ix in 0..16 {
+                    sum += s
+                        .shade((ix as f64 + 0.5) / 16.0, (iy as f64 + 0.5) / 16.0)
+                        .1;
+                }
+            }
+            sum / 256.0
+        };
+        let young_smoke = sample_alpha(
+            Profile::Smoke {
+                alpha_erosion: 0.85,
+            },
+            0.05,
+        );
+        let old_smoke = sample_alpha(
+            Profile::Smoke {
+                alpha_erosion: 0.85,
+            },
+            0.85,
+        );
+        assert!(young_smoke > 0.15 && old_smoke < young_smoke * 0.5);
+        let young_ink = sample_alpha(
+            Profile::InkPuff {
+                alpha_erosion: 0.9,
+                ink_edge: 0.6,
+            },
+            0.05,
+        );
+        let old_ink = sample_alpha(
+            Profile::InkPuff {
+                alpha_erosion: 0.9,
+                ink_edge: 0.6,
+            },
+            0.85,
+        );
+        assert!(young_ink > 0.15 && old_ink < young_ink * 0.5);
+        Ok(())
     }
 }

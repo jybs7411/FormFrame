@@ -113,12 +113,12 @@ pub fn pack(doc: &mut J, mut binary: Vec<u8>, path: &Path) -> R<(Vec<u8>, Vec<De
             ("byteOffset", num(offset)),
             ("byteLength", num(data.len())),
         ]))?;
-        if let J::Arr(a) = &mut doc["images"] {
-            if let J::Obj(props) = &mut a[i] {
-                props.remove("uri");
-                props.insert("mimeType".into(), st(mime));
-                props.insert("bufferView".into(), num(view));
-            }
+        if let J::Arr(a) = &mut doc["images"]
+            && let J::Obj(props) = &mut a[i]
+        {
+            props.remove("uri");
+            props.insert("mimeType".into(), st(mime));
+            props.insert("bufferView".into(), num(view));
         }
     }
     for i in 0..doc["accessors"].list()?.len() {
@@ -204,12 +204,12 @@ pub fn pack(doc: &mut J, mut binary: Vec<u8>, path: &Path) -> R<(Vec<u8>, Vec<De
             ("byteOffset", num(off)),
             ("byteLength", num(dense.len())),
         ]))?;
-        if let J::Arr(arr) = &mut doc["accessors"] {
-            if let J::Obj(m) = &mut arr[i] {
-                m.remove("sparse");
-                m.remove("byteOffset");
-                m.insert("bufferView".into(), num(view));
-            }
+        if let J::Arr(arr) = &mut doc["accessors"]
+            && let J::Obj(m) = &mut arr[i]
+        {
+            m.remove("sparse");
+            m.remove("byteOffset");
+            m.insert("bufferView".into(), num(view));
         }
     }
     doc["buffers"] = arr([obj([("byteLength", num(binary.len()))])]);

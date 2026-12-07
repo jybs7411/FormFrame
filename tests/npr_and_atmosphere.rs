@@ -1,0 +1,717 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+#[derive(Clone, Debug, PartialEq)]
+enum Val {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Val>),
+    Obj(BTreeMap<String, Val>),
+}
+
+impl Val {
+    fn get(&self, k: &str) -> &Val {
+        match self {
+            Val::Obj(m) => m.get(k).unwrap_or(&Val::Null),
+            _ => &Val::Null,
+        }
+    }
+}
+
+struct Parser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+impl<'a> Parser<'a> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+    fn str(&mut self) -> String {
+        self.i += 1;
+        let mut s = Vec::new();
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            self.i += 1;
+            if c == b'"' {
+                break;
+            }
+            if c == b'\\' {
+                let esc = self.b[self.i];
+                self.i += 1;
+                match esc {
+                    b'"' => s.push(b'"'),
+                    b'\\' => s.push(b'\\'),
+                    b'/' => s.push(b'/'),
+                    b'n' => s.push(b'\n'),
+                    b'r' => s.push(b'\r'),
+                    b't' => s.push(b'\t'),
+                    _ => s.push(esc),
+                }
+            } else {
+                s.push(c);
+            }
+        }
+        String::from_utf8(s).unwrap()
+    }
+    fn val(&mut self) -> Val {
+        self.ws();
+        match self.b[self.i] {
+            b'{' => {
+                self.i += 1;
+                let mut m = BTreeMap::new();
+                loop {
+                    self.ws();
+                    if self.b[self.i] == b'}' {
+                        self.i += 1;
+                        return Val::Obj(m);
+                    }
+                    let k = self.str();
+                    self.ws();
+                    assert_eq!(self.b[self.i], b':');
+                    self.i += 1;
+                    let v = self.val();
+                    m.insert(k, v);
+                    self.ws();
+                    if self.b[self.i] == b',' {
+                        self.i += 1;
+                    }
+                }
+            }
+            b'[' => {
+                self.i += 1;
+                let mut a = Vec::new();
+                loop {
+                    self.ws();
+                    if self.b[self.i] == b']' {
+                        self.i += 1;
+                        return Val::Arr(a);
+                    }
+                    a.push(self.val());
+                    self.ws();
+                    if self.b[self.i] == b',' {
+                        self.i += 1;
+                    }
+                }
+            }
+            b'"' => Val::Str(self.str()),
+            b't' => {
+                self.i += 4;
+                Val::Bool(true)
+            }
+            b'f' => {
+                self.i += 5;
+                Val::Bool(false)
+            }
+            b'n' => {
+                self.i += 4;
+                Val::Null
+            }
+            _ => {
+                let s = self.i;
+                while self.i < self.b.len()
+                    && (self.b[self.i].is_ascii_digit()
+                        || matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E'))
+                {
+                    self.i += 1;
+                }
+                let n: f64 = std::str::from_utf8(&self.b[s..self.i])
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                Val::Num(n)
+            }
+        }
+    }
+}
+
+fn parse_json(s: &str) -> Val {
+    let mut p = Parser {
+        b: s.as_bytes(),
+        i: 0,
+    };
+    p.val()
+}
+
+fn binary_path() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    let name = format!("formframe{}", std::env::consts::EXE_SUFFIX);
+    for cand in [dir.join(&name), dir.parent().unwrap().join(&name)] {
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    PathBuf::from(env!("CARGO_BIN_EXE_formframe"))
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test_npr_and_atmosphere")
+        .join(name);
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn run_cli(cwd: &Path, threads: Option<usize>, json: &str) -> Val {
+    let mut cmd = Command::new(binary_path());
+    cmd.current_dir(cwd)
+        .args(["submit", "--standalone", "--json", "-"]);
+    if let Some(t) = threads {
+        cmd.args(["--threads", &t.to_string()]);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(json.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let code = out.status.code().unwrap_or(1);
+    assert_eq!(
+        code, 0,
+        "formframe failed:\nstdout={stdout}\nstderr={stderr}"
+    );
+    let v = parse_json(&stdout);
+    assert_eq!(v.get("error"), &Val::Null, "unexpected error: {v:?}");
+    v
+}
+
+// Decode stored-deflate PNG generated by FormFrame (`src/image.rs`) into `(w, h, rgb)`
+fn decode_stored_png_rgb(path: &Path) -> (usize, usize, Vec<[u8; 3]>) {
+    let data = fs::read(path).unwrap();
+    assert_eq!(&data[..8], b"\x89PNG\r\n\x1a\n");
+    let mut chunks = &data[8..];
+    let mut w = 0usize;
+    let mut h = 0usize;
+    let mut channels = 3usize;
+    let mut stream = Vec::new();
+    while !chunks.is_empty() {
+        let n = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
+        let kind = &chunks[4..8];
+        let payload = &chunks[8..8 + n];
+        match kind {
+            b"IHDR" => {
+                w = u32::from_be_bytes(payload[..4].try_into().unwrap()) as usize;
+                h = u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
+                channels = if payload[9] == 6 { 4 } else { 3 };
+            }
+            b"IDAT" => stream.extend_from_slice(payload),
+            b"IEND" => break,
+            _ => {}
+        }
+        chunks = &chunks[12 + n..];
+    }
+    assert_eq!(stream[..2], [0x78, 1]);
+    let mut blocks = &stream[2..];
+    let mut raw = Vec::new();
+    loop {
+        let flag = blocks[0];
+        let n = u16::from_le_bytes(blocks[1..3].try_into().unwrap()) as usize;
+        raw.extend_from_slice(&blocks[5..5 + n]);
+        blocks = &blocks[5 + n..];
+        if flag == 1 {
+            break;
+        }
+    }
+    let stride = 1 + w * channels;
+    assert_eq!(raw.len(), h * stride);
+    let mut pixels = Vec::with_capacity(w * h);
+    for y in 0..h {
+        let row = &raw[y * stride + 1..(y + 1) * stride];
+        for px in row.chunks_exact(channels) {
+            pixels.push([px[0], px[1], px[2]]);
+        }
+    }
+    (w, h, pixels)
+}
+
+type MeshData = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[u16; 3]>);
+
+fn append_cylinder(
+    cx: f32,
+    cz: f32,
+    radius: f32,
+    y0: f32,
+    y1: f32,
+    sides: usize,
+    rings: usize,
+) -> MeshData {
+    let mut verts = Vec::new();
+    let mut norms = Vec::new();
+    let mut tris = Vec::new();
+    for r in 0..=rings {
+        let y = y0 + (y1 - y0) * (r as f32 / rings as f32);
+        for s in 0..sides {
+            let a = s as f32 * std::f32::consts::TAU / sides as f32;
+            let nx = a.cos();
+            let nz = a.sin();
+            verts.push([cx + nx * radius, y, cz + nz * radius]);
+            norms.push([nx, 0.0, nz]);
+        }
+    }
+    for r in 0..rings {
+        let r0 = (r * sides) as u16;
+        let r1 = ((r + 1) * sides) as u16;
+        for s in 0..sides {
+            let ns = (s + 1) % sides;
+            tris.push([r0 + s as u16, r0 + ns as u16, r1 + ns as u16]);
+            tris.push([r0 + s as u16, r1 + ns as u16, r1 + s as u16]);
+        }
+    }
+    (verts, norms, tris)
+}
+
+fn append_box(lo: [f32; 3], hi: [f32; 3]) -> MeshData {
+    let mut verts = Vec::new();
+    let mut norms = Vec::new();
+    let mut tris = Vec::new();
+    let [x0, y0, z0] = lo;
+    let [x1, y1, z1] = hi;
+    let faces = [
+        (
+            [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
+            [0.0, 0.0, 1.0],
+        ),
+        (
+            [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]],
+            [0.0, 0.0, -1.0],
+        ),
+        (
+            [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]],
+            [1.0, 0.0, 0.0],
+        ),
+        (
+            [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]],
+            [-1.0, 0.0, 0.0],
+        ),
+        (
+            [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]],
+            [0.0, 1.0, 0.0],
+        ),
+        (
+            [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]],
+            [0.0, -1.0, 0.0],
+        ),
+    ];
+    for (pts, n) in faces {
+        let base = verts.len() as u16;
+        for p in pts {
+            verts.push(p);
+            norms.push(n);
+        }
+        tris.push([base, base + 1, base + 2]);
+        tris.push([base, base + 2, base + 3]);
+    }
+    (verts, norms, tris)
+}
+
+fn build_npr_scene_gltf(dir: &Path, name: &str) {
+    let hero = append_cylinder(0.0, 0.0, 0.44, 0.0, 1.7, 16, 4);
+    let mid = append_box([-2.8, 0.0, -5.2], [-1.7, 1.9, -4.1]);
+    let far = append_box([2.8, 0.0, -13.5], [5.0, 2.5, -12.0]);
+
+    let parts = [&hero, &mid, &far];
+    let mut bin = Vec::new();
+    let mut views_json = Vec::new();
+    let mut accs_json = Vec::new();
+    let mut bv_idx = 0usize;
+
+    for (verts, norms, tris) in parts {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for p in verts {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let pos_off = bin.len();
+        for p in verts {
+            for &v in p {
+                bin.extend(v.to_le_bytes());
+            }
+        }
+        let pos_len = bin.len() - pos_off;
+
+        let norm_off = bin.len();
+        for n in norms {
+            for &v in n {
+                bin.extend(v.to_le_bytes());
+            }
+        }
+        let norm_len = bin.len() - norm_off;
+
+        let idx_off = bin.len();
+        for t in tris {
+            for &idx in t {
+                bin.extend(idx.to_le_bytes());
+            }
+        }
+        let idx_len = bin.len() - idx_off;
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        views_json.push(format!(
+            r#"{{"buffer": 0, "byteOffset": {pos_off}, "byteLength": {pos_len}, "byteStride": 12}}"#
+        ));
+        views_json.push(format!(
+            r#"{{"buffer": 0, "byteOffset": {norm_off}, "byteLength": {norm_len}, "byteStride": 12}}"#
+        ));
+        views_json.push(format!(
+            r#"{{"buffer": 0, "byteOffset": {idx_off}, "byteLength": {idx_len}}}"#
+        ));
+
+        let vc = verts.len();
+        let ic = tris.len() * 3;
+        accs_json.push(format!(
+            r#"{{"bufferView": {}, "componentType": 5126, "count": {vc}, "type": "VEC3", "min": [{}, {}, {}], "max": [{}, {}, {}]}}"#,
+            bv_idx, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]
+        ));
+        accs_json.push(format!(
+            r#"{{"bufferView": {}, "componentType": 5126, "count": {vc}, "type": "VEC3"}}"#,
+            bv_idx + 1
+        ));
+        accs_json.push(format!(
+            r#"{{"bufferView": {}, "componentType": 5123, "count": {ic}, "type": "SCALAR"}}"#,
+            bv_idx + 2
+        ));
+        bv_idx += 3;
+    }
+
+    let bin_name = format!("{name}.bin");
+    fs::write(dir.join(&bin_name), &bin).unwrap();
+
+    let gltf = format!(
+        r#"{{
+  "asset": {{"version": "2.0"}},
+  "scene": 0,
+  "scenes": [{{"nodes": [0, 1, 2]}}],
+  "nodes": [
+    {{"name": "Hero", "mesh": 0}},
+    {{"name": "MidPillar", "mesh": 1}},
+    {{"name": "FarPillar", "mesh": 2}}
+  ],
+  "materials": [
+    {{"name": "HeroMat", "pbrMetallicRoughness": {{"baseColorFactor": [0.76, 0.44, 0.34, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.65}}}},
+    {{"name": "MidMat", "pbrMetallicRoughness": {{"baseColorFactor": [0.28, 0.56, 0.34, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.75}}}},
+    {{"name": "FarMat", "pbrMetallicRoughness": {{"baseColorFactor": [0.90, 0.14, 0.14, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.75}}}}
+  ],
+  "meshes": [
+    {{"primitives": [{{"attributes": {{"POSITION": 0, "NORMAL": 1}}, "indices": 2, "material": 0}}]}},
+    {{"primitives": [{{"attributes": {{"POSITION": 3, "NORMAL": 4}}, "indices": 5, "material": 1}}]}},
+    {{"primitives": [{{"attributes": {{"POSITION": 6, "NORMAL": 7}}, "indices": 8, "material": 2}}]}}
+  ],
+  "buffers": [{{"byteLength": {}, "uri": "{bin_name}"}}],
+  "bufferViews": [{}],
+  "accessors": [{}]
+}}"#,
+        bin.len(),
+        views_json.join(","),
+        accs_json.join(","),
+    );
+    fs::write(dir.join(format!("{name}.gltf")), gltf).unwrap();
+}
+
+fn render_shot(dir: &Path, out_name: &str, threads: usize, extra_fields: &str) -> Vec<u8> {
+    let out_file = format!("{out_name}.png");
+    let comma = if extra_fields.trim().is_empty() {
+        String::new()
+    } else {
+        format!(",{extra_fields}")
+    };
+    let job = format!(
+        r#"{{
+          "op": "shot",
+          "model": "scene.gltf",
+          "fps": 30,
+          "frame": 0,
+          "width": 160,
+          "height": 120,
+          "quality": "high",
+          "ssaa": 2,
+          "floor": false,
+          "background": {{"top": [170, 185, 210], "bottom": [120, 135, 160]}},
+          "camera_keys": [
+            {{"frame": 0, "pos": [0.0, 1.0, 3.2], "target": [0.0, 0.9, -2.0]}}
+          ],
+          "passes": ["rgb"],
+          "output": "{out_file}"
+          {comma}
+        }}"#
+    );
+    run_cli(dir, Some(threads), &job);
+    fs::read(dir.join(&out_file)).unwrap()
+}
+
+fn mean_luma(pixels: &[[u8; 3]]) -> f64 {
+    let sum: f64 = pixels
+        .iter()
+        .map(|p| 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64)
+        .sum();
+    sum / pixels.len().max(1) as f64
+}
+
+#[test]
+fn npr_presets_render_distinctly_and_match_1_vs_4_threads() {
+    let dir = temp_dir("presets");
+    build_npr_scene_gltf(&dir, "scene");
+
+    let mut images = Vec::new();
+    for preset in ["ink_wash_drama", "stylized_cel", "dark_fantasy_rim"] {
+        let extra = format!(r#""look_preset": "{preset}""#);
+        let t1 = render_shot(&dir, &format!("{preset}_t1"), 1, &extra);
+        let t4 = render_shot(&dir, &format!("{preset}_t4"), 4, &extra);
+        assert_eq!(t1, t4, "1 vs 4 thread byte mismatch for preset {preset}");
+        images.push((preset, t1));
+    }
+
+    assert_ne!(images[0].1, images[1].1);
+    assert_ne!(images[0].1, images[2].1);
+    assert_ne!(images[1].1, images[2].1);
+
+    // Explicit field overrides cleanly override preset defaults
+    let overridden = render_shot(
+        &dir,
+        "ink_override_t1",
+        1,
+        r#""look_preset": "ink_wash_drama", "outline": false, "god_rays": false"#,
+    );
+    let overridden_t4 = render_shot(
+        &dir,
+        "ink_override_t4",
+        4,
+        r#""look_preset": "ink_wash_drama", "outline": false, "god_rays": false"#,
+    );
+    assert_eq!(overridden, overridden_t4);
+    assert_ne!(
+        overridden, images[0].1,
+        "explicit outline:false override must change ink_wash_drama output"
+    );
+}
+
+#[test]
+fn outline_rim_aerial_fog_and_god_rays_behavioral_checks() {
+    let dir = temp_dir("features");
+    build_npr_scene_gltf(&dir, "scene");
+
+    let base_bytes = render_shot(&dir, "base_t1", 1, "");
+    let base_t4 = render_shot(&dir, "base_t4", 4, "");
+    assert_eq!(base_bytes, base_t4);
+    let (w, h, base_px) = decode_stored_png_rgb(&dir.join("base_t1.png"));
+
+    // 1. AOV Variable Outline: cel vs ink (dry_brush / ink_noise) darken edges vs baseline
+    let cel_ol_t1 = render_shot(
+        &dir,
+        "cel_ol_t1",
+        1,
+        r#""outline": {"mode": "cel", "color": [8, 8, 12], "width_px": 2.0, "light_taper": 0.4, "curvature_strength": 1.0}"#,
+    );
+    let cel_ol_t4 = render_shot(
+        &dir,
+        "cel_ol_t4",
+        4,
+        r#""outline": {"mode": "cel", "color": [8, 8, 12], "width_px": 2.0, "light_taper": 0.4, "curvature_strength": 1.0}"#,
+    );
+    assert_eq!(cel_ol_t1, cel_ol_t4);
+
+    let ink_ol_t1 = render_shot(
+        &dir,
+        "ink_ol_t1",
+        1,
+        r#""outline": {"mode": "ink", "color": [8, 8, 12], "width_px": 2.8, "light_taper": 0.6, "dry_brush": 0.7, "ink_noise": 0.7}"#,
+    );
+    let ink_ol_t4 = render_shot(
+        &dir,
+        "ink_ol_t4",
+        4,
+        r#""outline": {"mode": "ink", "color": [8, 8, 12], "width_px": 2.8, "light_taper": 0.6, "dry_brush": 0.7, "ink_noise": 0.7}"#,
+    );
+    assert_eq!(ink_ol_t1, ink_ol_t4);
+    assert_ne!(cel_ol_t1, base_bytes);
+    assert_ne!(ink_ol_t1, base_bytes);
+    assert_ne!(cel_ol_t1, ink_ol_t1);
+
+    let (_, _, cel_px) = decode_stored_png_rgb(&dir.join("cel_ol_t1.png"));
+    let (_, _, ink_px) = decode_stored_png_rgb(&dir.join("ink_ol_t1.png"));
+    let dark_edges_cel = cel_px
+        .iter()
+        .zip(&base_px)
+        .filter(|(c, b)| {
+            (c[0] as i32 + c[1] as i32 + c[2] as i32) + 40
+                < (b[0] as i32 + b[1] as i32 + b[2] as i32)
+        })
+        .count();
+    let dark_edges_ink = ink_px
+        .iter()
+        .zip(&base_px)
+        .filter(|(c, b)| {
+            (c[0] as i32 + c[1] as i32 + c[2] as i32) + 40
+                < (b[0] as i32 + b[1] as i32 + b[2] as i32)
+        })
+        .count();
+    assert!(
+        dark_edges_cel > 80,
+        "expected cel outline stroke pixels, got {dark_edges_cel}"
+    );
+    assert!(
+        dark_edges_ink > 80,
+        "expected ink outline stroke pixels, got {dark_edges_ink}"
+    );
+
+    // 2. Per-material stylized overrides (`cel_ramp` + `rim_light` + `sss_wrap` on HeroMat)
+    let mat_npr_t1 = render_shot(
+        &dir,
+        "mat_npr_t1",
+        1,
+        r#""material_overrides": [{"match": "HeroMat", "cel_ramp": {"bands": 3, "softness": 0.05, "shadow_tint": [0.35, 0.40, 0.72]}, "rim_light": {"strength": 1.8, "power": 2.4, "color": [0.8, 0.95, 1.5], "backlit": 0.6}, "sss_wrap": {"strength": 0.35, "color": [1.0, 0.55, 0.45]}}]"#,
+    );
+    let mat_npr_t4 = render_shot(
+        &dir,
+        "mat_npr_t4",
+        4,
+        r#""material_overrides": [{"match": "HeroMat", "cel_ramp": {"bands": 3, "softness": 0.05, "shadow_tint": [0.35, 0.40, 0.72]}, "rim_light": {"strength": 1.8, "power": 2.4, "color": [0.8, 0.95, 1.5], "backlit": 0.6}, "sss_wrap": {"strength": 0.35, "color": [1.0, 0.55, 0.45]}}]"#,
+    );
+    assert_eq!(mat_npr_t1, mat_npr_t4);
+    assert_ne!(mat_npr_t1, base_bytes);
+    let (_, _, mat_px) = decode_stored_png_rgb(&dir.join("mat_npr_t1.png"));
+    // Hero occupies center column, FarPillar on far right should be unchanged
+    let mut right_edge_diff = 0usize;
+    let mut center_diff = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let d = (mat_px[i][0] as i32 - base_px[i][0] as i32).abs()
+                + (mat_px[i][1] as i32 - base_px[i][1] as i32).abs()
+                + (mat_px[i][2] as i32 - base_px[i][2] as i32).abs();
+            if d > 8 {
+                if x > w / 2 - 20 && x < w / 2 + 20 {
+                    center_diff += 1;
+                } else if x > (w * 3) / 4 {
+                    right_edge_diff += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        center_diff > 100,
+        "HeroMat NPR overrides should alter central Hero shading: {center_diff}"
+    );
+    assert_eq!(
+        right_edge_diff, 0,
+        "HeroMat-only override should not leak onto far-right pillar"
+    );
+
+    // 3. Color-separated aerial_fog shifts saturated FarPillar toward cool desaturated haze
+    let af_t1 = render_shot(
+        &dir,
+        "af_t1",
+        1,
+        r#""aerial_fog": {"near_start": 1.5, "mid_dist": 6.0, "far_end": 16.0, "near_color": [235, 215, 190], "mid_color": [165, 180, 200], "far_color": [130, 158, 220], "density": 2.4, "desaturate_mid": 0.4, "desaturate_far": 0.85}"#,
+    );
+    let af_t4 = render_shot(
+        &dir,
+        "af_t4",
+        4,
+        r#""aerial_fog": {"near_start": 1.5, "mid_dist": 6.0, "far_end": 16.0, "near_color": [235, 215, 190], "mid_color": [165, 180, 200], "far_color": [130, 158, 220], "density": 2.4, "desaturate_mid": 0.4, "desaturate_far": 0.85}"#,
+    );
+    assert_eq!(af_t1, af_t4);
+    let (_, _, af_px) = decode_stored_png_rgb(&dir.join("af_t1.png"));
+
+    let far_red_indices: Vec<usize> = (0..base_px.len())
+        .filter(|&i| {
+            let p = base_px[i];
+            p[0] as i32 > p[1] as i32 + 35 && p[0] as i32 > p[2] as i32 + 35
+        })
+        .collect();
+    assert!(
+        far_red_indices.len() > 20,
+        "expected visible red FarPillar pixels in baseline, got {}",
+        far_red_indices.len()
+    );
+    let chroma = |p: [u8; 3]| -> f64 {
+        let maxc = p[0].max(p[1]).max(p[2]) as f64;
+        let minc = p[0].min(p[1]).min(p[2]) as f64;
+        maxc - minc
+    };
+    let avg_chroma_base: f64 = far_red_indices
+        .iter()
+        .map(|&i| chroma(base_px[i]))
+        .sum::<f64>()
+        / far_red_indices.len() as f64;
+    let avg_chroma_af: f64 = far_red_indices
+        .iter()
+        .map(|&i| chroma(af_px[i]))
+        .sum::<f64>()
+        / far_red_indices.len() as f64;
+    let avg_blue_base: f64 = far_red_indices
+        .iter()
+        .map(|&i| base_px[i][2] as f64)
+        .sum::<f64>()
+        / far_red_indices.len() as f64;
+    let avg_blue_af: f64 = far_red_indices
+        .iter()
+        .map(|&i| af_px[i][2] as f64)
+        .sum::<f64>()
+        / far_red_indices.len() as f64;
+    assert!(
+        avg_chroma_af < avg_chroma_base - 15.0,
+        "aerial_fog must desaturate far pillar: base={avg_chroma_base:.1}, af={avg_chroma_af:.1}"
+    );
+    assert!(
+        avg_blue_af > avg_blue_base + 15.0,
+        "aerial_fog must tint far pillar toward cool far_color blue: base={avg_blue_base:.1}, af={avg_blue_af:.1}"
+    );
+
+    // 4. Screen-space god_rays adds deterministic shafts over medium sky backdrop
+    let gr_t1 = render_shot(
+        &dir,
+        "gr_t1",
+        1,
+        r#""god_rays": {"intensity": 1.6, "decay": 0.94, "density": 1.1, "samples": 24, "threshold": 0.25, "light_pos": [0.5, 0.35], "color": [255, 240, 210]}"#,
+    );
+    let gr_t4 = render_shot(
+        &dir,
+        "gr_t4",
+        4,
+        r#""god_rays": {"intensity": 1.6, "decay": 0.94, "density": 1.1, "samples": 24, "threshold": 0.25, "light_pos": [0.5, 0.35], "color": [255, 240, 210]}"#,
+    );
+    assert_eq!(gr_t1, gr_t4);
+    let (_, _, gr_px) = decode_stored_png_rgb(&dir.join("gr_t1.png"));
+    let luma_base = mean_luma(&base_px);
+    let luma_gr = mean_luma(&gr_px);
+    assert!(
+        luma_gr > luma_base + 3.0,
+        "god_rays must noticeably brighten image around light source/sky: base={luma_base:.2}, gr={luma_gr:.2}"
+    );
+}
+
+#[test]
+fn pbr_presets_regression_and_multithread_parity() {
+    let dir = temp_dir("pbr_parity");
+    build_npr_scene_gltf(&dir, "scene");
+
+    for preset in ["studio_pbr", "cinematic_agx"] {
+        let extra = format!(r#""look_preset": "{preset}""#);
+        let t1 = render_shot(&dir, &format!("{preset}_t1"), 1, &extra);
+        let t4 = render_shot(&dir, &format!("{preset}_t4"), 4, &extra);
+        assert_eq!(t1, t4, "PBR 1 vs 4 thread byte mismatch for {preset}");
+    }
+}

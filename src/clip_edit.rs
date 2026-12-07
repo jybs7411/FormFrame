@@ -64,64 +64,121 @@ pub(crate) fn metadata(src: &J, clip: &Clip, n: usize, fps: f64) -> R<(J, J)> {
         events["fps"] = J::Num(fps);
         events["duration_s"] = J::Num((n - 1) as f64 / fps);
     }
-    if let Ok(old) = qa["fps"].f() {
-        if old != fps {
-            for k in ["hit_frame", "tell_frames"] {
-                if let Ok(i) = qa[k].u() {
-                    qa[k] = num(((i as f64 * fps / old).round() as usize).min(n - 1));
-                }
+    if let Ok(old) = qa["fps"].f()
+        && old != fps
+    {
+        for k in ["hit_frame", "tell_frames"] {
+            if let Ok(i) = qa[k].u() {
+                qa[k] = num(((i as f64 * fps / old).round() as usize).min(n - 1));
             }
-            if let J::Arr(feet) = &mut qa["feet"] {
-                for foot in feet {
-                    for k in ["contacts", "contact_ids"] {
-                        if let J::Arr(values) = &foot[k] {
-                            if !values.is_empty() {
-                                foot[k] = arr((0..n).map(|i| {
-                                    values[((i as f64 * old / fps).round() as usize)
-                                        .min(values.len() - 1)]
-                                    .clone()
-                                }));
-                            }
-                        }
+        }
+        if let J::Arr(feet) = &mut qa["feet"] {
+            for foot in feet {
+                for k in ["contacts", "contact_ids"] {
+                    if let J::Arr(values) = &foot[k]
+                        && !values.is_empty()
+                    {
+                        foot[k] = arr((0..n).map(|i| {
+                            values[((i as f64 * old / fps).round() as usize).min(values.len() - 1)]
+                                .clone()
+                        }));
                     }
                 }
             }
-            qa["fps"] = J::Num(fps);
         }
+        qa["fps"] = J::Num(fps);
     }
     Ok((events, qa))
 }
 
 pub fn edit(m: &Model, j: &J) -> R<J> {
-    let source = j["source_clip"].s()?;
-    let clip = m.clip(source)?;
     if m.rest.is_empty() {
         return fail("clip-edit needs at least one node");
     }
+    let has_source = j["source_clip"] != J::Null;
+    let has_keyposes = j["keyposes"] != J::Null;
+    if !has_source && !has_keyposes {
+        return fail("clip-edit requires source_clip or keyposes");
+    }
     let fps = rate(&j["fps"], 30.)?;
-    let mut last = (clip.duration * fps).round();
+    let mut max_morph_f = 0usize;
     for entry in j["morph_keys"].list()? {
         for key in entry["keys"].items()? {
-            last = last.max(key.items()?.first().ok_or("empty morph key")?.u()? as f64);
+            max_morph_f = max_morph_f.max(key.items()?.first().ok_or("empty morph key")?.u()?);
         }
     }
-    if last > 36000. || ((last as usize) + 1).saturating_mul(m.rest.len()) > 1_000_000 {
-        return fail("clip exceeds pose budget");
-    }
-    let n = (last as usize).max(usize::from(clip.duration > 0.)) + 1;
-    let mut poses: Vec<_> = (0..n)
-        .map(|i| {
-            clip.pose(
-                m,
-                if i + 1 == n {
-                    clip.duration
-                } else {
-                    i as f64 / fps
-                },
-            )
-        })
-        .collect();
+
+    let (src_clip, src_anim) = if has_source {
+        let source = j["source_clip"].s()?;
+        let clip = m.clip(source)?;
+        let anim = if source == "@rest" {
+            None
+        } else {
+            Some(m.animation(source)?)
+        };
+        (Some(clip), anim)
+    } else {
+        (None, None)
+    };
+
     let mut applied = vec![];
+    let mut poses = if has_keyposes {
+        let base_poses = if let Some(ref clip) = src_clip {
+            let mut last = (clip.duration * fps).round().max(max_morph_f as f64);
+            if let Ok(req_n) = j["frames"].u() {
+                last = last.max(req_n.saturating_sub(1) as f64);
+            }
+            if last > 36000. || ((last as usize) + 1).saturating_mul(m.rest.len()) > 1_000_000 {
+                return fail("clip exceeds pose budget");
+            }
+            let bn = (last as usize).max(usize::from(clip.duration > 0.)) + 1;
+            Some(
+                (0..bn)
+                    .map(|i| {
+                        clip.pose(
+                            m,
+                            if i + 1 == bn && clip.duration > 0.0 {
+                                clip.duration
+                            } else {
+                                i as f64 / fps
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
+        let (syn, sn) = crate::pose_synth::synthesize(m, base_poses.as_deref(), j, fps)?;
+        if max_morph_f >= sn {
+            return fail("morph_keys exceed synthesized keyposes frame range");
+        }
+        applied.push(st("keyposes"));
+        syn
+    } else {
+        let clip = src_clip.as_ref().unwrap();
+        let mut last = (clip.duration * fps).round().max(max_morph_f as f64);
+        if let Ok(req_n) = j["frames"].u() {
+            last = last.max(req_n.saturating_sub(1) as f64);
+        }
+        if last > 36000. || ((last as usize) + 1).saturating_mul(m.rest.len()) > 1_000_000 {
+            return fail("clip exceeds pose budget");
+        }
+        let n = (last as usize).max(usize::from(clip.duration > 0.)) + 1;
+        (0..n)
+            .map(|i| {
+                clip.pose(
+                    m,
+                    if i + 1 == n && clip.duration > 0.0 {
+                        clip.duration
+                    } else {
+                        i as f64 / fps
+                    },
+                )
+            })
+            .collect()
+    };
+    let n = poses.len();
     let mut warnings = vec![];
     let layer = &j["layer"];
     if *layer != J::Null {
@@ -233,8 +290,22 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             )))
         }
     }
-    let src = m.animation(source)?;
-    let (mut events, mut qa) = metadata(src, &clip, n, fps)?;
+    if j["breathing"] != J::Null || j["idle_sway"] != J::Null || j["look_at"] != J::Null {
+        let roles = crate::pose_synth::RigRoles::resolve(m);
+        if crate::micro_motion::apply_breathing(m, &roles, &mut poses, fps, &j["breathing"])? {
+            applied.push(st("breathing"));
+        }
+        if crate::micro_motion::apply_idle_sway(m, &roles, &mut poses, fps, &j["idle_sway"])? {
+            applied.push(st("idle_sway"));
+        }
+        if crate::micro_motion::apply_look_at(m, &roles, &mut poses, fps, &j["look_at"])? {
+            applied.push(st("look_at"));
+        }
+    }
+    let (mut events, mut qa) = match (&src_clip, src_anim) {
+        (Some(clip), Some(src)) => metadata(src, clip, n, fps)?,
+        _ => (J::Null, J::Null),
+    };
     if j["mirror"] == J::Bool(true) {
         let mut ids = std::collections::BTreeMap::new();
         for (i, name) in m.names.iter().enumerate() {
@@ -297,6 +368,16 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         }
         applied.push(st("loop_blend"));
     }
+    let mut physics_baked = None;
+    if j["bake_physics"] != J::Null {
+        let (report, phys_warn) =
+            crate::physics::bake_clip(m, &mut poses, fps, &j["bake_physics"])?;
+        applied.push(st("bake_physics"));
+        for w in phys_warn {
+            warnings.push(st(&w));
+        }
+        physics_baked = Some(report);
+    }
     let tolerance = if j["compress_tol_deg"] != J::Null {
         let deg = j["compress_tol_deg"].f()?;
         let meters = j["compress_tol_m"].opt_f(0.001)?;
@@ -326,9 +407,13 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         let values = morph.entry(node).or_insert_with(|| {
             (0..n)
                 .flat_map(|f| {
-                    clip.weights(node, f as f64 / fps, &defaults)
-                        .into_iter()
-                        .map(|v| v as f32)
+                    if let Some(ref clip) = src_clip {
+                        clip.weights(node, f as f64 / fps, &defaults)
+                    } else {
+                        defaults.clone()
+                    }
+                    .into_iter()
+                    .map(|v| v as f32)
                 })
                 .collect::<Vec<_>>()
         });
@@ -367,21 +452,25 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         Path::new(j["output"].s()?),
         AnimationOptions {
             keep_static_bones: j["keep_static_bones"] == J::Bool(true),
-            qa: Some(&qa),
-            events: Some(&events),
+            qa: (qa != J::Null).then_some(&qa),
+            events: (events != J::Null).then_some(&events),
             tolerance,
-            source: Some(src),
+            source: src_anim,
             morph,
         },
     )?;
-    Ok(obj([
+    let mut res = obj([
         ("frames", num(n)),
         ("fps", J::Num(fps)),
         ("keyframes_before", num(before)),
         ("keyframes_after", num(after)),
         ("warnings", arr(warnings)),
         ("applied_edits", arr(applied)),
-    ]))
+    ]);
+    if let Some(pb) = physics_baked {
+        res["physics_baked"] = pb;
+    }
+    Ok(res)
 }
 
 #[cfg(test)]

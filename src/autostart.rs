@@ -8,6 +8,7 @@ pub struct LaunchOptions<'a> {
     pub threads: Option<usize>,
     pub renders: Option<usize>,
     pub mem_mb: Option<usize>,
+    pub renderer: Option<&'a str>,
 }
 
 #[cfg(windows)]
@@ -102,6 +103,9 @@ mod platform {
         }
         if let Some(mem_mb) = opts.mem_mb {
             cmd.push(format!(" --mem-mb {mem_mb}"));
+        }
+        if let Some(renderer) = opts.renderer {
+            cmd.push(format!(" --renderer {renderer}"));
         }
         let mut cmd = wide(&cmd);
         let program = wide(path.as_os_str());
@@ -210,6 +214,9 @@ mod platform {
         }
         if let Some(mem_mb) = opts.mem_mb {
             cmd.args(["--mem-mb", &mem_mb.to_string()]);
+        }
+        if let Some(renderer) = opts.renderer {
+            cmd.args(["--renderer", renderer]);
         }
         unsafe {
             cmd.pre_exec(|| {

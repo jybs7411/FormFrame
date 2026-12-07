@@ -1,0 +1,479 @@
+use crate::{
+    R, fail,
+    json::*,
+    kinematics::{range, turn, vec3, weight},
+    math::*,
+    model::Model,
+    pose_synth::{RigRoles, turn_world_axes},
+    timeline::smoothstep,
+};
+use std::{f64::consts::TAU, path::Path};
+
+fn opt_range(j: &J, k: &str, default: f64, lo: f64, hi: f64) -> R<f64> {
+    let v = j[k].opt_f(default)?;
+    if !v.is_finite() || !(lo..=hi).contains(&v) {
+        return fail(&format!(
+            "micro-motion parameter '{k}' out of range {lo}..={hi}"
+        ));
+    }
+    Ok(v)
+}
+
+fn frame_envelope(spec: &J, n: usize) -> R<(usize, usize, Vec<f64>)> {
+    let (a, b) = range(spec, n)?;
+    let ein = spec["ease_in_f"].opt_u(0)?;
+    let eout = spec["ease_out_f"].opt_u(0)?;
+    let ease = |d: usize, k: usize| {
+        if k == 0 {
+            1.0
+        } else {
+            smoothstep(d as f64 / k as f64)
+        }
+    };
+    let mut env = vec![0.0; n];
+    for (f, dst) in env.iter_mut().enumerate().take(b + 1).skip(a) {
+        *dst = ease(f - a, ein).min(ease(b - f, eout));
+    }
+    Ok((a, b, env))
+}
+
+fn loop_omega(rate_hz: f64, dur: f64, loop_safe: bool) -> f64 {
+    if loop_safe && dur > 1e-8 {
+        let cycles = (rate_hz * dur).round().max(1.0);
+        TAU * cycles / dur
+    } else {
+        TAU * rate_hz
+    }
+}
+
+pub fn apply_breathing(
+    m: &Model,
+    roles: &RigRoles,
+    poses: &mut [Vec<Tr>],
+    fps: f64,
+    spec: &J,
+) -> R<bool> {
+    if *spec == J::Null {
+        return Ok(false);
+    }
+    let n = poses.len();
+    let (a, b, env) = frame_envelope(spec, n)?;
+    let rate_hz = opt_range(spec, "rate_hz", 0.28, 0.05, 3.0)?;
+    let chest_deg = opt_range(spec, "chest_deg", 2.2, 0.0, 25.0)?;
+    let spine_deg = opt_range(spec, "spine_deg", 1.0, 0.0, 25.0)?;
+    let shoulder_deg = opt_range(spec, "shoulder_deg", 1.8, 0.0, 25.0)?;
+    let phase_rad = opt_range(spec, "phase_rad", 0.0, -100.0, 100.0)?;
+    let loop_safe = spec["loop_safe"] == J::Bool(true);
+    let dur = (b.saturating_sub(a)) as f64 / fps.max(1e-6);
+    let omega = loop_omega(rate_hz, dur, loop_safe);
+
+    let w_breath = |phi: f64| 0.5 * phi.sin() - 0.12 * (2.0 * phi).sin();
+
+    for f in a..=b {
+        let t = (f - a) as f64 / fps.max(1e-6);
+        let phi = omega * t + phase_rad;
+        let g = env[f];
+        let val = w_breath(phi) * g;
+        let sh_val = w_breath(phi - 0.35) * g;
+
+        if let Some(sp) = roles.spine
+            && spine_deg.abs() > 1e-9
+        {
+            turn_world_axes(
+                m,
+                &mut poses[f],
+                sp,
+                roles.lateral,
+                V::Y,
+                roles.forward,
+                V(spine_deg * val, 0.0, 0.0),
+            );
+        }
+        if let Some(ch) = roles.chest
+            && chest_deg.abs() > 1e-9
+        {
+            turn_world_axes(
+                m,
+                &mut poses[f],
+                ch,
+                roles.lateral,
+                V::Y,
+                roles.forward,
+                V(chest_deg * val, 0.0, 0.0),
+            );
+        }
+        if shoulder_deg.abs() > 1e-9 {
+            for (sh_opt, sign) in [(roles.shoulder_l, 1.0), (roles.shoulder_r, -1.0)] {
+                if let Some(sh) = sh_opt {
+                    turn_world_axes(
+                        m,
+                        &mut poses[f],
+                        sh,
+                        roles.lateral,
+                        V::Y,
+                        roles.forward,
+                        V(0.0, 0.0, sign * shoulder_deg * sh_val),
+                    );
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+pub fn apply_idle_sway(
+    m: &Model,
+    roles: &RigRoles,
+    poses: &mut [Vec<Tr>],
+    fps: f64,
+    spec: &J,
+) -> R<bool> {
+    if *spec == J::Null {
+        return Ok(false);
+    }
+    let n = poses.len();
+    let (a, b, env) = frame_envelope(spec, n)?;
+    let rate_hz = opt_range(spec, "rate_hz", 0.22, 0.02, 3.0)?;
+    let pelvis_shift_m = opt_range(spec, "pelvis_shift_m", 0.018, 0.0, 0.5)?;
+    let fore_aft_m = opt_range(spec, "fore_aft_m", 0.006, 0.0, 0.5)?;
+    let spine_counter_deg = opt_range(spec, "spine_counter_deg", 2.0, 0.0, 25.0)?;
+    let phase_rad = opt_range(spec, "phase_rad", 0.0, -100.0, 100.0)?;
+    let loop_safe = spec["loop_safe"] == J::Bool(true);
+    let dur = (b.saturating_sub(a)) as f64 / fps.max(1e-6);
+    let omega = loop_omega(rate_hz, dur, loop_safe);
+
+    let shift_bone = roles.pelvis.or(roles.root).unwrap_or(0);
+    let torso_bones: Vec<usize> = [roles.spine, roles.chest].into_iter().flatten().collect();
+
+    for f in a..=b {
+        let t = (f - a) as f64 / fps.max(1e-6);
+        let phi = omega * t + phase_rad;
+        let g = env[f];
+        let world_shift = (roles.lateral * (phi.sin() * pelvis_shift_m)
+            + roles.forward * ((2.0 * phi).sin() * fore_aft_m))
+            * g;
+
+        let w = m.world(&poses[f]);
+        let local_shift = m.parent[shift_bone].map_or(world_shift, |pi| w[pi].inv_dir(world_shift));
+        poses[f][shift_bone].t = poses[f][shift_bone].t + local_shift;
+
+        if !torso_bones.is_empty() && spine_counter_deg.abs() > 1e-9 {
+            let share = 1.0 / torso_bones.len() as f64;
+            let roll = -phi.sin() * spine_counter_deg * g * share;
+            for &tb in &torso_bones {
+                turn_world_axes(
+                    m,
+                    &mut poses[f],
+                    tb,
+                    roles.lateral,
+                    V::Y,
+                    roles.forward,
+                    V(0.0, 0.0, roll),
+                );
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[allow(clippy::large_enum_variant)]
+enum LookTarget {
+    Static(V),
+    Keys(Vec<(f64, V)>),
+    Actor {
+        model: Model,
+        clip_idx: usize,
+        bone: Option<usize>,
+        offset: V,
+    },
+}
+
+impl LookTarget {
+    fn sample(&self, f: usize, fps: f64) -> V {
+        match self {
+            Self::Static(v) => *v,
+            Self::Keys(ks) => {
+                let ff = f as f64;
+                if ff <= ks[0].0 {
+                    return ks[0].1;
+                }
+                if ff >= ks.last().unwrap().0 {
+                    return ks.last().unwrap().1;
+                }
+                let hi = ks.partition_point(|k| k.0 < ff).min(ks.len() - 1);
+                let lo = hi.saturating_sub(1);
+                let span = (ks[hi].0 - ks[lo].0).max(1e-9);
+                ks[lo]
+                    .1
+                    .lerp(ks[hi].1, ((ff - ks[lo].0) / span).clamp(0.0, 1.0))
+            }
+            Self::Actor {
+                model,
+                clip_idx,
+                bone,
+                offset,
+            } => {
+                let t = f as f64 / fps.max(1e-6);
+                let w = model
+                    .clip(&format!("#{clip_idx}"))
+                    .map_or_else(|_| model.world(&model.rest), |c| c.world(model, t));
+                bone.map_or_else(
+                    || model.order.first().map_or(*offset, |&r| w[r].pt(*offset)),
+                    |b| w[b].pt(*offset),
+                )
+            }
+        }
+    }
+}
+
+pub fn apply_look_at(
+    m: &Model,
+    roles: &RigRoles,
+    poses: &mut [Vec<Tr>],
+    fps: f64,
+    spec: &J,
+) -> R<bool> {
+    if *spec == J::Null {
+        return Ok(false);
+    }
+    let head = roles
+        .head
+        .or(roles.neck)
+        .ok_or("look_at requires a head or neck bone")?;
+    let neck = roles.neck.filter(|&nk| nk != head);
+
+    let has_static = spec["target"] != J::Null;
+    let has_keys = spec["target_keys"] != J::Null;
+    let has_actor = spec["target_actor"] != J::Null;
+    let src_count = usize::from(has_static) + usize::from(has_keys) + usize::from(has_actor);
+    if src_count != 1 {
+        return fail("look_at requires exactly one of target, target_keys, or target_actor");
+    }
+
+    let tgt = if has_static {
+        LookTarget::Static(vec3(&spec["target"])?)
+    } else if has_keys {
+        let raw = spec["target_keys"].list()?;
+        if raw.is_empty() {
+            return fail("look_at.target_keys cannot be empty");
+        }
+        let mut ks = Vec::with_capacity(raw.len());
+        let mut prev_t = f64::NEG_INFINITY;
+        for row in raw {
+            let nums = row.numbers::<4>()?;
+            if nums[0] < 0.0 || nums[0] <= prev_t {
+                return fail("look_at.target_keys frames must strictly increase from >= 0");
+            }
+            prev_t = nums[0];
+            ks.push((nums[0], V(nums[1], nums[2], nums[3])));
+        }
+        LookTarget::Keys(ks)
+    } else {
+        let ta = &spec["target_actor"];
+        let amodel = Model::rig(Path::new(ta["model"].s()?))?;
+        let cname = ta["clip"].s()?;
+        let _ = amodel.clip(cname)?;
+        let cidx = amodel.doc["animations"]
+            .list()?
+            .iter()
+            .position(|c| c["name"].s().ok() == Some(cname))
+            .or_else(|| cname.strip_prefix('#').and_then(|s| s.parse().ok()))
+            .unwrap_or(0);
+        let abone = ta["bone"].s().ok().map(|b| amodel.id(b)).transpose()?;
+        let offset = vec3(&ta["offset"])?;
+        LookTarget::Actor {
+            model: amodel,
+            clip_idx: cidx,
+            bone: abone,
+            offset,
+        }
+    };
+
+    let n = poses.len();
+    let (a, b, env) = frame_envelope(spec, n)?;
+    let w_strength = weight(&spec["weight"])?;
+    let max_yaw = opt_range(spec, "max_yaw_deg", 55.0, 0.0, 120.0)?;
+    let max_pitch = opt_range(spec, "max_pitch_deg", 35.0, 0.0, 90.0)?;
+    let neck_share = opt_range(spec, "neck_share", 0.4, 0.0, 1.0)?;
+    let lag_s = opt_range(spec, "lag_s", 0.12, 0.0, 2.0)?;
+    let custom_fwd = if spec["forward"] != J::Null {
+        let v = vec3(&spec["forward"])?.unit();
+        if v.len() < 0.5 {
+            return fail("look_at.forward cannot be zero");
+        }
+        v
+    } else {
+        roles.forward
+    };
+
+    let rest_world = m.world(&m.rest);
+    let base_ref = roles
+        .chest
+        .or(roles.spine)
+        .or(roles.pelvis)
+        .or(m.parent[head]);
+    let rest_base_q_inv = base_ref.map_or(Q::default(), |bi| rest_world[bi].decomp().q.inv());
+    let local_base_fwd = rest_base_q_inv.rot(custom_fwd).unit();
+    let local_base_up = rest_base_q_inv.rot(V::Y).unit();
+
+    let dt = 1.0 / fps.max(1e-6);
+    let alpha_neck = if lag_s * 0.65 <= 1e-6 {
+        1.0
+    } else {
+        1.0 - (-dt / (lag_s * 0.65)).exp()
+    };
+    let alpha_head = if lag_s <= 1e-6 {
+        1.0
+    } else {
+        1.0 - (-dt / lag_s).exp()
+    };
+
+    let mut state_neck = (0.0f64, 0.0f64);
+    let mut state_head = (0.0f64, 0.0f64);
+
+    for f in a..=b {
+        let world = m.world(&poses[f]);
+        let (fwd, up) = if let Some(bi) = base_ref {
+            let bq = world[bi].decomp().q;
+            (bq.rot(local_base_fwd).unit(), bq.rot(local_base_up).unit())
+        } else {
+            (custom_fwd, V::Y)
+        };
+        let lat = up.cross(fwd).unit();
+        let dir = (tgt.sample(f, fps) - world[head].1).unit();
+
+        let (want_yaw, want_pitch) = if dir.len() > 0.5 {
+            let xf = dir.dot(fwd);
+            let xl = dir.dot(lat);
+            let xu = dir.dot(up);
+            let horiz = (xf * xf + xl * xl).sqrt().max(1e-8);
+            let yaw = xl.atan2(xf).to_degrees().clamp(-max_yaw, max_yaw);
+            let pitch = (-xu.atan2(horiz)).to_degrees().clamp(-max_pitch, max_pitch);
+            (yaw, pitch)
+        } else {
+            (0.0, 0.0)
+        };
+
+        if f == a {
+            state_neck = (want_yaw, want_pitch);
+            state_head = (want_yaw, want_pitch);
+        } else {
+            state_neck.0 += (want_yaw - state_neck.0) * alpha_neck;
+            state_neck.1 += (want_pitch - state_neck.1) * alpha_neck;
+            state_head.0 += (want_yaw - state_head.0) * alpha_head;
+            state_head.1 += (want_pitch - state_head.1) * alpha_head;
+        }
+
+        let eff = w_strength * env[f];
+        if eff <= 0.0 {
+            continue;
+        }
+
+        if let Some(nk) = neck
+            && neck_share > 0.0
+        {
+            let q_nk = (crate::kinematics::axis(up, state_neck.0 * neck_share * eff)
+                * crate::kinematics::axis(lat, state_neck.1 * neck_share * eff))
+            .unit();
+            let w_cur = m.world(&poses[f]);
+            turn(m, &mut poses[f], &w_cur, nk, q_nk);
+        }
+
+        let head_share = if neck.is_some() {
+            1.0 - neck_share
+        } else {
+            1.0
+        };
+        if head_share > 0.0 {
+            let q_hd = (crate::kinematics::axis(up, state_head.0 * head_share * eff)
+                * crate::kinematics::axis(lat, state_head.1 * head_share * eff))
+            .unit();
+            let w_cur = m.world(&poses[f]);
+            turn(m, &mut poses[f], &w_cur, head, q_hd);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::parse;
+
+    fn mini_humanoid() -> Model {
+        Model {
+            deps: vec![],
+            doc: J::Null,
+            bin: vec![],
+            names: [
+                "pelvis",
+                "spine",
+                "chest",
+                "neck",
+                "head",
+                "upper_arm.L",
+                "upper_arm.R",
+            ]
+            .map(String::from)
+            .to_vec(),
+            parent: vec![None, Some(0), Some(1), Some(2), Some(3), Some(2), Some(2)],
+            order: vec![0, 1, 2, 3, 4, 5, 6],
+            rest: vec![
+                Tr {
+                    t: V(0.0, 0.9, 0.0),
+                    ..Tr::default()
+                },
+                Tr {
+                    t: V(0.0, 0.2, 0.0),
+                    ..Tr::default()
+                },
+                Tr {
+                    t: V(0.0, 0.25, 0.0),
+                    ..Tr::default()
+                },
+                Tr {
+                    t: V(0.0, 0.15, 0.0),
+                    ..Tr::default()
+                },
+                Tr {
+                    t: V(0.0, 0.12, 0.0),
+                    ..Tr::default()
+                },
+                Tr {
+                    t: V(0.2, 0.1, 0.0),
+                    ..Tr::default()
+                },
+                Tr {
+                    t: V(-0.2, 0.1, 0.0),
+                    ..Tr::default()
+                },
+            ],
+            meshes: vec![],
+        }
+    }
+
+    #[test]
+    fn loop_safe_breathing_and_delayed_look_at() {
+        let m = mini_humanoid();
+        let roles = RigRoles::resolve(&m);
+        let mut poses = vec![m.rest.clone(); 31];
+        let spec = parse(br#"{"rate_hz":0.5,"chest_deg":4.0,"loop_safe":true}"#).unwrap();
+        assert!(apply_breathing(&m, &roles, &mut poses, 30.0, &spec).unwrap());
+        assert!(poses[0][2].q.dot(poses[30][2].q).abs() > 0.999999);
+        assert!(poses[7][2].q.dot(m.rest[2].q).abs() < 0.9999);
+
+        let mut look_poses = vec![m.rest.clone(); 16];
+        let look_spec = parse(
+            br#"{"target_keys":[[0,0,1.62,2.0],[2,2.0,1.62,0.5]],"lag_s":0.25,"neck_share":0.5}"#,
+        )
+        .unwrap();
+        assert!(apply_look_at(&m, &roles, &mut look_poses, 30.0, &look_spec).unwrap());
+        // After step target change at frame 2, neck leads head at frame 3 (ratio closer to full turn)
+        let nk_turn = 2.0 * (look_poses[3][3].q.inv() * m.rest[3].q).0.len();
+        let hd_turn = 2.0 * (look_poses[3][4].q.inv() * m.rest[4].q).0.len();
+        assert!(
+            nk_turn > hd_turn,
+            "neck={nk_turn} should lead head={hd_turn}"
+        );
+    }
+}
