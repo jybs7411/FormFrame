@@ -147,7 +147,9 @@ unsafe extern "system" {
     fn GetProcessAffinityMask(p: Handle, a: *mut usize, b: *mut usize) -> i32;
     fn SetProcessAffinityMask(p: Handle, mask: usize) -> i32;
     fn K32GetProcessMemoryInfo(p: Handle, v: *mut Memory, size: u32) -> i32;
+    fn K32EmptyWorkingSet(p: Handle) -> i32;
 }
+const DEFAULT_CPU_PCT: usize = 80;
 static CPU_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
 const DEFAULT_MEM_BUDGET: usize = 280_000_000;
 static MEM_BUDGET: std::sync::atomic::AtomicUsize =
@@ -168,6 +170,14 @@ pub fn compute_mem_budget(threads: usize, mem_mb: Option<usize>) -> usize {
         None => threads
             .saturating_mul(128 << 20)
             .clamp(512 << 20, 8usize << 30),
+    }
+}
+pub fn effective_cpu_cap(cpu_pct: Option<usize>) -> Option<usize> {
+    Some(cpu_pct.unwrap_or(DEFAULT_CPU_PCT)).filter(|pct| *pct < 100)
+}
+pub fn trim_working_set() {
+    unsafe {
+        K32EmptyWorkingSet(GetCurrentProcess());
     }
 }
 pub fn job_cpu_cap() -> Option<u32> {
@@ -236,9 +246,7 @@ pub fn init(
                 return Err(std::io::Error::last_os_error().into());
             }
         }
-        let cap = cpu_pct
-            .or(standalone.then_some(80))
-            .filter(|pct| *pct < 100);
+        let cap = effective_cpu_cap(cpu_pct);
         if standalone && cap.is_none() {
             return Ok(());
         }
@@ -621,5 +629,12 @@ mod tests {
         assert_eq!(compute_mem_budget(48, None), 48 * (128 << 20));
         assert_eq!(compute_mem_budget(2, Some(2048)), 2048 << 20);
         assert_eq!(compute_mem_budget(8, Some(128)), DEFAULT_MEM_BUDGET);
+    }
+
+    #[test]
+    fn default_cpu_cap_protects_desktop_and_allows_override() {
+        assert_eq!(effective_cpu_cap(None), Some(80));
+        assert_eq!(effective_cpu_cap(Some(50)), Some(50));
+        assert_eq!(effective_cpu_cap(Some(100)), None);
     }
 }

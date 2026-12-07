@@ -122,7 +122,7 @@ AI용 전체 JSON 스키마와 내장 레시피는 다음 명령으로 확인한
 
 배치의 파일 경로는 매니페스트를 기준으로 해석한다. 같은 입력과 버전은 캐시를 재사용한다. 입력 또는 실행 파일이 바뀌면 새 version을 준다. 자체 데모 결과는 `results/quickstart/`와 `results/cutscene_demo/`에 저장된다. 독립 명령의 출력은 새 파일 경로를 지정한다. 결과 폴더는 하드 링크를 지원하는 NTFS를 사용한다. 스레드와 동시 렌더 한도는 `formframe serve --threads 4 --renders 2` 또는 `--threads auto --renders auto`로 지정한다. 두 옵션은 `1..=256` 또는 `auto`를 받으며 각각 `FORMFRAME_THREADS`와 `FORMFRAME_RENDERS`보다 우선한다. 기본 스레드 수는 논리 CPU 수의 ¾(내림, 2~32), 기본 동시 렌더 수는 선택한 스레드 수다. `--mem-mb N`(`FORMFRAME_MEM_MB`, 256~65536)으로 대규모 병렬 작업의 메모리 예산을 확장할 수 있다. 기본적으로 Windows가 코어를 선택한다. `--pin` 또는 `FORMFRAME_PIN=1`로 물리 코어 우선 배치를 켠다(`>64`스레드 제외). `--no-pin`과 `FORMFRAME_NO_PIN=1`도 계속 지원한다.
 
-`--cpu-pct`(10~100)는 `FORMFRAME_CPU_PCT`보다 우선한다. 비율을 명시하고 스레드 수를 생략하면 논리 CPU 수 × 비율을 내림해 1~128개를 쓴다. `serve`는 데몬과 자식 인코더에 CPU 한도를 적용한다. `--auto-start`의 비율과 코어 배치 설정은 새 데몬에 전달된다. `--standalone`의 기본 CPU 한도는 80%다. 같은 Windows 세션에서 같은 한도를 쓰는 단독 프로세스와 자식은 작업 개체 `Local\FormFrameStandalonePool-{pct}`의 CPU 예산을 공유한다. 100을 지정하면 FormFrame의 CPU 한도를 해제한다.
+`--cpu-pct`(10~100, 기본 80)는 `FORMFRAME_CPU_PCT`보다 우선한다. 비율을 명시하고 스레드 수를 생략하면 논리 CPU 수 × 비율을 내림해 1~128개를 쓴다. `serve`/`--auto-start` 데몬과 자식 인코더, `--standalone` 모두 기본적으로 80% CPU 한도를 적용해 데스크톱 여유를 보장한다. 같은 Windows 세션에서 같은 한도를 쓰는 단독 프로세스와 자식은 작업 개체 `Local\FormFrameStandalonePool-{pct}`의 CPU 예산을 공유한다. 100을 지정하면 CPU 한도를 해제한다. 상주 데몬은 `FORMFRAME_CACHE_TTL_S`(기본 300초, `0`으로 끔) 동안 미사용된 모델 캐시를 자동 해제하고 OS 워킹셋 메모리를 반환한다.
 
 `png_seq`는 각 작업 스레드가 PNG를 임시 파일에 쓰고, 렌더가 끝나면 완성된 프레임을 하드 링크로 공개한다. 프레임별 디스크 동기화가 필요하면 `FORMFRAME_FSYNC=1`을 설정한다. 단일 이미지와 배치 영수증은 항상 동기화한다. 서버는 스레드 수에 따라 동시 파이프 연결 255~512개(`threads×4` 클램프), 비동기 작업 레코드 1,024~4,096개(`workers×32` 클램프, 히스토리 최대 512 MiB), 모델 캐시 6~128개(최대 4 GiB)까지 확장한다.
 

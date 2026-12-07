@@ -50,8 +50,9 @@ Set-Location <FORMFRAME_DIR>
 |---|---|---|---|
 | `--threads N\|auto` | `FORMFRAME_THREADS` | `1..=256` 또는 `auto` | 생략 시 `floor(cores×3/4)` (`2..=32`). `--cpu-pct`만 지정 시 `floor(cores×pct/100)` (`1..=128`). `auto`=전체 논리 코어(최대 256). CLI가 환경변수보다 우선. |
 | `--renders N\|auto` | `FORMFRAME_RENDERS` | `1..=256` 또는 `auto` | 기본값=선택한 `--threads` 수. 동시 렌더 워커 상한. |
-| `--cpu-pct N` | `FORMFRAME_CPU_PCT` | `10..=100` | Windows Job Object CPU 상한(`serve`와 자식 인코더 적용). `--standalone` 기본 `80`%(같은 세션에서 `Local\FormFrameStandalonePool-{pct}` 공유, `100`이면 해제). |
+| `--cpu-pct N` | `FORMFRAME_CPU_PCT` | `10..=100` | 기본 `80`%(Windows Job Object CPU 상한으로 데스크톱 20% 여유 보장; `serve`/`--auto-start`/자식 인코더/`--standalone` 모두 적용). `--standalone`은 같은 세션에서 `Local\FormFrameStandalonePool-{pct}` 공유. `100`이면 한도 해제. |
 | `--mem-mb N` | `FORMFRAME_MEM_MB` | `256..=65536` | 내부 하한 280 MB. 생략 시 `threads<=2`는 280 MB, 그 이상은 `threads×128 MiB`(`512 MiB..=8 GiB`). 모델 캐시(`6..=128`개, `256 MiB..=4 GiB`)·비동기 큐(`64 MiB..=512 MiB`)가 이에 비례 확장. |
+| — | `FORMFRAME_CACHE_TTL_S` | 초 (`u64`, 기본 `300`) | 상주 데몬에서 지정 초(기본 5분) 동안 미사용된 모델 캐시를 자동 해제하고 OS 워킹셋 RAM을 반환(`0`이면 자동 정리 끔). |
 | `--pin` / `--no-pin` | `FORMFRAME_PIN=1` / `FORMFRAME_NO_PIN=1` | 불리언 | 기본 OS 자동 스케줄링. `--pin` 시 물리 코어 우선 affinity(`>64`스레드는 64비트 마스크 한계로 자동 생략). |
 | `--pipe NAME` | `FORMFRAME_PIPE` | `[A-Za-z0-9_-]{1,48}` | 데몬과 작업 목록을 파이프별로 격리(`--auto-start`도 동일 파이프 사용). |
 | `--standalone` | — | 플래그 | 파이프 없이 현재 프로세스에서 직접 실행(내부 비동기 완료까지 대기 후 종료). |

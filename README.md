@@ -121,7 +121,8 @@ Outputs are saved with SHA-256 receipts under `results/quickstart/` and `results
 ### 4. High-Scale Parallel Daemon & Resource Controls
 - `--threads 1..=256|auto` (`FORMFRAME_THREADS`) & `--renders 1..=256|auto` (`FORMFRAME_RENDERS`)
 - `--mem-mb 256..=65536` (`FORMFRAME_MEM_MB`) scaling frame buffers, model cache (up to 4 GiB / 128 models), and async history (up to 512 MiB / 4,096 records)
-- `--cpu-pct 10..=100` (`FORMFRAME_CPU_PCT`) Windows Job Object hard cap (`--standalone` defaults to 80% shared pool `Local\FormFrameStandalonePool-{pct}`)
+- `--cpu-pct 10..=100` (`FORMFRAME_CPU_PCT`, default `80`) Windows Job Object hard cap for both daemon (`serve`/`--auto-start`) and `--standalone` (reserves 20% CPU headroom for desktop responsiveness; pass `100` to disable cap). `--standalone` processes share `Local\FormFrameStandalonePool-{pct}`.
+- `FORMFRAME_CACHE_TTL_S` (default `300` seconds, `0` to disable): automatically evicts idle cached models and trims working-set RAM back to Windows.
 - `--pipe NAME` (`FORMFRAME_PIPE`) for isolated daemon instances, `--standalone` for zero-daemon single-process runs, parallel `png_seq` staging, and `255..=512` concurrent named-pipe connections.
 
 ---
