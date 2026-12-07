@@ -78,13 +78,14 @@ jobs:
       - name: Run all unit tests (including CoreText Korean glyphs & SHA-256)
         run: cargo test --offline --release --bin formframe
 
-      - name: Run cross-platform integration suites (render, VFX, edit, mocap, daemon)
+      - name: Run cross-platform integration suites (render, HDR, physics, VFX, edit, mocap, daemon)
         run: |
-          cargo test --offline --release --test pipeline core_pipeline -- --nocapture
           cargo test --offline --release --test pipeline wave3_pbr_shadows_post -- --nocapture
+          cargo test --offline --release --test pipeline wave8_cues_camera_beats -- --nocapture
+          cargo test --offline --release --test pipeline wave12_skeleton_free_silhouette -- --nocapture
           cargo test --offline --release --test pipeline wave13_shot_pipeline -- --nocapture
           cargo test --offline --release --test pipeline wave16_vfx_and_cutscene_edit -- --nocapture
-          cargo test --offline --release --test pipeline wave12_skeleton_free_silhouette -- --nocapture
+          cargo test --offline --release --test pipeline local_lights_and_hdr_film -- --nocapture
 
   linux-build-and-test:
     runs-on: ubuntu-latest

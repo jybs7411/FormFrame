@@ -34,6 +34,7 @@ impl JobContext {
             #[cfg(windows)]
             unsafe {
                 win::TerminateProcess(h.as_raw_handle(), 1);
+                win::WaitForSingleObject(h.as_raw_handle(), 2000);
             }
             #[cfg(unix)]
             unsafe {
@@ -98,6 +99,7 @@ pub fn progress(done: usize, total: usize) {
     }
 }
 
+#[allow(dead_code)]
 const DEFAULT_CPU_PCT: usize = 80;
 static CPU_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(2);
 const DEFAULT_MEM_BUDGET: usize = 280_000_000;
@@ -121,6 +123,7 @@ pub fn compute_mem_budget(threads: usize, mem_mb: Option<usize>) -> usize {
             .clamp(512 << 20, 8usize << 30),
     }
 }
+#[allow(dead_code)]
 pub fn effective_cpu_cap(cpu_pct: Option<usize>) -> Option<usize> {
     Some(cpu_pct.unwrap_or(DEFAULT_CPU_PCT)).filter(|pct| *pct < 100)
 }
@@ -173,6 +176,7 @@ mod win {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         pub fn TerminateProcess(p: Handle, code: u32) -> i32;
+        pub fn WaitForSingleObject(p: Handle, ms: u32) -> u32;
         fn CreateJobObjectW(sec: Handle, name: *const u16) -> Handle;
         fn SetInformationJobObject(j: Handle, kind: u32, v: *const c_void, len: u32) -> i32;
         fn QueryInformationJobObject(
