@@ -285,6 +285,14 @@ mod encoder_tests {
         assert_eq!(h264_encoder(" V libx264rgb description")[0], "mpeg4");
         assert_eq!(h264_encoder(" V h264_mf description")[0], "h264_mf");
         assert_eq!(
+            h264_encoder(" V h264_videotoolbox description")[0],
+            "h264_videotoolbox"
+        );
+        assert_eq!(
+            h264_encoder(" V h264_videotoolbox description\n V h264_mf description")[0],
+            "h264_mf"
+        );
+        assert_eq!(
             h264_encoder(" V h264_mf description\n V libx264 description")[0],
             "libx264"
         );

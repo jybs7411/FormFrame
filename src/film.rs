@@ -1,43 +1,10 @@
 use crate::{R, fail, image::Image, json::*, math::V};
-use std::{
-    borrow::Cow,
-    process::{Command, Stdio},
-};
+use std::process::{Command, Stdio};
 
-#[derive(Clone, Copy)]
-struct Sky {
-    horizon: Option<[u8; 3]>,
-    horizon_y: f64,
-    clouds: f64,
-    stars: f64,
-    seed: f64,
-}
-fn sky_hash(x: i32, y: i32) -> f64 {
-    let mut h = (x as u32).wrapping_mul(0x9e37_79b1) ^ (y as u32).wrapping_mul(0x85eb_ca77);
-    h ^= h >> 15;
-    h = h.wrapping_mul(0xc2b2_ae3d);
-    ((h ^ (h >> 16)) & 0x00ff_ffff) as f64 / 16_777_215.0
-}
-fn sky_noise(u: f64, v: f64) -> f64 {
-    let (xi, yi) = (u.floor() as i32, v.floor() as i32);
-    let (fx, fy) = (u - u.floor(), v - v.floor());
-    let (ux, uy) = (fx * fx * (3. - 2. * fx), fy * fy * (3. - 2. * fy));
-    let a = sky_hash(xi, yi) + (sky_hash(xi + 1, yi) - sky_hash(xi, yi)) * ux;
-    let b = sky_hash(xi, yi + 1) + (sky_hash(xi + 1, yi + 1) - sky_hash(xi, yi + 1)) * ux;
-    a + (b - a) * uy
-}
-fn sky_fbm4(mut u: f64, mut v: f64) -> f64 {
-    let (mut sum, mut amp) = (0., 0.52);
-    for _ in 0..4 {
-        sum += amp * sky_noise(u, v);
-        let nu = u * 1.98 - v * 0.42 + 1.7;
-        let nv = u * 0.42 + v * 1.98 - 2.3;
-        u = nu;
-        v = nv;
-        amp *= 0.5;
-    }
-    sum
-}
+mod presets;
+mod sky;
+pub use presets::apply_look_preset;
+use sky::Sky;
 pub struct Film {
     pub ss: usize,
     pub shadow: usize,
@@ -96,178 +63,6 @@ pub fn hdr_options(j: &J) -> bool {
             keys.iter()
                 .any(|k| k["point_lights"] != J::Null || k["spot_lights"] != J::Null)
         })
-}
-pub fn apply_look_preset(j: &J) -> R<Cow<'_, J>> {
-    if j["look_preset"] == J::Null {
-        return Ok(Cow::Borrowed(j));
-    }
-    let preset = j["look_preset"].s()?;
-    let mut out = j.clone();
-    out["look_preset"] = J::Null;
-    let set_default = |o: &mut J, k: &str, v: J| {
-        if o[k] == J::Null {
-            o[k] = v;
-        }
-    };
-    let is_shot = out["op"].s().ok() == Some("shot");
-    match preset {
-        "studio_pbr" => {
-            set_default(&mut out, "quality", st("high"));
-            set_default(&mut out, "lighting", st("studio"));
-            set_default(&mut out, "shading", st("smooth"));
-            set_default(&mut out, "tonemap", J::Bool(true));
-            set_default(&mut out, "tonemap_mode", st("aces"));
-            set_default(&mut out, "shadows", J::Bool(true));
-            set_default(&mut out, "contact_shadows", J::Bool(true));
-            set_default(&mut out, "ssao", J::Bool(true));
-            set_default(&mut out, "ao_strength", J::Num(1.0));
-            set_default(&mut out, "exposure", J::Num(1.0));
-            set_default(&mut out, "bloom", J::Bool(false));
-            set_default(&mut out, "floor", J::Bool(true));
-        }
-        "cinematic_agx" => {
-            set_default(&mut out, "quality", st("high"));
-            set_default(&mut out, "lighting", st("dramatic"));
-            set_default(&mut out, "shading", st("smooth"));
-            set_default(&mut out, "tonemap", J::Bool(true));
-            set_default(&mut out, "tonemap_mode", st("agx"));
-            set_default(&mut out, "shadows", J::Bool(true));
-            set_default(&mut out, "contact_shadows", J::Bool(true));
-            set_default(&mut out, "ssao", J::Bool(true));
-            set_default(&mut out, "ao_strength", J::Num(1.2));
-            set_default(&mut out, "ssr", J::Num(0.55));
-            set_default(&mut out, "ssgi", J::Num(0.45));
-            set_default(&mut out, "exposure", J::Num(1.05));
-            set_default(
-                &mut out,
-                "bloom",
-                obj([
-                    ("threshold", J::Num(1.1)),
-                    ("intensity", J::Num(0.16)),
-                    ("radius", num(6)),
-                ]),
-            );
-            set_default(
-                &mut out,
-                "vignette",
-                obj([
-                    ("strength", J::Num(0.22)),
-                    ("radius", J::Num(0.62)),
-                    ("softness", J::Num(0.45)),
-                ]),
-            );
-            set_default(&mut out, "floor", J::Bool(false));
-        }
-        "night_interior" => {
-            set_default(&mut out, "quality", st("high"));
-            set_default(&mut out, "lighting", st("dramatic"));
-            set_default(&mut out, "shading", st("smooth"));
-            set_default(&mut out, "tonemap", J::Bool(true));
-            set_default(&mut out, "tonemap_mode", st("agx"));
-            set_default(&mut out, "shadows", J::Bool(true));
-            set_default(&mut out, "contact_shadows", J::Bool(true));
-            set_default(&mut out, "ssao", J::Bool(true));
-            set_default(&mut out, "ao_strength", J::Num(1.4));
-            set_default(&mut out, "ssr", J::Num(0.65));
-            set_default(&mut out, "ssgi", J::Num(0.5));
-            set_default(&mut out, "exposure", J::Num(1.0));
-            set_default(
-                &mut out,
-                "bloom",
-                obj([
-                    ("threshold", J::Num(1.0)),
-                    ("intensity", J::Num(0.22)),
-                    ("radius", num(8)),
-                ]),
-            );
-            set_default(
-                &mut out,
-                "vignette",
-                obj([
-                    ("strength", J::Num(0.35)),
-                    ("radius", J::Num(0.58)),
-                    ("softness", J::Num(0.45)),
-                ]),
-            );
-            set_default(
-                &mut out,
-                "grain",
-                obj([("strength", J::Num(0.015)), ("size", J::Num(1.0))]),
-            );
-            set_default(&mut out, "floor", J::Bool(false));
-            if is_shot {
-                set_default(
-                    &mut out,
-                    "light_keys",
-                    arr([obj([
-                        ("frame", num(0)),
-                        ("ambient", nums([0.06, 0.07, 0.09])),
-                        ("key_intensity", J::Num(0.35)),
-                    ])]),
-                );
-            }
-        }
-        "daylight_exterior" => {
-            set_default(&mut out, "quality", st("high"));
-            set_default(&mut out, "lighting", st("studio"));
-            set_default(&mut out, "shading", st("smooth"));
-            set_default(&mut out, "tonemap", J::Bool(true));
-            set_default(&mut out, "tonemap_mode", st("agx"));
-            set_default(&mut out, "shadows", J::Bool(true));
-            set_default(&mut out, "contact_shadows", J::Bool(true));
-            set_default(&mut out, "ssao", J::Bool(true));
-            set_default(&mut out, "ao_strength", J::Num(0.9));
-            set_default(&mut out, "ssgi", J::Num(0.35));
-            set_default(&mut out, "exposure", J::Num(1.05));
-            set_default(
-                &mut out,
-                "bloom",
-                obj([
-                    ("threshold", J::Num(1.4)),
-                    ("intensity", J::Num(0.10)),
-                    ("radius", num(5)),
-                ]),
-            );
-            set_default(&mut out, "floor", J::Bool(false));
-            if is_shot {
-                set_default(
-                    &mut out,
-                    "light_keys",
-                    arr([obj([
-                        ("frame", num(0)),
-                        ("key_color", nums([1.0, 0.97, 0.92])),
-                        ("key_intensity", J::Num(1.8)),
-                    ])]),
-                );
-            }
-        }
-        "clay_turntable" => {
-            set_default(&mut out, "quality", st("balanced"));
-            set_default(&mut out, "appearance", st("clay"));
-            set_default(&mut out, "lighting", st("studio"));
-            set_default(&mut out, "shading", st("smooth"));
-            set_default(&mut out, "tonemap", J::Bool(true));
-            set_default(&mut out, "tonemap_mode", st("aces"));
-            set_default(&mut out, "shadows", J::Bool(true));
-            set_default(&mut out, "ssao", J::Bool(true));
-            set_default(&mut out, "ao_strength", J::Num(1.1));
-            set_default(&mut out, "bloom", J::Bool(false));
-            set_default(&mut out, "floor", J::Bool(true));
-        }
-        "preview_fast" => {
-            set_default(&mut out, "quality", st("fast"));
-            set_default(&mut out, "ssaa", num(1));
-            set_default(&mut out, "shadows", J::Bool(false));
-            set_default(&mut out, "ssao", J::Bool(false));
-            set_default(&mut out, "ssr", J::Bool(false));
-            set_default(&mut out, "ssgi", J::Bool(false));
-            set_default(&mut out, "bloom", J::Bool(false));
-            set_default(&mut out, "tonemap", J::Bool(true));
-            set_default(&mut out, "tonemap_mode", st("aces"));
-        }
-        _ => return fail("unknown look_preset; check tool describe"),
-    }
-    Ok(Cow::Owned(out))
 }
 impl Film {
     pub fn new(j: &J, w: usize, h: usize) -> R<Self> {
@@ -361,31 +156,7 @@ impl Film {
             }
             b @ J::Obj(_) => {
                 gradient = Some([color(&b["top"])?, color(&b["bottom"])?]);
-                let horizon = if b["horizon"] != J::Null {
-                    Some(color(&b["horizon"])?)
-                } else {
-                    None
-                };
-                let horizon_y = b["horizon_y"].opt_f(0.62)?;
-                let clouds = b["clouds"].opt_f(0.0)?;
-                let stars = b["stars"].opt_f(0.0)?;
-                let seed = b["seed"].opt_f(0.0)?;
-                if !(0.0..=1.).contains(&horizon_y)
-                    || !(0.0..=1.).contains(&clouds)
-                    || !(0.0..=1.).contains(&stars)
-                    || !seed.is_finite()
-                {
-                    return fail("invalid sky parameters");
-                }
-                if horizon.is_some() || clouds > 0. || stars > 0. {
-                    sky = Some(Sky {
-                        horizon,
-                        horizon_y,
-                        clouds,
-                        stars,
-                        seed,
-                    });
-                }
+                sky = Sky::parse(b)?;
             }
             _ => return fail("invalid background"),
         }
@@ -599,73 +370,7 @@ impl Film {
 
     fn background_rows(&self, w: usize, h: usize, mut put: impl FnMut(usize, [u8; 3])) {
         if let Some(sky) = self.sky {
-            let [a, b] = self.gradient.unwrap_or([[42, 48, 57]; 2]);
-            let hor = sky.horizon.unwrap_or(b);
-            let inv_h = 1. / (h - 1).max(1) as f64;
-            let inv_w = 1. / (w - 1).max(1) as f64;
-            for y in 0..h {
-                let ty = y as f64 * inv_h;
-                let dh = ty - sky.horizon_y;
-                let band = if dh < 0. { 0.24 } else { 0.18 };
-                let h_glow = if sky.horizon.is_some() {
-                    (-(dh / band).powi(2)).exp()
-                } else {
-                    0.
-                };
-                let fade_hor = ((sky.horizon_y - ty) / 0.14).clamp(0., 1.);
-                let star_fade = ((sky.horizon_y - ty) / 0.35).clamp(0., 1.);
-                let py = (sky.horizon_y + 0.08 - ty).max(0.04);
-                for x in 0..w {
-                    let tx = x as f64 * inv_w;
-                    let mut rgb = std::array::from_fn(|k| {
-                        let base = a[k] as f64 * (1. - ty) + b[k] as f64 * ty;
-                        base * (1. - h_glow) + hor[k] as f64 * h_glow
-                    });
-                    let mut cloud_mask = 0.;
-                    if sky.clouds > 0. && ty < sky.horizon_y + 0.08 {
-                        let u = (tx - 0.5) / py * 1.15 + sky.seed;
-                        let v = 0.72 / py + sky.seed * 0.63;
-                        let warp_u = u + (sky_fbm4(u * 0.65, v * 0.65) - 0.5) * 0.85;
-                        let warp_v = v + (sky_fbm4(u * 0.65 + 4.1, v * 0.65 - 3.2) - 0.5) * 0.85;
-                        let n = sky_fbm4(warp_u, warp_v);
-                        let thresh = 0.54 - sky.clouds * 0.20;
-                        cloud_mask = ((n - thresh) / 0.28).clamp(0., 1.) * fade_hor;
-                        let light_n = sky_fbm4(warp_u, warp_v + 0.18);
-                        let under_glow = (0.45 + 0.75 * (n - light_n).max(0.) * 3.).clamp(0., 1.);
-                        for k in 0..3 {
-                            let dark = b[k] as f64 * 0.62 + 6.;
-                            let lit = hor[k] as f64 * 1.15 + 14.;
-                            let c_col = dark + (lit - dark) * under_glow;
-                            rgb[k] =
-                                rgb[k] * (1. - cloud_mask * 0.72) + c_col * (cloud_mask * 0.72);
-                        }
-                    }
-                    if sky.stars > 0. && ty < sky.horizon_y - 0.04 {
-                        let sx = (x / 2) as i32 + (sky.seed * 31.0) as i32;
-                        let sy = (y / 2) as i32 + (sky.seed * 17.0) as i32;
-                        let cell_r = sky_hash(sx * 3 + 11, sy * 5 - 7);
-                        let sub_x = (x % 2) == ((cell_r * 13.0) as usize & 1);
-                        let sub_y = (y % 2) == ((cell_r * 29.0) as usize & 1);
-                        if sub_x && sub_y && cell_r > 1. - sky.stars * 0.014 {
-                            let tw = ((cell_r - (1. - sky.stars * 0.014))
-                                / (sky.stars * 0.014).max(1e-4))
-                            .clamp(0., 1.)
-                                * star_fade
-                                * (1. - cloud_mask * 0.92);
-                            let temp = sky_hash(sx + 97, sy - 41);
-                            let star_rgb = [
-                                (150. + 65. * temp) * tw,
-                                (165. + 35. * temp) * tw,
-                                (225. - 35. * temp) * tw,
-                            ];
-                            for k in 0..3 {
-                                rgb[k] += star_rgb[k];
-                            }
-                        }
-                    }
-                    put(y * w + x, rgb.map(|v| v.clamp(0., 255.).round() as u8));
-                }
-            }
+            sky.render_rows(self.gradient.unwrap_or([[42, 48, 57]; 2]), w, h, put);
             return;
         }
         for y in 0..h {
@@ -1387,26 +1092,5 @@ mod tests {
         f.post(&mut out, &mut hdr, &z, &[], &[], view(0));
         assert!(out.rgb[3 + 2] > out.rgb[2]);
         assert!(out.rgb[6 + 2] >= out.rgb[3 + 2]);
-    }
-    #[test]
-    fn look_preset_expands_defaults_and_respects_explicit_overrides() {
-        let shot =
-            parse(br#"{"op":"shot","look_preset":"night_interior","ssr":false,"exposure":1.25}"#)
-                .unwrap();
-        let expanded = apply_look_preset(&shot).unwrap();
-        assert_eq!(expanded["tonemap_mode"].s().unwrap(), "agx");
-        assert_eq!(expanded["ssgi"].f().unwrap(), 0.5);
-        assert_eq!(expanded["ssr"], J::Bool(false));
-        assert_eq!(expanded["exposure"].f().unwrap(), 1.25);
-        assert_eq!(expanded["light_keys"].items().unwrap().len(), 1);
-        assert_eq!(expanded["look_preset"], J::Null);
-
-        let sheet = parse(br#"{"op":"sheet","look_preset":"night_interior"}"#).unwrap();
-        let expanded_sheet = apply_look_preset(&sheet).unwrap();
-        assert_eq!(expanded_sheet["tonemap_mode"].s().unwrap(), "agx");
-        assert_eq!(expanded_sheet["light_keys"], J::Null);
-
-        let bad = parse(br#"{"op":"shot","look_preset":"nonexistent"}"#).unwrap();
-        assert!(apply_look_preset(&bad).is_err());
     }
 }

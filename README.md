@@ -10,7 +10,7 @@
 
 One JSON interface with **33 operations** covering procedural modeling (bundled **Forma v0.4.4**), skin-aware retopology & texture baking, multi-view & skeleton-free silhouette motion capture, 120 Hz secondary physics, local HDR/AgX CPU rendering, universal game VFX (`vfx_trails`, `vfx_particles`, `hitstops`), multi-shot cutscene editing (`edit`), audio beat detection, and parallel DAG batch execution with SHA-256 caching.
 
-> **Language & Guides**: **English** | [한국어 문서 (README.ko.md)](README.ko.md) | [AI Agent Quickstart & 13 Recipes (AGENTS.md)](AGENTS.md)
+> **Docs & Guides**: **English** | [한국어 (README.ko.md)](README.ko.md) | [AI Agent Quickstart & 13 Recipes (AGENTS.md)](AGENTS.md) | [Architecture & macOS Matrix (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) | [Contributing (CONTRIBUTING.md)](CONTRIBUTING.md)
 
 ---
 
@@ -148,7 +148,9 @@ cargo test --offline --release
 cargo build --release --offline
 ```
 
-To use the newly built binary directly with the commands above, copy `target\release\formframe.exe` to `bin\formframe.exe` (after stopping any running `formframe.exe` daemon).
+On Windows, copy `target\release\formframe.exe` to `bin\formframe.exe` (after stopping any running `formframe.exe` daemon) if you invoke `.\bin\formframe.exe` directly. On macOS/Linux, run `./target/release/formframe`.
+
+For module boundaries, the cross-platform 33-op compatibility matrix, and v0.2+ architecture proposals, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 

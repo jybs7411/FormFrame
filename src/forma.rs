@@ -327,6 +327,21 @@ fn summarize_stdout(output: &str) -> Option<String> {
     None
 }
 
+pub(crate) fn takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--out"
+            | "-o"
+            | "--render"
+            | "--draw"
+            | "--size"
+            | "--view"
+            | "--unit"
+            | "--dialect"
+            | "-d"
+    )
+}
+
 fn find_script_arg_index(args: &[String]) -> Option<usize> {
     if !matches!(
         args.first().map(String::as_str),
@@ -337,8 +352,7 @@ fn find_script_arg_index(args: &[String]) -> Option<usize> {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--out" | "-o" | "--render" | "--draw" | "--size" | "--view" | "--unit"
-            | "--dialect" | "-d" => i += 2,
+            f if takes_value(f) => i += 2,
             "-" => return Some(i),
             s if !s.starts_with('-') => return Some(i),
             _ => i += 1,
@@ -502,8 +516,7 @@ pub fn cli(args: &[String]) -> R<()> {
     let mut script = None;
     while let Some(arg) = values.next() {
         match arg.as_str() {
-            "--out" | "-o" | "--render" | "--draw" | "--size" | "--view" | "--unit"
-            | "--dialect" | "-d" => {
+            f if takes_value(f) => {
                 values.next();
             }
             "-" => script = Some("-"),

@@ -87,8 +87,13 @@ jobs:
 
       - name: Run cross-platform integration suites (render, HDR, physics, VFX, edit, mocap, daemon)
         run: |
+          cargo test --offline --release --test pipeline material_winding_and_production_assets -- --nocapture
+          cargo test --offline --release --test pipeline wave2_clip_edit_constraints -- --nocapture
           cargo test --offline --release --test pipeline wave3_pbr_shadows_post -- --nocapture
+          cargo test --offline --release --test pipeline wave6_trails_accuracy -- --nocapture
           cargo test --offline --release --test pipeline wave8_cues_camera_beats -- --nocapture
+          cargo test --offline --release --test pipeline wave10_calibrate_and_quad_silhouette -- --nocapture
+          cargo test --offline --release --test pipeline wave11_part_silhouette_and_ik -- --nocapture
           cargo test --offline --release --test pipeline wave12_skeleton_free_silhouette -- --nocapture
           cargo test --offline --release --test pipeline wave13_shot_pipeline -- --nocapture
           cargo test --offline --release --test pipeline wave16_vfx_and_cutscene_edit -- --nocapture

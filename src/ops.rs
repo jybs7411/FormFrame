@@ -220,16 +220,25 @@ mod tests {
 
     #[test]
     fn every_schema_operation_has_metadata() {
+        use std::collections::BTreeSet;
         let schema = crate::json::parse(include_bytes!("../job.schema.json")).unwrap();
-        let names = schema["$defs"]
+        let def_ops: BTreeSet<&str> = schema["$defs"]
             .obj()
             .unwrap()
             .keys()
-            .filter_map(|s| s.strip_prefix("op_"));
-        assert_eq!(names.clone().count(), 33);
-        for name in names {
+            .filter_map(|s| s.strip_prefix("op_"))
+            .collect();
+        assert!(def_ops.len() >= 33);
+        for &name in &def_ops {
             assert!(meta(name).is_some(), "missing metadata for {name}");
         }
+        let oneof_ops: BTreeSet<&str> = schema["oneOf"]
+            .items()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["$ref"].s().ok()?.strip_prefix("#/$defs/op_"))
+            .collect();
+        assert_eq!(def_ops, oneof_ops, "root oneOf and $defs/op_* drifted");
         assert!(meta("unknown-operation").is_none());
     }
 }

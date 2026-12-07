@@ -2,6 +2,8 @@
 
 > **FormFrame** (`.\bin\formframe.exe` / macOS·Linux `cargo build --release --offline`, `5.18 MiB`, 33개 명령)은 AI 에이전트가 무거운 Blender 대신 쓰는 **순수 Rust(외부 크레이트 0) · GPU 0% 크로스플랫폼(Windows · macOS · Linux) 헤드리스 3D 통합 CLI**다. 프로시저럴 모델링(**Forma v0.4.4** 연동), 리토폴로지·맵 베이크, 멀티뷰·실루엣 모션 캡처(`from_video`), 120Hz 2차 물리, 로컬 조명·절차적 재질·AgX/ACES CPU 렌더, **범용 게임 VFX(`vfx_trails`·`vfx_particles`·`hitstops`)**, **멀티샷 컷신 편집(`edit`)**, 오디오 비트 검출, 다중 파이프·병렬 배치를 단일 JSON 인터페이스로 제공한다.
 
+> **문서 맵**: [영문 README](README.md) | [국문 README](README.ko.md) | [아키텍처·macOS 호환표·확장 설계](docs/ARCHITECTURE.md) | [기여 규칙](CONTRIBUTING.md) | [서드파티 라이선스](THIRD_PARTY_NOTICES.md) | [JSON 스키마](job.schema.json)
+
 ---
 
 ## 1. 30초 온보딩 & 빠른 라우팅

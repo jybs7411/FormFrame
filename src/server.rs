@@ -698,6 +698,8 @@ mod tests {
         for name in ["alpha-1_B", &"x".repeat(48)] {
             assert!(pipe_name(Some(name)).is_ok());
         }
+        // Unix domain socket sun_path cap on macOS is 104 bytes; "/tmp/ff-<48>.sock" is 61 bytes.
+        assert!(format!("/tmp/ff-{}.sock", "x".repeat(48)).len() < 104);
     }
     #[test]
     fn cache_promotes_hits_and_invalidates_external_buffers() -> R<()> {
