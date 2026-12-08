@@ -1792,6 +1792,26 @@ fn workflow_template(name: &str, minimal: bool) -> R<Option<J>> {
             ("start_frame", num(0)),
             ("end_frame", num(60)),
             (
+                "material_keys",
+                arr([
+                    obj([
+                        ("frame", num(0)),
+                        ("match", st("*Body*")),
+                        ("emissive", nums([0.05, 0.15, 0.25])),
+                    ]),
+                    obj([
+                        ("frame", num(30)),
+                        ("match", st("*Body*")),
+                        ("emissive", nums([0.2, 0.45, 0.65])),
+                    ]),
+                    obj([
+                        ("frame", num(60)),
+                        ("match", st("*Body*")),
+                        ("emissive", nums([0.05, 0.15, 0.25])),
+                    ]),
+                ]),
+            ),
+            (
                 "point_lights",
                 arr([obj([
                     ("id", st("aura_glow")),
@@ -1859,6 +1879,20 @@ fn workflow_template(name: &str, minimal: bool) -> R<Option<J>> {
                             arr([nums([0.7, 0.95, 1.0]), nums([0.25, 0.65, 1.0])]),
                         ),
                         ("intensity", J::Num(1.8)),
+                        ("blend", st("alpha")),
+                    ]),
+                    obj([
+                        ("kind", st("decal")),
+                        ("pos", nums([0.0, 0.02, 0.0])),
+                        ("t0", J::Num(0.05)),
+                        ("life_s", J::Num(1.9)),
+                        ("size", nums([1.0, 1.25])),
+                        (
+                            "color",
+                            arr([nums([0.2, 0.55, 0.75]), nums([0.08, 0.25, 0.45])]),
+                        ),
+                        ("soft_depth", J::Num(0.5)),
+                        ("opacity", J::Num(0.35)),
                         ("blend", st("alpha")),
                     ]),
                 ]),
