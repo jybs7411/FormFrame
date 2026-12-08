@@ -395,6 +395,54 @@ pub fn apply_look_at(
     Ok(true)
 }
 
+/// Stateless gaze turn used by `shot` actors (`actors[].look_at`): splits the yaw/pitch toward
+/// `target` (model space) over chest / neck / head and scales it by `w`.
+pub(crate) fn look_toward(
+    m: &Model,
+    pose: &mut [Tr],
+    g: &crate::shot_beats::LookGoal,
+    target: V,
+    w: f64,
+) {
+    let world = m.world(pose);
+    let (fwd, up) = if let Some(b) = g.base {
+        let q = world[b].decomp().q;
+        (q.rot(g.local_fwd).unit(), q.rot(g.local_up).unit())
+    } else {
+        (g.local_fwd, g.local_up)
+    };
+    let lat = up.cross(fwd).unit();
+    let dir = (target - world[g.head].1).unit();
+    if dir.len() < 0.5 || lat.len() < 0.5 {
+        return;
+    }
+    let (xf, xl, xu) = (dir.dot(fwd), dir.dot(lat), dir.dot(up));
+    let horiz = (xf * xf + xl * xl).sqrt().max(1e-8);
+    let pitch_cap = g.max_deg.min(60.);
+    let yaw = xl.atan2(xf).to_degrees().clamp(-g.max_deg, g.max_deg) * w;
+    let pitch = (-xu.atan2(horiz)).to_degrees().clamp(-pitch_cap, pitch_cap) * w;
+    let chest = g.chest.filter(|&c| c != g.head && Some(c) != g.neck);
+    let neck = g.neck.filter(|&n| n != g.head);
+    let chest_share = if chest.is_some() { 0.15 } else { 0. };
+    let neck_share = if neck.is_some() { 0.35 } else { 0. };
+    let head_share = 1. - chest_share - neck_share;
+    for (bone, share) in [
+        (chest, chest_share),
+        (neck, neck_share),
+        (Some(g.head), head_share),
+    ] {
+        let Some(bone) = bone else { continue };
+        if share <= 0. {
+            continue;
+        }
+        let q = (crate::kinematics::axis(up, yaw * share)
+            * crate::kinematics::axis(lat, pitch * share))
+        .unit();
+        let current = m.world(pose);
+        turn(m, pose, &current, bone, q);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -45,6 +45,18 @@ impl LocalLight {
     pub(crate) fn color(&self) -> V {
         self.color
     }
+    pub(crate) fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+    pub(crate) fn is_spot(&self) -> bool {
+        self.cone.is_some()
+    }
+    pub(crate) fn set_intensity(&mut self, v: f64) {
+        self.intensity = v.max(0.);
+    }
+    pub(crate) fn set_color(&mut self, c: V) {
+        self.color = V(c.0.max(0.), c.1.max(0.), c.2.max(0.));
+    }
     pub(crate) fn axis(&self) -> V {
         self.axis
     }

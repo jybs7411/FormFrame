@@ -491,6 +491,10 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         }
         applied.push(st("mirror"));
     }
+    let ik_report = apply_ik_targets(m, &mut poses, &j["ik_targets"])?;
+    if ik_report.is_some() {
+        applied.push(st("ik_targets"));
+    }
     if j["loop_blend_frames"] != J::Null {
         let count = j["loop_blend_frames"].u()?.min(n.saturating_sub(1));
         if j["loop_blend_frames"].u()? == 0 {
@@ -607,7 +611,115 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
     if let Some(pb) = physics_baked {
         res["physics_baked"] = pb;
     }
+    if let Some(r) = ik_report {
+        res["ik_report"] = r;
+    }
     Ok(res)
+}
+
+/// World-target two-bone IK over a frame window (`ik_targets`), shared solver `kinematics::ik`.
+/// Targets are clip/model space: `target_pos` + `target_offset`, or `target_bone` (+ bone-local offset).
+fn apply_ik_targets(m: &Model, poses: &mut [Vec<Tr>], spec: &J) -> R<Option<J>> {
+    let goals = spec.list()?;
+    if goals.is_empty() {
+        return Ok(None);
+    }
+    let n = poses.len();
+    let mut report = vec![];
+    for (gi, g) in goals.iter().enumerate() {
+        let what = format!("ik_targets[{gi}]");
+        let bones = g["bones"].items()?;
+        if bones.len() != 3 {
+            return fail(&format!(
+                "{what}.bones needs [upper, lower, end] bone names"
+            ));
+        }
+        let mut ids = [0; 3];
+        for (k, b) in bones.iter().enumerate() {
+            ids[k] = m.id(b.s()?)?;
+        }
+        if g["target_actor"] != J::Null {
+            return fail(&format!(
+                "{what}: clip-edit targets use target_pos or target_bone (target_actor is shot-only)"
+            ));
+        }
+        let has_pos = g["target_pos"] != J::Null;
+        let target_bone = g["target_bone"].s().ok().map(|b| m.id(b)).transpose()?;
+        if has_pos == target_bone.is_some() {
+            return fail(&format!(
+                "{what} needs exactly one of target_pos or target_bone"
+            ));
+        }
+        let offset = vec3(&g["target_offset"])?;
+        let fixed = if has_pos {
+            Some(V::from(g["target_pos"].numbers::<3>()?) + offset)
+        } else {
+            None
+        };
+        let pole: Option<V> = if g["pole"] == J::Null {
+            None
+        } else {
+            Some(g["pole"].numbers::<3>()?.into())
+        };
+        let w = weight(&g["weight"])?;
+        let (a, b) = range(g, n)?;
+        let (ein, eout) = (g["ease_in_f"].opt_u(0)?, g["ease_out_f"].opt_u(0)?);
+        let ease = |d: usize, k: usize| {
+            if k == 0 {
+                1.
+            } else {
+                smoothstep(d as f64 / k as f64)
+            }
+        };
+        let (mut checked, mut max_err, mut sum) = (0usize, 0f64, 0f64);
+        for (f, pose) in poses.iter_mut().enumerate().take(b + 1).skip(a) {
+            let env = w * ease(f - a, ein).min(ease(b - f, eout));
+            if env <= 0. {
+                continue;
+            }
+            let goal = fixed.unwrap_or_else(|| {
+                let world = m.world(pose);
+                world[target_bone.unwrap()].pt(offset)
+            });
+            let mut solved = pose.clone();
+            crate::kinematics::ik(
+                m,
+                &mut solved,
+                ids,
+                goal,
+                pole.unwrap_or(V(0., 0., 1.)),
+                pole.is_some(),
+            );
+            for &i in &ids {
+                pose[i].q = if env >= 1. - 1e-9 {
+                    solved[i].q
+                } else {
+                    pose[i].q.slerp(solved[i].q, env).unit()
+                };
+            }
+            if env >= 0.999 {
+                let err = (m.world(pose)[ids[2]].1 - goal).len();
+                checked += 1;
+                max_err = max_err.max(err);
+                sum += err;
+            }
+        }
+        report.push(obj([
+            ("bones", arr(ids.iter().map(|&i| st(&m.names[i])))),
+            ("frames", arr([num(a), num(b)])),
+            ("frames_checked", num(checked)),
+            ("max_error_m", J::Num(max_err)),
+            (
+                "mean_error_m",
+                J::Num(if checked > 0 {
+                    sum / checked as f64
+                } else {
+                    0.
+                }),
+            ),
+        ]));
+    }
+    Ok(Some(arr(report)))
 }
 
 #[cfg(test)]

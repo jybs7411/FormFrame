@@ -144,6 +144,7 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
         "config",
         "thresholds",
         "contacts",
+        "initial_state",
     ] {
         if (k == "cameras" && op == "start")
             || (k == "audio" && op == "shot" && crate::shot::tracks_only(j))
@@ -174,6 +175,16 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
             }
         }
         _ => {}
+    }
+    for beat in j["beats"].list()?.iter().chain(
+        j["actors"]
+            .list()?
+            .iter()
+            .flat_map(|a| a["beats"].list().unwrap_or(&[])),
+    ) {
+        if let Ok(p) = beat["model"].s() {
+            paths.push((format!("beats.model: missing input {p}"), p.to_owned()));
+        }
     }
     for k in ["views", "views2d"] {
         if let J::Obj(views) = &j[k] {
@@ -404,6 +415,18 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
         {
             crate::fluid2d::FluidSystem::parse(j, &|_, _| Ok(None))?;
         }
+        if [
+            "material_keys",
+            "proximity_triggers",
+            "actors",
+            "ik_targets",
+            "look_at",
+        ]
+        .iter()
+        .all(|&k| crate::batch::dependencies(&j[k]).is_empty())
+        {
+            crate::shot_world::validate(j)?;
+        }
         if crate::shot::tracks_only(j) {
             if j["camera_out"] == J::Null
                 && j["light_track_out"] == J::Null
@@ -420,6 +443,11 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
         && j["actors"].list()?.is_empty()
     {
         return fail("shot/framing-qa needs a model or actors");
+    }
+    if op == "clip-edit" && crate::batch::dependencies(&j["ik_targets"]).is_empty() {
+        for g in j["ik_targets"].list()? {
+            crate::shot_world::validate_ik(g, false)?;
+        }
     }
     if let Ok(limit) = j["texture_max"].u() {
         texture_limit(limit)?;

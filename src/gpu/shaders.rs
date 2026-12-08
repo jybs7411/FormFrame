@@ -786,22 +786,28 @@ void main() {
     float cx = dot(d, u_view_right);
     float cy = dot(d, u_view_up);
     float cz = -dot(d, u_view_back);
-    float cz_d = max(cz - u_depth_bias_m, 0.001);
-    v_cam_z = cz_d;
+    v_cam_z = cz - u_depth_bias_m;
 
     if (u_view_ortho != 0) {
         float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
         float span = max(u_view_range.y * 2.0, 100.0);
-        float nz = (cz_d - 0.001) / span;
+        float nz = (cz - u_depth_bias_m - 0.001) / span;
         gl_Position = vec4(nx, ny, nz * 2.0 - 1.0, 1.0);
     } else {
         float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
         float far_d = max(u_view_range.y, 1.0);
         float near_d = far_d > 200.0 ? 0.05 : 0.001;
-        float clip_z_d = (cz_d * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
-        gl_Position = vec4(nx, ny, clip_z_d * (cz / cz_d), cz);
+        float clip_z;
+        if (abs(u_depth_bias_m) > 1e-7 && cz > near_d + u_depth_bias_m) {
+            float cz_d = cz - u_depth_bias_m;
+            float clip_z_d = (cz_d * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
+            clip_z = clip_z_d * (cz / cz_d);
+        } else {
+            clip_z = (cz * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
+        }
+        gl_Position = vec4(nx, ny, clip_z, cz);
     }
 }
 "#;
@@ -875,22 +881,28 @@ void main() {
     float cx = dot(d, u_view_right);
     float cy = dot(d, u_view_up);
     float cz = -dot(d, u_view_back);
-    float cz_d = max(cz - u_depth_bias_m, 0.001);
-    v_cam_z = cz_d;
+    v_cam_z = cz - u_depth_bias_m;
 
     if (u_view_ortho != 0) {
         float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
         float span = max(u_view_range.y * 2.0, 100.0);
-        float nz = (cz_d - 0.001) / span;
+        float nz = (cz - u_depth_bias_m - 0.001) / span;
         gl_Position = vec4(nx, ny, nz * 2.0 - 1.0, 1.0);
     } else {
         float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
         float far_d = max(u_view_range.y, 1.0);
         float near_d = far_d > 200.0 ? 0.05 : 0.001;
-        float clip_z_d = (cz_d * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
-        gl_Position = vec4(nx, ny, clip_z_d * (cz / cz_d), cz);
+        float clip_z;
+        if (abs(u_depth_bias_m) > 1e-7 && cz > near_d + u_depth_bias_m) {
+            float cz_d = cz - u_depth_bias_m;
+            float clip_z_d = (cz_d * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
+            clip_z = clip_z_d * (cz / cz_d);
+        } else {
+            clip_z = (cz * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
+        }
+        gl_Position = vec4(nx, ny, clip_z, cz);
     }
 }
 "#;

@@ -174,9 +174,9 @@ enum Shader {
 #[derive(Clone, Default)]
 pub(super) struct Finish {
     shader: Shader,
-    color: Option<[f64; 3]>,
+    pub(super) color: Option<[f64; 3]>,
     secondary_color: Option<[f64; 3]>,
-    rough: Option<f64>,
+    pub(super) rough: Option<f64>,
     metal: Option<f64>,
     pub(super) emission: Option<[f64; 3]>,
     strength: Option<f64>,
@@ -218,7 +218,7 @@ impl<'a> Rule<'a> {
             .collect()
     }
 }
-pub(super) fn matches(pattern: &str, s: &str) -> bool {
+pub(crate) fn matches(pattern: &str, s: &str) -> bool {
     if !pattern.contains(['*', '?']) {
         return s.contains(pattern);
     }
@@ -313,6 +313,12 @@ impl Finish {
             glint_cap: self.glint_cap,
             npr: self.npr,
         }
+    }
+    pub(super) fn set_color(&mut self, c: [f64; 3]) {
+        self.color = Some(c);
+    }
+    pub(super) fn set_rough(&mut self, r: f64) {
+        self.rough = Some(r.clamp(0., 1.));
     }
     pub(super) fn matched(rules: &[Rule], names: [&str; 3]) -> R<Option<Self>> {
         let mut finish = None;

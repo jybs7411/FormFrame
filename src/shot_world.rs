@@ -1,0 +1,1090 @@
+//! Shot world continuity: material/emission keys, actor proximity triggers with event output,
+//! per-actor IK / gaze post-processing set-up, and cross-cut world state snapshots.
+use crate::{
+    R, fail,
+    json::*,
+    material::{Materials, PaintPatch},
+    math::*,
+    model::Model,
+    render_types::LocalLight,
+    shot_beats::{IkGoal, LookGoal, Timeline, Track, heading},
+    timeline::smoothstep,
+};
+use std::path::Path;
+
+fn curve(c: &J, u: f64) -> R<f64> {
+    match c.s() {
+        Ok("smoothstep") | Ok("ease") => Ok(smoothstep(u)),
+        _ => crate::timeline::ease(c, u.clamp(0., 1.)),
+    }
+}
+fn rgb(v: &J, what: &str) -> R<Option<[f64; 3]>> {
+    if *v == J::Null {
+        return Ok(None);
+    }
+    let c = v.numbers::<3>()?;
+    if c.iter().any(|x| !x.is_finite() || *x < 0.) {
+        return fail(&format!("{what} must be three nonnegative numbers"));
+    }
+    Ok(Some(c))
+}
+fn mix3(a: [f64; 3], b: [f64; 3], u: f64) -> [f64; 3] {
+    std::array::from_fn(|i| (a[i] + (b[i] - a[i]) * u).max(0.))
+}
+
+struct MatKey {
+    frame: usize,
+    emission: Option<[f64; 3]>,
+    color: Option<[f64; 3]>,
+    rough: Option<f64>,
+    curve: J,
+}
+struct MatGroup {
+    pattern: String,
+    keys: Vec<MatKey>,
+}
+impl MatGroup {
+    fn field<T: Copy>(
+        &self,
+        f: usize,
+        get: impl Fn(&MatKey) -> Option<T>,
+        lerp: impl Fn(T, T, f64) -> T,
+    ) -> Option<T> {
+        let keyed: Vec<&MatKey> = self.keys.iter().filter(|k| get(k).is_some()).collect();
+        let next = keyed.partition_point(|k| k.frame <= f);
+        match (next.checked_sub(1).map(|i| keyed[i]), keyed.get(next)) {
+            (None, None) => None,
+            (None, Some(b)) => get(b),
+            (Some(a), None) => get(a),
+            (Some(a), Some(b)) => {
+                let u = (f - a.frame) as f64 / (b.frame - a.frame) as f64;
+                let u = curve(&a.curve, u).unwrap_or(u);
+                Some(lerp(get(a)?, get(b)?, u))
+            }
+        }
+    }
+    fn eval(&self, f: usize) -> PaintPatch {
+        PaintPatch {
+            emission: self.field(f, |k| k.emission, mix3),
+            color: self.field(f, |k| k.color, mix3),
+            rough: self.field(f, |k| k.rough, |a, b, u| a + (b - a) * u),
+        }
+    }
+}
+fn parse_material_keys(j: &J) -> R<Vec<MatGroup>> {
+    let mut groups: Vec<MatGroup> = vec![];
+    for k in j["material_keys"].list()? {
+        if k["keys"] != J::Null {
+            continue;
+        }
+        let pattern = k["match"].s()?.to_lowercase();
+        if pattern.is_empty() {
+            return fail("material_keys.match must be nonempty");
+        }
+        let rough = if k["roughness"] == J::Null {
+            None
+        } else {
+            let r = k["roughness"].f()?;
+            if !(0.0..=1.).contains(&r) {
+                return fail("material_keys.roughness must be within 0..1");
+            }
+            Some(r)
+        };
+        let key = MatKey {
+            frame: k["frame"].u()?,
+            emission: rgb(&k["emissive"], "material_keys.emissive")?,
+            color: rgb(&k["color"], "material_keys.color")?,
+            rough,
+            curve: k["curve"].clone(),
+        };
+        curve(&key.curve, 0.5).map_err(|e| format!("material_keys.curve: {e}"))?;
+        if key.emission.is_none() && key.color.is_none() && key.rough.is_none() {
+            return fail("material_keys entry needs emissive, color or roughness");
+        }
+        if let Some(g) = groups.iter_mut().find(|g| g.pattern == pattern) {
+            if g.keys.last().is_some_and(|l| l.frame >= key.frame) {
+                return fail("material_keys frames must increase per match");
+            }
+            g.keys.push(key);
+        } else {
+            groups.push(MatGroup {
+                pattern,
+                keys: vec![key],
+            });
+        }
+    }
+    Ok(groups)
+}
+
+struct Action {
+    light: Option<String>,
+    material: Option<String>,
+    intensity: Option<f64>,
+    color: Option<[f64; 3]>,
+    emissive: Option<[f64; 3]>,
+    scale: f64,
+}
+pub struct Trigger {
+    pub id: String,
+    pub actor: usize,
+    pub bone: Option<String>,
+    pub offset: V,
+    pub pos: V,
+    radius: f64,
+    hysteresis: f64,
+    hold: f64,
+    attack: f64,
+    decay: f64,
+    overshoot: f64,
+    actions: Vec<Action>,
+}
+#[derive(Clone, Copy)]
+enum Phase {
+    Off,
+    Rise { t0: f64, l0: f64 },
+    Fall { t0: f64, l1: f64 },
+}
+impl Trigger {
+    fn level(&self, phase: Phase, t: f64) -> f64 {
+        match phase {
+            Phase::Off => 0.,
+            Phase::Rise { t0, l0 } => {
+                if self.attack <= 0. {
+                    return 1.;
+                }
+                let u = (t - t0) / self.attack;
+                if u >= 1. {
+                    1.
+                } else if u < 0.6 {
+                    l0 + (self.overshoot - l0) * smoothstep(u / 0.6)
+                } else {
+                    self.overshoot + (1. - self.overshoot) * smoothstep((u - 0.6) / 0.4)
+                }
+            }
+            Phase::Fall { t0, l1 } => {
+                let d = t - t0 - self.hold;
+                if d <= 0. {
+                    l1
+                } else if self.decay <= 0. {
+                    0.
+                } else {
+                    l1 * (1. - smoothstep(d / self.decay))
+                }
+            }
+        }
+    }
+}
+pub struct Event {
+    pub frame: usize,
+    pub time_s: f64,
+    pub trigger: usize,
+    pub enter: bool,
+    pub pos: V,
+    pub distance: f64,
+}
+pub struct Run {
+    levels: Vec<f64>,
+    inside_end: bool,
+    seeded_inside: bool,
+}
+
+pub struct WorldFx {
+    groups: Vec<MatGroup>,
+    pub triggers: Vec<Trigger>,
+    runs: Vec<Run>,
+    pub events: Vec<Event>,
+    names: Vec<Vec<[String; 3]>>,
+    labels: Vec<String>,
+}
+pub fn actor_index(labels: &[String], key: &str) -> R<usize> {
+    if let Some(i) = labels.iter().position(|l| l == key) {
+        return Ok(i);
+    }
+    match key.parse::<usize>() {
+        Ok(i) if i < labels.len() => Ok(i),
+        _ => fail(&format!(
+            "unknown actor '{key}' (use actors[].label or index)"
+        )),
+    }
+}
+fn light_ids(j: &J) -> R<Vec<String>> {
+    let mut ids = vec![];
+    for name in ["point_lights", "spot_lights"] {
+        for l in j[name].list()? {
+            if let Ok(id) = l["id"].s() {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    Ok(ids)
+}
+impl WorldFx {
+    pub fn parse(j: &J, labels: Vec<String>, models: &[&Model]) -> R<Self> {
+        let groups = parse_material_keys(j)?;
+        let ids = light_ids(j)?;
+        let mut triggers = vec![];
+        for t in j["proximity_triggers"].list()? {
+            let id = t["id"].s()?.to_owned();
+            if id.is_empty() || triggers.iter().any(|x: &Trigger| x.id == id) {
+                return fail("proximity_triggers ids must be nonempty and unique");
+            }
+            let actor = match &t["actor"] {
+                J::Null => 0,
+                J::Num(_) => {
+                    let i = t["actor"].u()?;
+                    if i >= labels.len() {
+                        return fail("proximity_triggers.actor out of range");
+                    }
+                    i
+                }
+                v => actor_index(&labels, v.s()?)?,
+            };
+            let bone = t["bone"].s().ok().map(str::to_owned);
+            if let (Some(b), Some(m)) = (&bone, models.get(actor)) {
+                m.id(b)?;
+            }
+            let radius = t["radius"].f()?;
+            let hysteresis = t["hysteresis"].opt_f(0.25)?;
+            let hold = t["hold_s"].opt_f(0.)?;
+            let attack = t["attack_s"].opt_f(0.06)?;
+            let decay = t["decay_s"].opt_f(0.35)?;
+            let overshoot = t["overshoot"].opt_f(1.)?;
+            if !radius.is_finite()
+                || radius <= 0.
+                || [hysteresis, hold, attack, decay]
+                    .iter()
+                    .any(|v| !v.is_finite() || *v < 0.)
+                || !(1.0..=4.).contains(&overshoot)
+            {
+                return fail(
+                    "proximity trigger needs radius > 0, nonnegative hysteresis/hold_s/attack_s/decay_s and overshoot in 1..4",
+                );
+            }
+            let mut actions = vec![];
+            for a in t["actions"].list()? {
+                let light = a["light_id"].s().ok().map(str::to_owned);
+                let material = a["material_match"].s().ok().map(str::to_owned);
+                if light.is_some() == material.is_some() {
+                    return fail("trigger action needs exactly one of light_id or material_match");
+                }
+                if let Some(l) = &light
+                    && !ids.iter().any(|i| i == l)
+                {
+                    return fail(&format!(
+                        "trigger action light_id '{l}' matches no point/spot light id"
+                    ));
+                }
+                if material.as_deref() == Some("") {
+                    return fail("trigger action material_match must be nonempty");
+                }
+                let intensity = if a["intensity"] == J::Null {
+                    None
+                } else {
+                    let v = a["intensity"].f()?;
+                    if v < 0. {
+                        return fail("trigger action intensity must be nonnegative");
+                    }
+                    Some(v)
+                };
+                let scale = a["emissive_scale"].opt_f(1.)?;
+                if scale < 0. {
+                    return fail("emissive_scale must be nonnegative");
+                }
+                let act = Action {
+                    light,
+                    material,
+                    intensity,
+                    color: rgb(&a["color"], "trigger action color")?,
+                    emissive: rgb(&a["emissive"], "trigger action emissive")?,
+                    scale,
+                };
+                if act.intensity.is_none() && act.color.is_none() && act.emissive.is_none() {
+                    return fail("trigger action needs intensity, color or emissive");
+                }
+                if act.light.is_some() && act.emissive.is_some() {
+                    return fail("emissive applies to material_match actions");
+                }
+                if act.material.is_some() && act.intensity.is_some() {
+                    return fail("intensity applies to light_id actions");
+                }
+                actions.push(act);
+            }
+            triggers.push(Trigger {
+                id,
+                actor,
+                bone,
+                offset: if t["offset"] == J::Null {
+                    V::default()
+                } else {
+                    t["offset"].numbers::<3>()?.into()
+                },
+                pos: t["pos"].numbers::<3>()?.into(),
+                radius,
+                hysteresis,
+                hold,
+                attack,
+                decay,
+                overshoot,
+                actions,
+            });
+        }
+        Ok(Self {
+            groups,
+            triggers,
+            runs: vec![],
+            events: vec![],
+            names: models.iter().map(|m| Materials::mesh_names(m)).collect(),
+            labels,
+        })
+    }
+    pub fn active(&self) -> bool {
+        !self.groups.is_empty() || !self.triggers.is_empty()
+    }
+    /// Steps every trigger over shot frames `0..=end` (output time) from optional inherited seeds.
+    pub fn run(
+        &mut self,
+        end: usize,
+        fps: f64,
+        seeds: &J,
+        mut sample: impl FnMut(&Trigger, usize) -> R<V>,
+    ) -> R<()> {
+        self.runs.clear();
+        self.events.clear();
+        for (ti, trig) in self.triggers.iter().enumerate() {
+            let seed = seeds
+                .list()?
+                .iter()
+                .find(|s| s["id"].s().ok() == Some(trig.id.as_str()));
+            let mut inside = seed.is_some_and(|s| s["inside"] == J::Bool(true));
+            let seed_level = seed.map_or(Ok(0.), |s| s["level"].opt_f(0.))?.clamp(0., 4.);
+            let mut phase = if inside {
+                Phase::Rise {
+                    t0: f64::NEG_INFINITY,
+                    l0: seed_level,
+                }
+            } else if seed_level > 0. {
+                Phase::Fall {
+                    t0: -trig.hold,
+                    l1: seed_level,
+                }
+            } else {
+                Phase::Off
+            };
+            let seeded_inside = inside;
+            let mut levels = Vec::with_capacity(end + 1);
+            for f in 0..=end {
+                crate::tick()?;
+                let t = f as f64 / fps;
+                let p = sample(trig, f)?;
+                let d = (p - trig.pos).len();
+                if !inside && d <= trig.radius {
+                    inside = true;
+                    phase = Phase::Rise {
+                        t0: t,
+                        l0: trig.level(phase, t),
+                    };
+                    self.events.push(Event {
+                        frame: f,
+                        time_s: t,
+                        trigger: ti,
+                        enter: true,
+                        pos: p,
+                        distance: d,
+                    });
+                } else if inside && d > trig.radius + trig.hysteresis {
+                    inside = false;
+                    phase = Phase::Fall {
+                        t0: t,
+                        l1: trig.level(phase, t),
+                    };
+                    self.events.push(Event {
+                        frame: f,
+                        time_s: t,
+                        trigger: ti,
+                        enter: false,
+                        pos: p,
+                        distance: d,
+                    });
+                }
+                levels.push(trig.level(phase, t));
+            }
+            self.runs.push(Run {
+                levels,
+                inside_end: inside,
+                seeded_inside,
+            });
+        }
+        self.events
+            .sort_by(|a, b| a.frame.cmp(&b.frame).then(a.trigger.cmp(&b.trigger)));
+        Ok(())
+    }
+    pub fn level(&self, trigger: usize, f: usize) -> f64 {
+        self.runs
+            .get(trigger)
+            .and_then(|r| r.levels.get(f).or(r.levels.last()))
+            .copied()
+            .unwrap_or(0.)
+    }
+    /// Frame of the first `enter`, `Some(None)` when inherited already inside, `None` if never.
+    pub fn fire(&self, trigger: usize) -> Option<Option<usize>> {
+        if self.runs.get(trigger).is_some_and(|r| r.seeded_inside) {
+            return Some(None);
+        }
+        self.events
+            .iter()
+            .find(|e| e.trigger == trigger && e.enter)
+            .map(|e| Some(e.frame))
+    }
+    pub fn trigger_index(&self, id: &str) -> R<usize> {
+        self.triggers
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| {
+                format!("look_at.on_trigger '{id}' matches no proximity_triggers id").into()
+            })
+    }
+    pub fn apply_lights(&self, f: usize, lights: &mut [LocalLight]) {
+        for (ti, trig) in self.triggers.iter().enumerate() {
+            let e = self.level(ti, f);
+            for a in &trig.actions {
+                let Some(id) = &a.light else { continue };
+                for l in lights.iter_mut().filter(|l| l.id() == Some(id.as_str())) {
+                    if let Some(target) = a.intensity {
+                        let base = l.intensity();
+                        l.set_intensity(base + (target - base) * e);
+                    }
+                    if let Some(c) = a.color {
+                        let base = l.color().a();
+                        l.set_color(mix3(base, c, e.min(1.)).into());
+                    }
+                }
+            }
+        }
+    }
+    fn touches(&self, actor: usize, mid: usize) -> bool {
+        let Some(names) = self.names.get(actor).and_then(|n| n.get(mid)) else {
+            return false;
+        };
+        self.groups
+            .iter()
+            .any(|g| Materials::name_matches(&g.pattern, names))
+            || self.triggers.iter().any(|t| {
+                t.actions.iter().any(|a| {
+                    a.material
+                        .as_ref()
+                        .is_some_and(|p| Materials::name_matches(p, names))
+                })
+            })
+    }
+    /// Meshes whose material state may change during the shot (GPU re-uploads these every frame).
+    pub fn dynamic(&self, actor: usize) -> Vec<bool> {
+        let n = self.names.get(actor).map_or(0, Vec::len);
+        (0..n).map(|mid| self.touches(actor, mid)).collect()
+    }
+    fn patch(&self, actor: usize, mid: usize, f: usize, paint: &Materials) -> PaintPatch {
+        let names = &self.names[actor][mid];
+        let mut patch = PaintPatch::default();
+        for g in &self.groups {
+            if !Materials::name_matches(&g.pattern, names) {
+                continue;
+            }
+            let p = g.eval(f);
+            patch.emission = p.emission.or(patch.emission);
+            patch.color = p.color.or(patch.color);
+            patch.rough = p.rough.or(patch.rough);
+        }
+        for (ti, trig) in self.triggers.iter().enumerate() {
+            let e = self.level(ti, f);
+            if e <= 0. {
+                continue;
+            }
+            for a in &trig.actions {
+                if !a
+                    .material
+                    .as_ref()
+                    .is_some_and(|p| Materials::name_matches(p, names))
+                {
+                    continue;
+                }
+                if let Some(em) = a.emissive {
+                    let target = em.map(|v| v * a.scale);
+                    let base = patch.emission.unwrap_or(paint.base_emission(mid));
+                    patch.emission = Some(mix3(base, target, e));
+                }
+                if let Some(c) = a.color {
+                    let base = patch.color.unwrap_or(paint.base_color(mid));
+                    patch.color = Some(mix3(base, c, e.min(1.)));
+                }
+            }
+        }
+        patch
+    }
+    /// Per-frame patched materials for one actor, or `None` when nothing changes.
+    pub fn paint(&self, actor: usize, f: usize, paint: Option<&Materials>) -> Option<Materials> {
+        let paint = paint?;
+        if !self.active() {
+            return None;
+        }
+        let patches: Vec<(usize, PaintPatch)> = (0..self.names.get(actor).map_or(0, Vec::len))
+            .filter(|&mid| self.touches(actor, mid))
+            .map(|mid| (mid, self.patch(actor, mid, f, paint)))
+            .filter(|(_, p)| !p.is_empty())
+            .collect();
+        (!patches.is_empty()).then(|| paint.patched(&patches))
+    }
+    pub fn events_json(&self) -> J {
+        arr(self.events.iter().map(|e| {
+            let t = &self.triggers[e.trigger];
+            obj([
+                ("frame", num(e.frame)),
+                ("time_s", J::Num(e.time_s)),
+                ("trigger_id", st(&t.id)),
+                ("kind", st(if e.enter { "enter" } else { "exit" })),
+                ("actor", st(&self.labels[t.actor])),
+                ("pos", nums(e.pos.a())),
+                ("trigger_pos", nums(t.pos.a())),
+                ("distance", J::Num(e.distance)),
+            ])
+        }))
+    }
+    fn trigger_state(&self, end: usize) -> J {
+        arr(self.triggers.iter().enumerate().map(|(ti, t)| {
+            let run = &self.runs[ti];
+            obj([
+                ("id", st(&t.id)),
+                ("inside", J::Bool(run.inside_end)),
+                ("level", J::Num(self.level(ti, end))),
+                (
+                    "fired",
+                    J::Bool(
+                        run.seeded_inside || self.events.iter().any(|e| e.trigger == ti && e.enter),
+                    ),
+                ),
+                (
+                    "enter_count",
+                    num(self
+                        .events
+                        .iter()
+                        .filter(|e| e.trigger == ti && e.enter)
+                        .count()),
+                ),
+            ])
+        }))
+    }
+    fn material_state(&self, end: usize, paints: &[Option<&Materials>]) -> J {
+        let mut patterns: Vec<String> = self.groups.iter().map(|g| g.pattern.clone()).collect();
+        for t in &self.triggers {
+            for a in &t.actions {
+                if let Some(p) = &a.material {
+                    let p = p.to_lowercase();
+                    if !patterns.contains(&p) {
+                        patterns.push(p);
+                    }
+                }
+            }
+        }
+        let mut out = vec![];
+        for pattern in patterns {
+            let mut entry = obj([("match", st(&pattern))]);
+            let hit = self.names.iter().enumerate().find_map(|(ai, meshes)| {
+                meshes
+                    .iter()
+                    .position(|n| Materials::name_matches(&pattern, n))
+                    .and_then(|mid| paints.get(ai).copied().flatten().map(|p| (ai, mid, p)))
+            });
+            if let Some((ai, mid, paint)) = hit {
+                let patch = self.patch(ai, mid, end, paint);
+                entry["emissive"] = nums(patch.emission.unwrap_or(paint.base_emission(mid)));
+                entry["color"] = nums(patch.color.unwrap_or(paint.base_color(mid)));
+                entry["roughness"] = J::Num(patch.rough.unwrap_or(paint.base_rough(mid)));
+            } else if let Some(g) = self.groups.iter().find(|g| g.pattern == pattern) {
+                let patch = g.eval(end);
+                if let Some(e) = patch.emission {
+                    entry["emissive"] = nums(e);
+                }
+                if let Some(c) = patch.color {
+                    entry["color"] = nums(c);
+                }
+                if let Some(r) = patch.rough {
+                    entry["roughness"] = J::Num(r);
+                }
+            }
+            out.push(entry);
+        }
+        arr(out)
+    }
+}
+
+/// Loads `initial_state` and folds inherited light / material values into the job.
+pub fn inherit_job(j: &J) -> R<Option<(J, J)>> {
+    let Ok(path) = j["initial_state"].s() else {
+        return Ok(None);
+    };
+    let state =
+        crate::read_json(Path::new(path)).map_err(|e| format!("initial_state {path}: {e}"))?;
+    if state["formframe_state"] == J::Null {
+        return fail("initial_state is not a FormFrame shot state_out file");
+    }
+    let mut job = j.clone();
+    for (field, kind) in [("point_lights", "point"), ("spot_lights", "spot")] {
+        if let J::Arr(lights) = &mut job[field] {
+            for l in lights.iter_mut() {
+                let Ok(id) = l["id"].s().map(str::to_owned) else {
+                    continue;
+                };
+                let Some(s) = state["lights"].list()?.iter().find(|s| {
+                    s["id"].s().ok() == Some(id.as_str()) && s["kind"].s().ok() == Some(kind)
+                }) else {
+                    continue;
+                };
+                for key in ["intensity", "color"] {
+                    if l[key] == J::Null && s[key] != J::Null {
+                        l[key] = s[key].clone();
+                    }
+                }
+            }
+        }
+    }
+    let keyed: Vec<String> = j["material_keys"]
+        .list()?
+        .iter()
+        .filter_map(|k| k["match"].s().ok().map(str::to_lowercase))
+        .collect();
+    for m in state["materials"].list()? {
+        let pattern = m["match"].s()?.to_lowercase();
+        if keyed.contains(&pattern) {
+            continue;
+        }
+        let overridden = j["material_overrides"].list()?.iter().any(|o| {
+            o["match"].s().is_ok_and(|p| p.to_lowercase() == pattern) && o["emissive"] != J::Null
+        });
+        let mut key = obj([("frame", num(0)), ("match", st(&pattern))]);
+        let mut any = false;
+        for (src, dst) in [
+            ("emissive", "emissive"),
+            ("color", "color"),
+            ("roughness", "roughness"),
+        ] {
+            if m[src] != J::Null && !(overridden && src == "emissive") {
+                key[dst] = m[src].clone();
+                any = true;
+            }
+        }
+        if any {
+            job["material_keys"].push(key)?;
+        }
+    }
+    Ok(Some((job, state)))
+}
+
+/// Root placement an actor inherits from a previous cut (`actors[].inherit_state`).
+pub fn inherit_actor(state: &J, key: &str, index: usize) -> R<(V, f64, f64)> {
+    let actors = state["actors"].list()?;
+    let s = actors
+        .iter()
+        .find(|a| a["key"].s().ok() == Some(key))
+        .or_else(|| actors.iter().find(|a| a["index"].u().ok() == Some(index)))
+        .ok_or_else(|| format!("initial_state has no actor '{key}' to inherit"))?;
+    let pos: V = s["pos"].numbers::<3>()?.into();
+    if s["root"] != J::Null {
+        let r = &s["root"];
+        Ok((r["pos"].numbers::<3>()?.into(), r["yaw_deg"].f()?, pos.1))
+    } else {
+        Ok((pos, s["rot_deg"].numbers::<3>()?[1], pos.1))
+    }
+}
+
+pub struct ActorView<'a> {
+    pub model: &'a Model,
+    pub timeline: &'a Timeline,
+    pub spec: &'a J,
+    pub label: String,
+}
+
+fn bone_track(
+    actors: &[ActorView],
+    actor: usize,
+    bone: Option<&str>,
+    offset: V,
+    times: &[f64],
+) -> R<Track> {
+    let a = &actors[actor];
+    let id = bone.map(|b| a.model.id(b)).transpose()?;
+    Ok(Track::Samples(
+        times
+            .iter()
+            .map(|&t| {
+                let (world, place) = a.timeline.at(a.model, t);
+                (t, place.pt(id.map_or(offset, |b| world[b].pt(offset))))
+            })
+            .collect(),
+    ))
+}
+
+/// Builds `actors[].ik_targets` goals (target positions sampled from the un-post-processed poses).
+pub fn ik_goals(actors: &[ActorView], sim_times: &[f64]) -> R<Vec<Vec<IkGoal>>> {
+    let labels: Vec<String> = actors.iter().map(|a| a.label.clone()).collect();
+    let mut out = vec![];
+    for (ai, a) in actors.iter().enumerate() {
+        let mut goals = vec![];
+        for (gi, g) in a.spec["ik_targets"].list()?.iter().enumerate() {
+            let what = format!("actors[{ai}].ik_targets[{gi}]");
+            let bones = g["bones"].items()?;
+            if bones.len() != 3 {
+                return fail(&format!(
+                    "{what}.bones needs [upper, lower, end] bone names"
+                ));
+            }
+            let ids = [0, 1, 2].map(|k| bones[k].s().and_then(|n| a.model.id(n)));
+            let ids = [ids[0].as_ref(), ids[1].as_ref(), ids[2].as_ref()];
+            let mut resolved = [0; 3];
+            for (k, id) in ids.into_iter().enumerate() {
+                resolved[k] = *id.map_err(|e| format!("{what}: {e}"))?;
+            }
+            let offset = crate::kinematics::vec3(&g["target_offset"])?;
+            let has_pos = g["target_pos"] != J::Null;
+            let has_actor = g["target_actor"] != J::Null;
+            let has_bone = g["target_bone"] != J::Null;
+            if has_pos == (has_actor || has_bone) {
+                return fail(&format!(
+                    "{what} needs exactly one of target_pos or target_actor/target_bone"
+                ));
+            }
+            let target = if has_pos {
+                Track::Static(V::from(g["target_pos"].numbers::<3>()?) + offset)
+            } else {
+                let other = if has_actor {
+                    actor_index(&labels, g["target_actor"].s()?)?
+                } else {
+                    ai
+                };
+                bone_track(actors, other, g["target_bone"].s().ok(), offset, sim_times)?
+            };
+            let weight = crate::kinematics::weight(&g["weight"])?;
+            let from = g["from_frame"].opt_u(0)? as f64;
+            let to = if g["to_frame"] == J::Null {
+                f64::INFINITY
+            } else {
+                g["to_frame"].u()? as f64
+            };
+            if to < from {
+                return fail(&format!("{what}: to_frame precedes from_frame"));
+            }
+            goals.push(IkGoal {
+                ids: resolved,
+                target,
+                pole: if g["pole"] == J::Null {
+                    None
+                } else {
+                    Some(g["pole"].numbers::<3>()?.into())
+                },
+                weight,
+                from,
+                to,
+                ease_in: g["ease_in_f"].opt_u(0)? as f64,
+                ease_out: g["ease_out_f"].opt_u(0)? as f64,
+            });
+        }
+        out.push(goals);
+    }
+    Ok(out)
+}
+
+/// Builds `actors[].look_at` gaze goals; `fire_time` maps a trigger index to timeline seconds.
+pub fn look_goals(
+    actors: &[ActorView],
+    sim_times: &[f64],
+    fx: &WorldFx,
+    fire_time: impl Fn(usize) -> Option<f64>,
+) -> R<Vec<Option<LookGoal>>> {
+    let labels: Vec<String> = actors.iter().map(|a| a.label.clone()).collect();
+    let mut out = vec![];
+    for a in actors {
+        let spec = &a.spec["look_at"];
+        if *spec == J::Null {
+            out.push(None);
+            continue;
+        }
+        let m = a.model;
+        let roles = crate::pose_synth::RigRoles::resolve(m);
+        let head = roles
+            .head
+            .or(roles.neck)
+            .ok_or("actors[].look_at requires a head or neck bone")?;
+        let trigger = spec["on_trigger"]
+            .s()
+            .ok()
+            .map(|id| fx.trigger_index(id))
+            .transpose()?;
+        let offset = crate::kinematics::vec3(&spec["target_offset"])?;
+        let target = if spec["target"] != J::Null {
+            Track::Static(V::from(spec["target"].numbers::<3>()?) + offset)
+        } else if spec["target_actor"] != J::Null {
+            let other = actor_index(&labels, spec["target_actor"].s()?)?;
+            bone_track(
+                actors,
+                other,
+                spec["target_bone"].s().ok(),
+                offset,
+                sim_times,
+            )?
+        } else if let Some(ti) = trigger {
+            Track::Static(fx.triggers[ti].pos + offset)
+        } else {
+            return fail("actors[].look_at needs target, target_actor or on_trigger");
+        };
+        let weight = crate::kinematics::weight(&spec["weight"])?;
+        let max_deg = spec["max_deg"].opt_f(75.)?;
+        let delay = spec["delay_s"].opt_f(0.)?;
+        let duration = spec["duration_s"].opt_f(0.35)?;
+        if !(0.0..=180.).contains(&max_deg) || delay < 0. || duration < 0. {
+            return fail("look_at needs max_deg in 0..180 and nonnegative delay_s/duration_s");
+        }
+        let rest = m.world(&m.rest);
+        let base = roles
+            .chest
+            .or(roles.spine)
+            .or(roles.pelvis)
+            .or(m.parent[head]);
+        let inv = base.map_or(Q::default(), |b| rest[b].decomp().q.inv());
+        let fire = trigger.map(|ti| fire_time(ti).unwrap_or(f64::INFINITY));
+        out.push(Some(LookGoal {
+            head,
+            neck: roles.neck,
+            chest: roles.chest.or(roles.spine),
+            base,
+            local_fwd: inv.rot(roles.forward).unit(),
+            local_up: inv.rot(V::Y).unit(),
+            target,
+            weight,
+            max_deg,
+            fire,
+            delay,
+            duration,
+        }));
+    }
+    Ok(out)
+}
+
+/// Shot-end world snapshot written by `state_out` and read by `initial_state`.
+#[allow(clippy::too_many_arguments)]
+pub fn snapshot(
+    actors: &[ActorView],
+    fx: &WorldFx,
+    paints: &[Option<&Materials>],
+    lights: &[LocalLight],
+    end: usize,
+    fps: f64,
+    sim_t: f64,
+) -> J {
+    let actors_json = arr(actors.iter().enumerate().map(|(i, a)| {
+        let (world, place) = a.timeline.at(a.model, sim_t);
+        let (clip, time) = a.timeline.active_clip(sim_t);
+        let q = place.decomp().q;
+        let mut row = obj([
+            ("key", st(&a.label)),
+            ("index", num(i)),
+            ("model", a.spec["model"].clone()),
+            ("pos", nums(place.1.a())),
+            ("rot_deg", nums([0., heading(q), 0.])),
+            ("clip", st(&clip)),
+            ("clip_time_s", J::Num(time)),
+        ]);
+        let mut bones = obj([]);
+        for (b, name) in a.model.names.iter().enumerate() {
+            if !name.is_empty() && bones[name.as_str()] == J::Null {
+                bones[name.as_str()] = nums(place.pt(world[b].1).a());
+            }
+        }
+        row["bones"] = bones;
+        if let Some(r) = a.timeline.root() {
+            row["root"] = obj([
+                ("bone", st(&a.model.names[r])),
+                ("pos", nums(place.pt(world[r].1).a())),
+                (
+                    "yaw_deg",
+                    J::Num(heading(
+                        q * world[r].decomp().q * a.timeline.rest_q(r).inv(),
+                    )),
+                ),
+            ]);
+        }
+        row
+    }));
+    let lights_json = arr(lights.iter().enumerate().map(|(i, l)| {
+        let mut row = obj([
+            ("kind", st(if l.is_spot() { "spot" } else { "point" })),
+            ("intensity", J::Num(l.intensity())),
+            ("color", nums(l.color().a())),
+            ("pos", nums(l.pos().a())),
+        ]);
+        row["id"] = l.id().map_or_else(|| st(&format!("#{i}")), st);
+        row
+    }));
+    obj([
+        ("formframe_state", num(1)),
+        ("frame", num(end)),
+        ("time_s", J::Num(end as f64 / fps)),
+        ("fps", J::Num(fps)),
+        ("actors", actors_json),
+        ("lights", lights_json),
+        ("materials", fx.material_state(end, paints)),
+        ("triggers", fx.trigger_state(end)),
+    ])
+}
+
+/// Measured IK reach error and gaze turn per actor (No Silent Override: reported, never altered).
+pub fn reports(
+    actors: &[ActorView],
+    start: usize,
+    end: usize,
+    fps: f64,
+    clock: &crate::vfx::Clock,
+) -> J {
+    let mut res = obj([]);
+    let mut ik = vec![];
+    let mut look = vec![];
+    for a in actors {
+        let post = &a.timeline.post;
+        for g in &post.iks {
+            let (mut n, mut max, mut sum) = (0usize, 0f64, 0f64);
+            for f in start..=end {
+                let t = clock.at(f as f64 / fps);
+                let tq = a.timeline.quantize(t);
+                if g.envelope(tq * post.fps) < 0.999 {
+                    continue;
+                }
+                let (world, place) = a.timeline.at(a.model, t);
+                let err = (place.pt(world[g.ids[2]].1) - g.target.at(tq)).len();
+                n += 1;
+                max = max.max(err);
+                sum += err;
+            }
+            ik.push(obj([
+                ("actor", st(&a.label)),
+                ("bones", arr(g.ids.iter().map(|&i| st(&a.model.names[i])))),
+                ("frames_checked", num(n)),
+                ("max_error_m", J::Num(max)),
+                (
+                    "mean_error_m",
+                    J::Num(if n > 0 { sum / n as f64 } else { 0. }),
+                ),
+            ]));
+        }
+        if let Some(l) = &post.look {
+            let (mut first, mut peak, mut last) = (None, 0f64, 0f64);
+            for f in start..=end {
+                let t = clock.at(f as f64 / fps);
+                let (w1, _) = a.timeline.at(a.model, t);
+                let (w0, _) = a.timeline.at_raw(a.model, t);
+                let d = w1[l.head]
+                    .decomp()
+                    .q
+                    .dot(w0[l.head].decomp().q)
+                    .abs()
+                    .min(1.);
+                let deg = 2. * d.acos().to_degrees();
+                if deg > 0.5 && first.is_none() {
+                    first = Some(f);
+                }
+                peak = peak.max(deg);
+                last = deg;
+            }
+            let mut row = obj([
+                ("actor", st(&a.label)),
+                ("head", st(&a.model.names[l.head])),
+                ("max_turn_deg", J::Num(peak)),
+                ("end_turn_deg", J::Num(last)),
+            ]);
+            row["first_turn_frame"] = first.map_or(J::Null, num);
+            row["fire_time_s"] = l.fire.filter(|t| t.is_finite()).map_or(J::Null, J::Num);
+            if let Ok(id) = a.spec["look_at"]["on_trigger"].s() {
+                row["on_trigger"] = st(id);
+            }
+            look.push(row);
+        }
+    }
+    if !ik.is_empty() {
+        res["ik_report"] = arr(ik);
+    }
+    if !look.is_empty() {
+        res["look_at_report"] = arr(look);
+    }
+    res
+}
+
+/// Model-free structural checks for `ik_targets[]` entries (shot or clip-edit).
+pub fn validate_ik(g: &J, shot: bool) -> R<()> {
+    if g["bones"].items()?.len() != 3 {
+        return fail("ik_targets.bones needs [upper, lower, end] bone names");
+    }
+    let has_pos = g["target_pos"] != J::Null;
+    let has_ref = g["target_actor"] != J::Null || g["target_bone"] != J::Null;
+    if has_pos == has_ref {
+        return fail("ik_targets needs exactly one of target_pos or target_actor/target_bone");
+    }
+    if !shot && g["target_actor"] != J::Null {
+        return fail(
+            "clip-edit ik_targets use target_pos or target_bone (target_actor is shot-only)",
+        );
+    }
+    if g["from_frame"] != J::Null
+        && g["to_frame"] != J::Null
+        && g["to_frame"].u()? < g["from_frame"].u()?
+    {
+        return fail("ik_targets to_frame precedes from_frame");
+    }
+    crate::kinematics::weight(&g["weight"])?;
+    Ok(())
+}
+
+/// Model-free validation of the shot world-continuity fields (run by `validate::request`).
+pub fn validate(j: &J) -> R<()> {
+    let specs: Vec<&J> = std::iter::once(j)
+        .filter(|j| j["model"] != J::Null)
+        .chain(j["actors"].list()?)
+        .collect();
+    let labels: Vec<String> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| a["label"].s().map_or_else(|_| i.to_string(), str::to_owned))
+        .collect();
+    let fx = WorldFx::parse(j, labels.clone(), &[])?;
+    for (i, a) in specs.iter().enumerate() {
+        for g in a["ik_targets"].list()? {
+            validate_ik(g, true)?;
+            if let Ok(t) = g["target_actor"].s() {
+                actor_index(&labels, t)?;
+            }
+        }
+        let look = &a["look_at"];
+        if *look != J::Null {
+            if look["target"] != J::Null && look["target_actor"] != J::Null {
+                return fail("look_at accepts target or target_actor, not both");
+            }
+            if look["target"] == J::Null
+                && look["target_actor"] == J::Null
+                && look["on_trigger"] == J::Null
+            {
+                return fail("look_at needs target, target_actor or on_trigger");
+            }
+            if let Ok(t) = look["target_actor"].s() {
+                actor_index(&labels, t)?;
+            }
+            if let Ok(id) = look["on_trigger"].s() {
+                fx.trigger_index(id)?;
+            }
+        }
+        if a["inherit_state"] == J::Bool(true) && j["initial_state"] == J::Null {
+            return fail(&format!("actors[{i}].inherit_state requires initial_state"));
+        }
+        if a["beats"]
+            .list()?
+            .first()
+            .is_some_and(|b| b["chain_root"] == J::Bool(true))
+        {
+            return fail("chain_root needs a previous beat to continue from");
+        }
+    }
+    Ok(())
+}

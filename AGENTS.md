@@ -27,6 +27,7 @@ Set-Location <FORMFRAME_DIR>
 - **도메인 전용 심화 문서**: `docs/ai/<domain>.md` (필요한 도메인 파일 **1개만** 열람)
 
 ---
+- **시간 연속성·상호작용 5대 기능**: `shot`에 `state_out`/`initial_state`(+ `actors[].inherit_state`), `beats[].model`/`chain_root`, `material_keys`, `proximity_triggers`(+ `events_out`), `actors[].ik_targets`/`look_at`(`on_trigger`)/`sample_fps` 및 `clip-edit` `ik_targets` 지원 (`tool template --name temporal_continuity` 참조).
 
 ## 2. 대분류(6개 도메인) → 중분류 가이드 & 소분류 명령 라우팅
 
