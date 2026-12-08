@@ -13,7 +13,7 @@
 | [AGENTS.md](../AGENTS.md) | AI Agents | 30-second onboarding, resource controls, 13 copy-paste JSON recipes, error recovery |
 | [docs/ARCHITECTURE.md](ARCHITECTURE.md) | Maintainers & Contributors | Module boundaries, cross-platform matrix, refactoring audit, v0.2+ expansion design |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | Contributors | Zero-crate rule, verification workflow, checklist |
-| [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) | Licensing / Packaging | MIT core vs GPL-3.0-or-later bundled Forma subprocess boundary & FFmpeg |
+| [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) | Licensing / Packaging | GPL-3.0-or-later core, bundled Forma subprocess boundary & FFmpeg |
 | [job.schema.json](../job.schema.json) | CLI / JSON Contract | Machine-readable schema (`formframe tool describe --json`) |
 
 ---

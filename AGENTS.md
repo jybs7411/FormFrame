@@ -1,6 +1,6 @@
 # FormFrame — AI Agent Modular Router
 
-> **FormFrame** (`.\bin\formframe.exe` / macOS·Linux `cargo build --release --offline`, `9.18 MiB`, `40` ops, pure Rust zero external crates, CPU 0% VRAM default · optional OpenGL GPU `--renderer gpu|auto`)
+> **FormFrame** (`.\bin\formframe.exe` / macOS·Linux `cargo build --release --offline`, `9.59 MiB`, `40` ops, pure Rust zero external crates, CPU 0% VRAM default · optional OpenGL GPU `--renderer gpu|auto`)
 
 > **CRITICAL FOR AI AGENTS**: **전체 `job.schema.json`(310 KB)을 통째로 읽지 마세요.** 아래 **3단계 계층 조회(L1 → L2 → L3)**로 필요한 도메인 카드와 단일 `op` 스키마만 로드하면 컨텍스트 토큰을 **85~95% 절감**하고 오작동을 줄일 수 있습니다.
 
@@ -57,6 +57,9 @@ Set-Location <FORMFRAME_DIR>
 | 검기·스파크·잔상·히트스톱 액션 VFX 샷 | [docs/ai/lookdev.md](docs/ai/lookdev.md) | `vfx_action_shot` |
 | 비트 검출 → 구도 `framing-qa` → 멀티샷 `edit` 컷신 | [docs/ai/cinematic.md](docs/ai/cinematic.md) | `beat_sync_cutscene` |
 | QA 조건부 비동기 영상 배치 & 무폴링 대기 | [docs/ai/pipeline.md](docs/ai/pipeline.md) | `async_qa_gated_batch` |
+| *(선택·외부)* 2D 패턴 분리 의상 제작(AC9) · 다층 고속 무관통 천 시뮬(NeDO) | [docs/ai/external-cloth.md](docs/ai/external-cloth.md) *(미설치 시 내장 `cloth_sway` 폴백)* | — |
+
+> 선택적 VFX 연출 품질 가이드(비강제): 고품질 이펙트 제작·튜닝 시에만 [docs/ai/vfx/GUIDE.md](docs/ai/vfx/GUIDE.md) 및 `tool template vfx_<slash|water_wave|explosion|beam|aura>` 참고.
 
 ---
 
