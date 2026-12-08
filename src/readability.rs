@@ -387,6 +387,12 @@ pub fn summarize(frames: &[FrameReadability]) -> J {
         ]));
     }
 
+    if (has_hero && max_occ > 0.35) || max_clip > 5.0 {
+        hints.push(st(
+            "Optional VFX tuning guide: see docs/ai/vfx/diagnosis.md.",
+        ));
+    }
+
     let hero_pixel_ratio = if has_hero {
         let tot_hero: usize = hero_frames.iter().map(|f| f.hero_pixels).sum();
         let tot_bound: usize = hero_frames.iter().map(|f| f.boundary_pixels).sum();
@@ -496,6 +502,12 @@ mod tests {
             warns
                 .iter()
                 .any(|w| w.s().unwrap() == "hdr_highlight_clipping")
+        );
+        let hints = rep["hints"].items().unwrap();
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.s().unwrap().contains("docs/ai/vfx/diagnosis.md"))
         );
     }
 }

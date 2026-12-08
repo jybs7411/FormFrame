@@ -4,13 +4,13 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6?style=flat-square)](#requirements)
 [![Rust](https://img.shields.io/badge/Rust-2024%20(0%20external%20crates)-DEA584?style=flat-square)](#build--test)
 [![GPU](https://img.shields.io/badge/CPU%20Default-0%25%20VRAM%20%7C%20Optional%20OpenGL%20GPU%20(5.5%C3%97)-2EA44F?style=flat-square)](#why-formframe)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue?style=flat-square)](LICENSE)
 
 **Zero-dependency pure-Rust headless 3D CLI for AI agents and automated game/video pipelines — Windows, macOS (Apple Silicon & Intel), and Linux.**
 
 One JSON interface with **40 operations** covering procedural modeling (bundled **Forma v0.4.4**), **pure-Rust high-poly edge polishing, differential bevel hierarchies & parting micro-grooves (`mesh-polish`)**, **5-stage closed-loop quantitative modeling QA (`mesh-qa`, `shape-diff`, `"zebra"` / `"curvature"` AOV passes, `"modeling_catchlight"` preset)**, **auto-rigging & geodesic voxel skinning (`rig`)**, skin-aware retopology & deterministic curvature/cavity/edge-wear PBR baking (`bake-maps`), multi-view & skeleton-free silhouette motion capture, **reference-free creative motion QA (`popping_spans`, CoM `drift_spans` → executable `clip-edit` / `game-timing` `suggested_patches`), transactional `undo`, token-lean `motion_diff`, and on-demand 2×2 `motion-sheet`**, 120 Hz secondary physics, **declarative cinematic camera rig & renderless `framing-qa`**, deterministic HDR/AgX CPU rendering + **optional zero-crate OpenGL 4.3/3.3+ GPU acceleration (`--renderer gpu|auto`)**, **NPR sumi-e ink wash shaders & dry-brush outlines**, universal game VFX (`vfx_trails`, `vfx_particles`, `ghost_trail`, `impact_frames`, `hitstops`, `trigger`), visual readability QA, multi-shot cutscene editing (`edit`), audio beat detection, and parallel DAG batch execution with SHA-256 caching.
 
-> **Docs & Guides**: **English** | [한국어 (README.ko.md)](README.ko.md) | [AI Router (AGENTS.md)](AGENTS.md) | Domain Modules ([modeling](docs/ai/modeling.md), [rigging](docs/ai/rigging.md), [motion](docs/ai/motion.md), [lookdev](docs/ai/lookdev.md), [cinematic](docs/ai/cinematic.md), [pipeline](docs/ai/pipeline.md)) | [Architecture & macOS Matrix (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) | [Contributing (CONTRIBUTING.md)](CONTRIBUTING.md)
+> **Docs & Guides**: **English** | [한국어 (README.ko.md)](README.ko.md) | [AI Router (AGENTS.md)](AGENTS.md) | Domain Modules ([modeling](docs/ai/modeling.md), [rigging](docs/ai/rigging.md), [motion](docs/ai/motion.md), [lookdev](docs/ai/lookdev.md), [cinematic](docs/ai/cinematic.md), [pipeline](docs/ai/pipeline.md)) | [Optional VFX Craft Guide](docs/ai/vfx/GUIDE.md) | [Architecture & macOS Matrix (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) | [Contributing (CONTRIBUTING.md)](CONTRIBUTING.md)
 
 | **PBR + AgX HDR + VFX Clash** | **Sumi-e NPR (`ink_wash_drama` + `ghost_trail`)** | **Silhouette ↔ 3D Rigged Motion Comparison** |
 | :---: | :---: | :---: |
@@ -210,5 +210,5 @@ For module boundaries, the cross-platform 40-op compatibility matrix, and v0.2+ 
 
 ## License & Third-Party Notices
 
-- **FormFrame** is licensed under the [MIT License](LICENSE).
+- **FormFrame** is licensed under the [GNU General Public License v3.0 or later (`GPL-3.0-or-later`)](LICENSE).
 - Bundled [`tools/forma/forma.exe`](tools/forma/LICENSE) (**Forma v0.4.4**) is licensed under **GPL-3.0-or-later** and invoked solely as an external CLI subprocess. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details.

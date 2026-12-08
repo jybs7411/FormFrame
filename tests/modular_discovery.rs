@@ -290,6 +290,23 @@ fn l1_l2_l3_discovery_and_templates_dramatically_reduce_payload() {
         assert_eq!(parse_json(&outw).get("op").as_str(), "batch");
     }
 
+    for wf in [
+        "vfx_slash",
+        "vfx_water_wave",
+        "vfx_explosion",
+        "vfx_beam",
+        "vfx_aura",
+    ] {
+        let (cw, outw) = run_cli(&["tool", "template", wf, "--json"], None);
+        assert_eq!(cw, 0, "vfx template {wf} failed: {outw}");
+        assert!(
+            outw.len() < 3_000,
+            "vfx template {wf} too large: {} bytes",
+            outw.len()
+        );
+        assert_eq!(parse_json(&outw).get("op").as_str(), "shot");
+    }
+
     let (cm, outm) = run_cli(
         &["tool", "template", "mesh-polish", "--minimal", "--json"],
         None,

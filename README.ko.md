@@ -2,7 +2,7 @@
 
 Windows x64 · macOS(Apple Silicon/Intel) · Linux 지원 순수 Rust(외부 크레이트 0개, 기본 CPU GPU 0% · 선택적 무의존성 OpenGL 4.3/3.3+ GPU 가속 지원) 헤드리스 3D 통합 CLI다(40개 명령). Windows는 즉시 실행 가능한 `bin/formframe.exe`가 포함되어 있으며, macOS·Linux에서는 `cargo build --release --offline`으로 바로 빌드해 Unix 도메인 소켓 데몬·macOS CoreText 한글 자막·`h264_videotoolbox`까지 그대로 사용할 수 있다. 프로시저럴 모델링(Forma v0.4.4 연동)·**하이폴리 모서리 마감·음각(`mesh-polish`)**·**5단계 폐쇄 루프 정량 조형 QA(`mesh-qa`·`shape-diff`·`zebra`/`curvature` AOV·`modeling_catchlight`)**·**자동 리깅/복셀 측지선 스키닝(`rig`)**·리토폴로지·곡률/캐비티/엣지 마모 PBR 베이크(`bake-maps`), 멀티뷰·실루엣 모션 캡처·리타기팅, 120Hz 2차 물리, 로컬 HDR 조명·AgX/ACES CPU/GPU 렌더, 범용 게임 VFX, 멀티샷 컷신 편집을 단일 JSON 인터페이스로 처리한다. 동영상과 시작 이미지의 인코딩·디코딩에는 PATH에 설치된 ffmpeg와 ffprobe를 사용한다.
 
-> **문서 맵**: [English (README.md)](README.md) · [AI 라우터 (AGENTS.md)](AGENTS.md) · 도메인 모듈([modeling](docs/ai/modeling.md) · [rigging](docs/ai/rigging.md) · [motion](docs/ai/motion.md) · [lookdev](docs/ai/lookdev.md) · [cinematic](docs/ai/cinematic.md) · [pipeline](docs/ai/pipeline.md)) · [아키텍처 · 크로스플랫폼 지원표 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) · [기여 가이드 (CONTRIBUTING.md)](CONTRIBUTING.md) · [서드파티 고지 (THIRD_PARTY_NOTICES.md)](THIRD_PARTY_NOTICES.md)
+> **문서 맵**: [English (README.md)](README.md) · [AI 라우터 (AGENTS.md)](AGENTS.md) · 도메인 모듈([modeling](docs/ai/modeling.md) · [rigging](docs/ai/rigging.md) · [motion](docs/ai/motion.md) · [lookdev](docs/ai/lookdev.md) · [cinematic](docs/ai/cinematic.md) · [pipeline](docs/ai/pipeline.md)) · [선택적 VFX 연출 가이드](docs/ai/vfx/GUIDE.md) · [아키텍처 · 크로스플랫폼 지원표 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) · [기여 가이드 (CONTRIBUTING.md)](CONTRIBUTING.md) · [서드파티 고지 (THIRD_PARTY_NOTICES.md)](THIRD_PARTY_NOTICES.md)
 
 | **PBR + AgX HDR + VFX 격돌** | **수묵 NPR (`ink_wash_drama` + `ghost_trail`)** | **실루엣 ↔ 3D 리깅 모션 비교** |
 | :---: | :---: | :---: |
@@ -382,3 +382,7 @@ Unity Animator의 Write Defaults를 꺼 두었다면 `retarget`, `clip-edit`, `a
 `bolt`는 시작점(`pos` 또는 `attach`)과 월드 좌표 `target`을 잇는다. 끝점을 방향과 거리로 지정할 때는 `dir`(기본 아래쪽)과 `length`(기본 3 m)를 쓴다. `jitter`(0~5 m), `branches`(0~8), `flicker_hz`(0~120 Hz)가 굴곡, 갈래 수, 모양 갱신 주기를 정한다. 셋을 모두 0으로 두면 직선 레이저가 된다. 가산 코어의 후광은 `quality: "balanced"` 이상에서 `bloom`으로 조절한다.
 
 `decal`은 `normal`(기본 [0, 1, 0])에 수직인 평면에 그린다. `size`는 시작·끝 반지름(m), `rotation_deg`는 초기 각도, `spin_deg_s`는 초당 회전각이다. PNG 없이 `noise: 0`이면 원판, 노이즈를 높이면 얼룩과 주변 방울이 생긴다. `noise`의 기본값은 데칼에서 0.5, 나머지 효과에서 0이다. 회전 마법진처럼 PNG 원형을 그대로 살릴 때는 0을 지정한다.
+
+## 라이선스
+
+- **FormFrame** 본체 및 소스 코드는 [GNU General Public License v3.0 or later (`GPL-3.0-or-later`)](LICENSE) 라이선스로 배포됩니다. 서드파티 외부 실행 바이너리 고지는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)를 참고하세요.

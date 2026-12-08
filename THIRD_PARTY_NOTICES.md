@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-FormFrame itself is written in pure Rust with zero external Cargo crate dependencies and is licensed under the [MIT License](LICENSE).
+FormFrame itself is written in pure Rust with zero external Cargo crate dependencies and is licensed under the [GNU General Public License v3.0 or later (`GPL-3.0-or-later`)](LICENSE).
 
 ## Bundled External Executables
 

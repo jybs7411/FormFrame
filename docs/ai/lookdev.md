@@ -1,6 +1,7 @@
 # FormFrame Domain Guide: `lookdev` (6 ops)
 
 > **CLI 드릴다운**: `formframe tool domain lookdev --json` | `formframe tool describe --op <op> --fields look_preset,camera,terrain --json` | `formframe tool template cinematic_shot --json`
+> **선택적 VFX 연출 가이드(비강제)**: 고퀄리티 이펙트 설계·수치 기준·물/파도 7단 셰이더·증상 처방이 필요할 때만 [vfx/GUIDE.md](vfx/GUIDE.md) ([recipes.md](vfx/recipes.md) · [diagnosis.md](vfx/diagnosis.md)) 및 `tool template vfx_slash|vfx_water_wave|vfx_explosion|vfx_beam|vfx_aura` 참고.
 
 ## 소속 명령 (6개)
 - **`shot`**: 단일 스틸 PNG / MP4 / `png_seq` 핵심 렌더러 (CPU 결정론 & `--renderer gpu|auto` OpenGL 가속, 6종 AOV, 시네마틱 `look_preset`/`lens`/`atmosphere`/`terrain`/`instances`, NPR 수묵·셀, 120Hz 물리, 범용 VFX).
