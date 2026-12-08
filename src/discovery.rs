@@ -1199,20 +1199,60 @@ fn workflow_template(name: &str, minimal: bool) -> R<Option<J>> {
             ("start_frame", num(0)),
             ("end_frame", num(48)),
             (
-                "material_overrides",
-                arr([obj([
-                    ("match", st("*Blade*")),
-                    ("emissive", nums([0.35, 0.7, 1.0])),
-                ])]),
+                "material_keys",
+                arr([
+                    obj([
+                        ("frame", num(0)),
+                        ("match", st("*Blade*")),
+                        ("emissive", nums([0.0, 0.0, 0.0])),
+                    ]),
+                    obj([
+                        ("frame", num(4)),
+                        ("match", st("*Blade*")),
+                        ("emissive", nums([0.35, 0.7, 1.0])),
+                    ]),
+                    obj([
+                        ("frame", num(14)),
+                        ("match", st("*Blade*")),
+                        ("emissive", nums([0.0, 0.0, 0.0])),
+                    ]),
+                ]),
             ),
             (
                 "point_lights",
                 arr([obj([
+                    ("id", st("hit_flash")),
                     ("pos", nums([0.6, 1.2, 0.4])),
                     ("color", nums([0.5, 0.85, 1.0])),
-                    ("intensity", J::Num(2.2)),
+                    ("intensity", J::Num(0.0)),
                     ("range", J::Num(4.5)),
                 ])]),
+            ),
+            (
+                "light_keys",
+                arr([
+                    obj([
+                        ("frame", num(5)),
+                        (
+                            "point_lights",
+                            arr([obj([("id", st("hit_flash")), ("intensity", J::Num(0.0))])]),
+                        ),
+                    ]),
+                    obj([
+                        ("frame", num(7)),
+                        (
+                            "point_lights",
+                            arr([obj([("id", st("hit_flash")), ("intensity", J::Num(3.0))])]),
+                        ),
+                    ]),
+                    obj([
+                        ("frame", num(12)),
+                        (
+                            "point_lights",
+                            arr([obj([("id", st("hit_flash")), ("intensity", J::Num(0.0))])]),
+                        ),
+                    ]),
+                ]),
             ),
             (
                 "vfx_trails",
@@ -1225,6 +1265,7 @@ fn workflow_template(name: &str, minimal: bool) -> R<Option<J>> {
                     ("color", nums([0.35, 0.8, 1.0])),
                     ("tip_color", nums([0.95, 0.98, 1.0])),
                     ("edge_color", nums([0.05, 0.25, 0.65])),
+                    ("noise", J::Num(0.25)),
                     ("intensity", J::Num(3.2)),
                     ("blend", st("alpha")),
                 ])]),
@@ -1247,8 +1288,11 @@ fn workflow_template(name: &str, minimal: bool) -> R<Option<J>> {
                 arr([
                     obj([
                         ("kind", st("sparks")),
-                        ("pos", nums([0.7, 1.1, 0.3])),
-                        ("t0", J::Num(0.22)),
+                        (
+                            "attach",
+                            obj([("actor", num(0)), ("bone", st("WeaponTip"))]),
+                        ),
+                        ("trigger", obj([("kind", st("on_hitstop"))])),
                         ("count", num(28)),
                         ("life_s", J::Num(0.45)),
                         ("size", nums([0.02, 0.05])),
@@ -1320,26 +1364,77 @@ fn workflow_template(name: &str, minimal: bool) -> R<Option<J>> {
             ("end_frame", num(54)),
             (
                 "material_overrides",
+                arr([obj([
+                    ("match", st("*Floor*")),
+                    ("shader", st("wet_concrete")),
+                    ("roughness", J::Num(0.75)),
+                ])]),
+            ),
+            (
+                "material_keys",
                 arr([
                     obj([
+                        ("frame", num(0)),
+                        ("match", st("*Blade*")),
+                        ("emissive", nums([0.0, 0.0, 0.0])),
+                    ]),
+                    obj([
+                        ("frame", num(5)),
                         ("match", st("*Blade*")),
                         ("emissive", nums([0.15, 0.65, 1.0])),
                     ]),
                     obj([
+                        ("frame", num(15)),
+                        ("match", st("*Blade*")),
+                        ("emissive", nums([0.0, 0.0, 0.0])),
+                    ]),
+                    obj([
+                        ("frame", num(7)),
                         ("match", st("*Floor*")),
-                        ("shader", st("wet_concrete")),
-                        ("roughness", J::Num(0.18)),
+                        ("roughness", J::Num(0.75)),
+                    ]),
+                    obj([
+                        ("frame", num(11)),
+                        ("match", st("*Floor*")),
+                        ("roughness", J::Num(0.16)),
                     ]),
                 ]),
             ),
             (
                 "point_lights",
                 arr([obj([
+                    ("id", st("wave_glow")),
                     ("pos", nums([0.5, 0.9, 0.5])),
                     ("color", nums([0.2, 0.75, 1.0])),
-                    ("intensity", J::Num(2.0)),
+                    ("intensity", J::Num(0.0)),
                     ("range", J::Num(5.0)),
                 ])]),
+            ),
+            (
+                "light_keys",
+                arr([
+                    obj([
+                        ("frame", num(4)),
+                        (
+                            "point_lights",
+                            arr([obj([("id", st("wave_glow")), ("intensity", J::Num(0.0))])]),
+                        ),
+                    ]),
+                    obj([
+                        ("frame", num(8)),
+                        (
+                            "point_lights",
+                            arr([obj([("id", st("wave_glow")), ("intensity", J::Num(2.2))])]),
+                        ),
+                    ]),
+                    obj([
+                        ("frame", num(18)),
+                        (
+                            "point_lights",
+                            arr([obj([("id", st("wave_glow")), ("intensity", J::Num(0.0))])]),
+                        ),
+                    ]),
+                ]),
             ),
             (
                 "vfx_trails",
@@ -1423,10 +1518,64 @@ fn workflow_template(name: &str, minimal: bool) -> R<Option<J>> {
             (
                 "point_lights",
                 arr([obj([
+                    ("id", st("blast_flash")),
                     ("pos", nums([0.0, 1.0, 0.5])),
                     ("color", nums([1.0, 0.65, 0.25])),
-                    ("intensity", J::Num(3.8)),
+                    ("intensity", J::Num(0.0)),
                     ("range", J::Num(6.5)),
+                ])]),
+            ),
+            (
+                "light_keys",
+                arr([
+                    obj([
+                        ("frame", num(2)),
+                        (
+                            "point_lights",
+                            arr([obj([("id", st("blast_flash")), ("intensity", J::Num(0.0))])]),
+                        ),
+                    ]),
+                    obj([
+                        ("frame", num(3)),
+                        (
+                            "point_lights",
+                            arr([obj([("id", st("blast_flash")), ("intensity", J::Num(4.2))])]),
+                        ),
+                    ]),
+                    obj([
+                        ("frame", num(12)),
+                        (
+                            "point_lights",
+                            arr([obj([("id", st("blast_flash")), ("intensity", J::Num(0.0))])]),
+                        ),
+                    ]),
+                ]),
+            ),
+            (
+                "vfx_fluid_2d",
+                arr([obj([
+                    ("vel_n", num(48)),
+                    ("gas_n", num(96)),
+                    ("size_m", J::Num(6.0)),
+                    ("center", nums([0.0, 0.5])),
+                    ("floor_y", J::Num(0.0)),
+                    ("rows", num(24)),
+                    ("vorticity", J::Num(1.8)),
+                    ("erode", J::Num(0.35)),
+                    ("color", nums([0.18, 0.14, 0.14])),
+                    ("opacity", J::Num(0.85)),
+                    (
+                        "vents",
+                        arr([obj([
+                            ("from", nums([0.0, 0.35, 0.5])),
+                            ("to", nums([0.0, 1.35, 0.5])),
+                            ("t0", J::Num(0.08)),
+                            ("t1", J::Num(0.32)),
+                            ("vel", nums([0.0, 2.2])),
+                            ("dose", J::Num(1.5)),
+                            ("radius", J::Num(0.55)),
+                        ])]),
+                    ),
                 ])]),
             ),
             (
@@ -1444,22 +1593,6 @@ fn workflow_template(name: &str, minimal: bool) -> R<Option<J>> {
                         ),
                         ("intensity", J::Num(3.4)),
                         ("blend", st("add")),
-                    ]),
-                    obj([
-                        ("kind", st("smoke")),
-                        ("pos", nums([0.0, 0.8, 0.5])),
-                        ("t0", J::Num(0.12)),
-                        ("count", num(24)),
-                        ("life_s", J::Num(1.4)),
-                        ("size", nums([0.22, 0.75])),
-                        ("gravity", J::Num(-0.6)),
-                        (
-                            "color",
-                            arr([nums([0.95, 0.5, 0.18]), nums([0.16, 0.15, 0.16])]),
-                        ),
-                        ("soft_depth", J::Num(0.5)),
-                        ("opacity", J::Num(0.7)),
-                        ("blend", st("alpha")),
                     ]),
                     obj([
                         ("kind", st("sparks")),
@@ -1537,11 +1670,45 @@ fn workflow_template(name: &str, minimal: bool) -> R<Option<J>> {
             (
                 "point_lights",
                 arr([obj([
+                    ("id", st("beam_flash")),
                     ("pos", nums([0.4, 1.2, 0.8])),
                     ("color", nums([0.3, 0.85, 1.0])),
-                    ("intensity", J::Num(2.8)),
+                    ("intensity", J::Num(0.0)),
                     ("range", J::Num(5.5)),
                 ])]),
+            ),
+            (
+                "light_keys",
+                arr([
+                    obj([
+                        ("frame", num(1)),
+                        (
+                            "point_lights",
+                            arr([obj([("id", st("beam_flash")), ("intensity", J::Num(0.0))])]),
+                        ),
+                    ]),
+                    obj([
+                        ("frame", num(6)),
+                        (
+                            "point_lights",
+                            arr([obj([("id", st("beam_flash")), ("intensity", J::Num(1.2))])]),
+                        ),
+                    ]),
+                    obj([
+                        ("frame", num(8)),
+                        (
+                            "point_lights",
+                            arr([obj([("id", st("beam_flash")), ("intensity", J::Num(3.2))])]),
+                        ),
+                    ]),
+                    obj([
+                        ("frame", num(22)),
+                        (
+                            "point_lights",
+                            arr([obj([("id", st("beam_flash")), ("intensity", J::Num(0.0))])]),
+                        ),
+                    ]),
+                ]),
             ),
             (
                 "vfx_particles",
@@ -1627,11 +1794,38 @@ fn workflow_template(name: &str, minimal: bool) -> R<Option<J>> {
             (
                 "point_lights",
                 arr([obj([
+                    ("id", st("aura_glow")),
                     ("pos", nums([0.0, 0.6, 0.0])),
                     ("color", nums([0.45, 0.85, 0.95])),
-                    ("intensity", J::Num(1.4)),
+                    ("intensity", J::Num(0.9)),
                     ("range", J::Num(3.5)),
                 ])]),
+            ),
+            (
+                "light_keys",
+                arr([
+                    obj([
+                        ("frame", num(0)),
+                        (
+                            "point_lights",
+                            arr([obj([("id", st("aura_glow")), ("intensity", J::Num(0.9))])]),
+                        ),
+                    ]),
+                    obj([
+                        ("frame", num(30)),
+                        (
+                            "point_lights",
+                            arr([obj([("id", st("aura_glow")), ("intensity", J::Num(1.6))])]),
+                        ),
+                    ]),
+                    obj([
+                        ("frame", num(60)),
+                        (
+                            "point_lights",
+                            arr([obj([("id", st("aura_glow")), ("intensity", J::Num(0.9))])]),
+                        ),
+                    ]),
+                ]),
             ),
             (
                 "vfx_particles",
