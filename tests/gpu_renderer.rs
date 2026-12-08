@@ -318,3 +318,88 @@ fn gpu_540x960_video_benchmark() {
         "expected significant GPU speedup over CPU (got {speedup:.2}x: cpu={cpu_s:.3}s, gpu={gpu_s:.3}s)"
     );
 }
+
+#[test]
+fn gpu_near_plane_spanning_corridor_not_clipped() {
+    let tmp = TempDir::new("gpu_near_clip");
+    let glb = tmp.path().join("corridor.glb");
+    let src_forma = r#"
+floor = box(3.2, 60.0, 0.2, at=(0.0, 20.0, -0.1)) | mat("floor_mat", color=(0.55, 0.58, 0.62), roughness=0.8)
+wall_l = box(0.2, 60.0, 3.0, at=(-1.7, 20.0, 1.5)) | mat("wall_l_mat", color=(0.75, 0.72, 0.64), roughness=0.85)
+wall_r = box(0.2, 60.0, 3.0, at=(1.7, 20.0, 1.5)) | mat("wall_r_mat", color=(0.68, 0.76, 0.70), roughness=0.85)
+ceiling = box(3.2, 60.0, 0.2, at=(0.0, 20.0, 3.1)) | mat("ceil_mat", color=(0.62, 0.64, 0.68), roughness=0.9)
+s = floor | add(wall_l) | add(wall_r) | add(ceiling)
+"#;
+    let forma_job = format!(
+        r#"{{"op":"forma","args":["eval","--strict","--out","{}","-"],"stdin":{}}}"#,
+        glb.to_string_lossy().replace('\\', "\\\\"),
+        json_quote(src_forma)
+    );
+    run_json(&forma_job);
+    let model_s = glb.to_string_lossy().replace('\\', "\\\\");
+
+    let probe_png = tmp.path().join("probe.png");
+    let probe_out = run_json(&format!(
+        r#"{{"op":"shot","model":"{model_s}","renderer":"auto","frame":0,"width":64,"height":64,"output":"{}"}}"#,
+        probe_png.to_string_lossy().replace('\\', "\\\\")
+    ));
+    if extract_str(&probe_out, "renderer") != Some("gpu") {
+        eprintln!("Skipping GPU near-plane clipping test (no hardware OpenGL GPU active)");
+        return;
+    }
+
+    let make_job = |renderer: &str, stem: &str| {
+        let out_p = tmp.path().join(format!("{stem}.png"));
+        format!(
+            r#"{{
+                "op":"shot",
+                "model":"{model_s}",
+                "renderer":"{renderer}",
+                "frame":0,
+                "width":160,
+                "height":120,
+                "floor":false,
+                "background":[0,0,0],
+                "camera":{{"pos":[0.0,1.4,-5.0],"target":[0.0,1.4,-30.0],"fov_deg":50}},
+                "point_lights":[
+                    {{"id":"corridor_l1","pos":[0.0,2.4,-14.0],"color":[1.0,0.95,0.85],"intensity":14.0,"range":35.0}}
+                ],
+                "output":"{}"
+            }}"#,
+            out_p.to_string_lossy().replace('\\', "\\\\")
+        )
+    };
+
+    run_json(&make_job("cpu", "cpu"));
+    run_json(&make_job("gpu", "gpu"));
+
+    let cpu_rgb = decode_png_rgb24(&tmp.path().join("cpu.png"));
+    let gpu_rgb = decode_png_rgb24(&tmp.path().join("gpu.png"));
+    assert_eq!(cpu_rgb.len(), gpu_rgb.len());
+
+    let gpu_nonblack = gpu_rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 10 || px[1] > 10 || px[2] > 10)
+        .count() as f64
+        / (160.0 * 120.0);
+    let mae_rgb: f64 = cpu_rgb
+        .iter()
+        .zip(&gpu_rgb)
+        .map(|(&a, &b)| (a as f64 - b as f64).abs())
+        .sum::<f64>()
+        / cpu_rgb.len() as f64;
+    eprintln!(
+        "Near-plane spanning corridor -> GPU non-black: {:.1}%, CPU vs GPU MAE: {mae_rgb:.2} / 255",
+        gpu_nonblack * 100.0
+    );
+    assert!(
+        gpu_nonblack > 0.70,
+        "corridor geometry spanning camera plane clipped on GPU (non-black ratio={gpu_nonblack:.3})"
+    );
+    assert!(
+        mae_rgb < 25.0,
+        "corridor CPU vs GPU parity diverged: MAE = {mae_rgb:.2}"
+    );
+}

@@ -5,6 +5,11 @@ All notable changes to **FormFrame** are documented in this file.
 ## [Unreleased] - 2026-12-08
 
 ### Added — Core Engine Feature Upgrades
+- **Temporal Continuity & World Interaction (`shot`, `clip-edit`)**:
+  - Added multi-GLB `beats[].model` (bone-name pose transfer) and `beats[].chain_root` (continue from the previous beat's final hips position/yaw with crossfaded root and full-body blending).
+  - Added cut-to-cut world snapshots: `state_out` (actors, lights, materials, trigger states at `end_frame`) and `initial_state` + `actors[].inherit_state` (unspecified light intensity/color, unkeyed emission, trigger state and actor root continuity).
+  - Added per-frame `material_keys` (`emissive`/`color`/`roughness`, wildcard `match`) and actor `proximity_triggers` (attack/overshoot/hold/decay envelope driving `light_id` and `material_match` actions) on both CPU and GPU renderers, with `result.events` / `events_out` enter-exit timelines.
+  - Added world-target two-bone `ik_targets` for `shot` actors (`target_pos` or `target_actor`/`target_bone`) and `clip-edit` (shared `kinematics::ik`, `ik_report` reach errors), trigger-driven `actors[].look_at` (`on_trigger`, `delay_s`, `duration_s`, `look_at_report`), and per-actor stop-motion `actors[].sample_fps`.
 - **Motion Dynamics, Long-Exposure Geometry & Hybrid Mocap (`score`, `trails`, `inspect`, `silhouette-fit`)**:
   - Added mesh-volume mass and inertia integration (with bounding-capsule fallback for open meshes), `mass_preset` (`unarmed`, `light_blade`, `heavy_weapon`, `quadruped_beast`), and per-bone `density_overrides`.
   - Added differential geometry `arc_metrics` (`kink_frames`, PCA `planarity_rms_m`, `peak_to_median_spacing`, `uniformity_index`, `robotic_linear`) and `dynamics` (non-exempt jerk spikes, CoM ground support polygon & dash lean, proximal-to-distal kinetic chain lag, and advisory `style_hint`).

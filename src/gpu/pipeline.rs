@@ -190,6 +190,8 @@ pub(crate) struct GpuMeshFrame {
     pub sort_depth: f32,
     pub node_offset: usize,
     pub mat_mod: GpuFrameMatMod,
+    /// Per-frame material state (`material_keys` / `proximity_triggers`) replacing the static paint.
+    pub paint_override: Option<GpuPaintDesc>,
 }
 
 pub(crate) struct GpuGhostFrame {
@@ -1364,6 +1366,12 @@ impl WorkerState {
         );
         let film = &shot.setup.film;
 
+        // 0. Per-frame material keys / trigger-driven emission
+        for mf in &input.meshes {
+            if let Some(p) = mf.paint_override {
+                shot.meshes[mf.static_id].paint = Some(p);
+            }
+        }
         // Track which input mesh index occupies each static mesh's stream VBOs (supports shared instances)
         let mut uploaded_pos = vec![usize::MAX; shot.meshes.len()];
         let mut uploaded_blend = vec![usize::MAX; shot.meshes.len()];
@@ -1705,11 +1713,13 @@ impl WorkerState {
                             continue;
                         }
                         let um = &shot.meshes[mf.static_id];
-                        if um
-                            .paint
-                            .as_ref()
-                            .is_some_and(|p| p.emission.iter().any(|&e| e > 0.0))
-                        {
+                        if um.paint.as_ref().is_some_and(|p| {
+                            p.finish
+                                .and_then(|f| f.emission)
+                                .unwrap_or(p.emission)
+                                .iter()
+                                .any(|&e| e > 0.0)
+                        }) {
                             continue;
                         }
                         upload_pos(gl, &mut uploaded_pos, mf_idx, mf);

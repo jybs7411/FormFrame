@@ -3127,6 +3127,24 @@ pub(crate) fn render_diagnostic_buffers(
         curvature: frame.diag_curv,
     })
 }
+
+fn views_of<'a>(
+    actors: &'a [Actor],
+    specs: &[&'a J],
+    labels: &[String],
+) -> Vec<crate::shot_world::ActorView<'a>> {
+    actors
+        .iter()
+        .zip(specs)
+        .zip(labels)
+        .map(|((a, spec), label)| crate::shot_world::ActorView {
+            model: &a.model,
+            timeline: &a.timeline,
+            spec,
+            label: label.clone(),
+        })
+        .collect()
+}
 pub fn batch_path(j: &J, folder: &Path, id: &str) -> PathBuf {
     if j["frame"] != J::Null {
         folder.join("sheets").join(format!("{id}.png"))
@@ -3164,7 +3182,7 @@ pub fn products(out: &Path, j: &J, result: &J) -> R<Vec<PathBuf>> {
             paths.push(path(out, n.s()?, i)?)
         }
     }
-    for field in ["camera_track", "light_track"] {
+    for field in ["camera_track", "light_track", "state_out", "events_out"] {
         if let Ok(p) = result[field].s() {
             paths.push(PathBuf::from(p));
         }
@@ -3250,6 +3268,11 @@ pub fn dimensions(j: &J) -> R<(usize, usize)> {
 pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let j = crate::film::apply_look_preset(j)?;
     let j = j.as_ref();
+    let inherited = crate::shot_world::inherit_job(j)?;
+    let (j, state_in) = match &inherited {
+        Some((job, state)) => (job, Some(state)),
+        None => (j, None),
+    };
     let (w, h) = dimensions(j)?;
     let names: Vec<String> = if j["passes"] == J::Null {
         vec!["rgb".into()]
@@ -3326,10 +3349,16 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         } else {
             film.working_bytes(w, h, &render_names)
         };
-    for a in std::iter::once(j)
+    let specs: Vec<&J> = std::iter::once(j)
         .filter(|j| j["model"] != J::Null || j["mesh_sequence"] != J::Null)
         .chain(j["actors"].list()?)
-    {
+        .collect();
+    let labels: Vec<String> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| a["label"].s().map_or_else(|_| i.to_string(), str::to_owned))
+        .collect();
+    for (ai, a) in specs.iter().copied().enumerate() {
         let sequence = if a["mesh_sequence"] != J::Null {
             let ms = &a["mesh_sequence"];
             let paths = expand_mesh_sequence(ms)?;
@@ -3402,7 +3431,13 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         } else {
             sequence.as_ref().unwrap().frames[0].0.clone()
         };
-        let timeline = crate::shot_beats::Timeline::new(a, &model)?;
+        let mut timeline =
+            crate::shot_beats::Timeline::with_loader(a, &model, &mut |p: &Path| load(p))?;
+        if a["inherit_state"] == J::Bool(true) {
+            let state = state_in.ok_or("actors[].inherit_state requires initial_state")?;
+            let (root, yaw, ground) = crate::shot_world::inherit_actor(state, &labels[ai], ai)?;
+            timeline.inherit(&model, root, yaw, ground);
+        }
         let physics = crate::physics::Physics::new(a, &model)?;
         let mat_keys = crate::material::MaterialKeys::parse(a, &model)?;
         let paint = if has_explicit_model
@@ -3534,6 +3569,54 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     if end < start || end - start > 36000 {
         return fail("invalid shot frame range");
     }
+    // World continuity: IK goals, proximity triggers and trigger-driven gaze (pre-render, CPU/GPU shared).
+    let fx_models: Vec<&Model> = actors.iter().map(|a| a.model.as_ref()).collect();
+    let mut world_fx = crate::shot_world::WorldFx::parse(j, labels.clone(), &fx_models)?;
+    drop(fx_models);
+    let sim_times: Vec<f64> = (0..=end + 1).map(|f| clock.at(f as f64 / fps)).collect();
+    if specs.iter().any(|a| a["ik_targets"] != J::Null) {
+        let goals = crate::shot_world::ik_goals(&views_of(&actors, &specs, &labels), &sim_times)?;
+        for (a, g) in actors.iter_mut().zip(goals) {
+            a.timeline.post.fps = fps;
+            a.timeline.post.iks = g;
+        }
+    }
+    if !world_fx.triggers.is_empty() {
+        let seeds = state_in.map_or(J::Null, |s| s["triggers"].clone());
+        let actors_ref = &actors;
+        let clock_ref = &clock;
+        world_fx.run(end, fps, &seeds, |trig, f| {
+            let a = &actors_ref[trig.actor];
+            let (world, place) = a.timeline.at(&a.model, clock_ref.at(f as f64 / fps));
+            let bone = trig
+                .bone
+                .as_deref()
+                .map(|b| a.model.id(b))
+                .transpose()?
+                .or(a.timeline.root());
+            Ok(place.pt(bone.map_or(trig.offset, |b| world[b].pt(trig.offset))))
+        })?;
+    }
+    if specs.iter().any(|a| a["look_at"] != J::Null) {
+        let looks = crate::shot_world::look_goals(
+            &views_of(&actors, &specs, &labels),
+            &sim_times,
+            &world_fx,
+            |ti| match world_fx.fire(ti) {
+                None => None,
+                Some(None) => Some(f64::NEG_INFINITY),
+                Some(Some(f)) => Some(clock.at(f as f64 / fps)),
+            },
+        )?;
+        for (a, l) in actors.iter_mut().zip(looks) {
+            if l.is_some() {
+                a.timeline.post.fps = fps;
+                a.timeline.post.look = l;
+            }
+        }
+    }
+    let motion_reports =
+        crate::shot_world::reports(&views_of(&actors, &specs, &labels), start, end, fps, &clock);
     let out = Path::new(j["output"].s().unwrap_or(""));
     let seq = !zero && single.is_none() && j["format"].s().ok() == Some("png_seq");
     let video = !zero && single.is_none() && !seq;
@@ -3854,7 +3937,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     let local = LocalLights::parse(j)?;
     let resolved_lights = |f: usize| {
         let mut poses = std::collections::BTreeMap::new();
-        local.resolve(f, |index, bone| {
+        let mut lights = local.resolve(f, |index, bone| {
             let actor = actors.get(index).ok_or("light attach_actor out of range")?;
             let (world, place) = poses
                 .entry(index)
@@ -3865,8 +3948,40 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             } else {
                 Ok(*place)
             }
-        })
+        })?;
+        world_fx.apply_lights(f, &mut lights);
+        R::Ok(lights)
     };
+    let mut world_outputs = vec![];
+    let mut world_result = obj([]);
+    if !world_fx.triggers.is_empty() {
+        world_result["events"] = world_fx.events_json();
+    }
+    if let Ok(p) = j["events_out"].s() {
+        let mut file = Output::new(Path::new(p))?;
+        let doc = obj([("fps", J::Num(fps)), ("events", world_fx.events_json())]);
+        file.file.write_all(doc.dump().as_bytes())?;
+        file.file.flush()?;
+        world_result["events_out"] = st(&file.path.to_string_lossy());
+        world_outputs.push(file.into_sealed());
+    }
+    if let Ok(p) = j["state_out"].s() {
+        let paints: Vec<Option<&Materials>> = actors.iter().map(|a| a.paint.as_ref()).collect();
+        let snap = crate::shot_world::snapshot(
+            &views_of(&actors, &specs, &labels),
+            &world_fx,
+            &paints,
+            &resolved_lights(end)?,
+            end,
+            fps,
+            clock.at(end as f64 / fps),
+        );
+        let mut file = Output::new(Path::new(p))?;
+        file.file.write_all(snap.dump().as_bytes())?;
+        file.file.flush()?;
+        world_result["state_out"] = st(&file.path.to_string_lossy());
+        world_outputs.push(file.into_sealed());
+    }
     let mut views = Vec::with_capacity(end - start + 1);
     let mut qa_samples = Vec::with_capacity(end - start + 1);
     let mut prev_dir: Option<V> = None;
@@ -4033,6 +4148,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         file.file.flush()?;
         staged_tracks.push(file.into_sealed());
     }
+    staged_tracks.extend(world_outputs);
     if j["camera_out"] != J::Null {
         track_result["camera_summary"] = obj([
             ("start_pos", nums(track_vec(views[0].eye, unity).a())),
@@ -4078,6 +4194,8 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 radius,
                 lo[1],
             );
+            let dynamic_meshes: Vec<Vec<bool>> =
+                (0..actors.len()).map(|ai| world_fx.dynamic(ai)).collect();
             let mut session = crate::gpu::GpuSession::start(setup)?;
             let frame_workspace = 1usize;
             let completed = std::sync::Mutex::new(0usize);
@@ -4216,6 +4334,8 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                         has_ramp,
                         &static_map,
                         need_pose2d,
+                        &world_fx,
+                        &dynamic_meshes,
                     )
                 },
                 |_index, (gpu_in, pose2d)| {
@@ -4247,7 +4367,12 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 } else {
                     f as f64
                 };
-                for a in &actors {
+                let frame_paints: Vec<Option<Materials>> = actors
+                    .iter()
+                    .enumerate()
+                    .map(|(ai, a)| world_fx.paint(ai, f, a.paint.as_ref()))
+                    .collect();
+                for (ai, a) in actors.iter().enumerate() {
                     let (mut world, place) = a.timeline.at(&a.model, clock.at(time));
                     let state = a.snapshots.get(i);
                     if let Some(state) = state {
@@ -4320,7 +4445,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                                     .collect::<Vec<_>>();
                                 geometry.push(Geometry {
                                     mesh,
-                                    paint: a.paint.as_ref(),
+                                    paint: frame_paints[ai].as_ref().or(a.paint.as_ref()),
                                     mat_mod,
                                     tint: None,
                                     positions: positions.into(),
@@ -4730,6 +4855,12 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     for (k, v) in track_result.obj()? {
         result[k.as_str()] = v.clone();
     }
+    for (k, v) in world_result.obj()? {
+        result[k.as_str()] = v.clone();
+    }
+    for (k, v) in motion_reports.obj()? {
+        result[k.as_str()] = v.clone();
+    }
     Ok(result)
 }
 struct ShotStaticMap {
@@ -5075,6 +5206,8 @@ fn prepare_gpu_frame(
     has_ramp: bool,
     static_map: &ShotStaticMap,
     need_pose2d: bool,
+    world_fx: &crate::shot_world::WorldFx,
+    dynamic_meshes: &[Vec<bool>],
 ) -> R<(crate::gpu::GpuFrameInput, Option<Image>)> {
     let time = f as f64 / fps;
     let rig = view
@@ -5186,11 +5319,13 @@ fn prepare_gpu_frame(
             sort_depth,
             node_offset,
             mat_mod: mat_mod.into(),
+            paint_override: None,
         });
     };
     let mut node_offset = 0usize;
     for (actor_idx, a) in actors.iter().enumerate() {
         let (mut world, place) = a.timeline.at(&a.model, clock.at(time));
+        let frame_paint = world_fx.paint(actor_idx, f, a.paint.as_ref());
         let state = a.snapshots.get(i);
         if let Some(state) = state {
             a.physics.pose(state, &mut world, place);
@@ -5244,18 +5379,28 @@ fn prepare_gpu_frame(
                     .into_iter()
                     .map(|n| place.normal(n).unit())
                     .collect();
+                let effective_paint = frame_paint.as_ref().or(a.paint.as_ref());
                 push_gpu_mesh(
                     &mut meshes,
                     static_map.actors[actor_idx][mid],
                     mid,
                     mesh,
-                    a.paint.as_ref(),
+                    effective_paint,
                     &positions,
                     &normals,
                     place.winding() * mesh.winding(&world),
                     node_offset,
                     mat_mod,
                 );
+                if dynamic_meshes
+                    .get(actor_idx)
+                    .and_then(|d| d.get(mid))
+                    .copied()
+                    .unwrap_or(false)
+                    && let Some(last) = meshes.last_mut()
+                {
+                    last.paint_override = effective_paint.map(|p| p.paint_desc(mid));
+                }
             }
         }
         if let Some(ref mut im) = pose2d_img {

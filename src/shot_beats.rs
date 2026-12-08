@@ -4,22 +4,208 @@ use crate::{
     math::*,
     model::{Clip, Model, World},
 };
+use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+/// Name-matched pose transfer from an external GLB skeleton onto the actor skeleton.
+struct Ext {
+    model: Arc<Model>,
+    map: Vec<Option<usize>>,
+    same: bool,
+    main_rest_wq: Vec<Q>,
+    ext_rest_wq: Vec<Q>,
+    root: Option<(usize, usize)>,
+    scale: f64,
+}
+impl Ext {
+    fn new(main: &Model, ext: Arc<Model>) -> R<Self> {
+        let same = ext.names == main.names && ext.parent == main.parent;
+        let mut index: BTreeMap<&str, Option<usize>> = BTreeMap::new();
+        for (i, n) in ext.names.iter().enumerate() {
+            index
+                .entry(n.as_str())
+                .and_modify(|v| *v = None)
+                .or_insert(Some(i));
+        }
+        let map: Vec<Option<usize>> = main
+            .names
+            .iter()
+            .map(|n| index.get(n.as_str()).copied().flatten())
+            .collect();
+        if !same && map.iter().all(Option::is_none) {
+            return fail("beat model shares no bone names with the actor model");
+        }
+        let main_rest = main.world(&main.rest);
+        let ext_rest = ext.world(&ext.rest);
+        let main_root = root_bone(main);
+        let root = main_root.and_then(|r| map[r].map(|k| (r, k)));
+        let scale = root
+            .map(|(r, k)| {
+                let (a, b) = (main_rest[r].1.1, ext_rest[k].1.1);
+                if a.abs() > 1e-6 && b.abs() > 1e-6 {
+                    a / b
+                } else {
+                    1.
+                }
+            })
+            .unwrap_or(1.);
+        Ok(Self {
+            main_rest_wq: main_rest.iter().map(|w| w.decomp().q).collect(),
+            ext_rest_wq: ext_rest.iter().map(|w| w.decomp().q).collect(),
+            model: ext,
+            map,
+            same,
+            root,
+            scale,
+        })
+    }
+    fn retarget(&self, main: &Model, src: &[Tr]) -> Vec<Tr> {
+        if self.same {
+            return src.to_vec();
+        }
+        let ext_w = self.model.world(src);
+        let mut out = main.rest.clone();
+        let mut wq = vec![Q::default(); main.rest.len()];
+        for &i in &main.order {
+            let parent_q = main.parent[i].map_or(Q::default(), |p| wq[p]);
+            let target = if let Some(k) = self.map[i] {
+                let delta = ext_w[k].decomp().q * self.ext_rest_wq[k].inv();
+                (delta * self.main_rest_wq[i]).unit()
+            } else {
+                (parent_q * main.rest[i].q).unit()
+            };
+            out[i].q = (parent_q.inv() * target).unit();
+            wq[i] = target;
+        }
+        if let Some((r, k)) = self.root {
+            out[r].t = main.rest[r].t + (src[k].t - self.model.rest[k].t) * self.scale;
+        }
+        out
+    }
+}
+
+struct Source {
+    name: String,
+    clip: Clip,
+    ext: Option<Arc<Ext>>,
+}
+
 struct Beat {
     start: f64,
     end: f64,
-    clip: usize,
+    src: usize,
     speed: f64,
     repeat: bool,
     from: [f64; 4],
     to: [f64; 4],
     ease: J,
     fade: f64,
+    chain: bool,
+    origin: Tr,
 }
+
+/// World-space target sampled per timeline frame (sim time × fps).
+pub enum Track {
+    Static(V),
+    Samples(Vec<(f64, V)>),
+}
+impl Track {
+    pub fn at(&self, t: f64) -> V {
+        match self {
+            Track::Static(v) => *v,
+            Track::Samples(s) => {
+                let i = s.partition_point(|(st, _)| *st <= t);
+                if i == 0 {
+                    return s[0].1;
+                }
+                if i >= s.len() {
+                    return s[s.len() - 1].1;
+                }
+                let (a, b) = (s[i - 1], s[i]);
+                let u = if b.0 > a.0 {
+                    (t - a.0) / (b.0 - a.0)
+                } else {
+                    0.
+                };
+                a.1.lerp(b.1, u.clamp(0., 1.))
+            }
+        }
+    }
+}
+
+pub struct IkGoal {
+    pub ids: [usize; 3],
+    pub target: Track,
+    pub pole: Option<V>,
+    pub weight: f64,
+    pub from: f64,
+    pub to: f64,
+    pub ease_in: f64,
+    pub ease_out: f64,
+}
+impl IkGoal {
+    pub fn envelope(&self, frame: f64) -> f64 {
+        if frame < self.from - 1e-9 || frame > self.to + 1e-9 {
+            return 0.;
+        }
+        let ramp = |d: f64, k: f64| {
+            if k <= 0. {
+                1.
+            } else {
+                crate::timeline::smoothstep(d / k)
+            }
+        };
+        self.weight
+            * ramp(frame - self.from, self.ease_in).min(ramp(self.to - frame, self.ease_out))
+    }
+}
+
+pub struct LookGoal {
+    pub head: usize,
+    pub neck: Option<usize>,
+    pub chest: Option<usize>,
+    pub base: Option<usize>,
+    pub local_fwd: V,
+    pub local_up: V,
+    pub target: Track,
+    pub weight: f64,
+    pub max_deg: f64,
+    /// Timeline seconds at which the gaze starts turning; `None` means always on.
+    pub fire: Option<f64>,
+    pub delay: f64,
+    pub duration: f64,
+}
+impl LookGoal {
+    pub fn envelope(&self, t: f64) -> f64 {
+        let Some(fire) = self.fire else {
+            return self.weight;
+        };
+        let start = fire + self.delay;
+        if t < start {
+            return 0.;
+        }
+        if self.duration <= 0. {
+            return self.weight;
+        }
+        self.weight * crate::timeline::smoothstep((t - start) / self.duration)
+    }
+}
+
+#[derive(Default)]
+pub struct Post {
+    pub fps: f64,
+    pub iks: Vec<IkGoal>,
+    pub look: Option<LookGoal>,
+}
+
 pub struct Timeline {
     base: M,
-    clips: Vec<Clip>,
+    sources: Vec<Source>,
     beats: Vec<Beat>,
     travel: [[f64; 3]; 2],
+    quant: Option<f64>,
+    root: Option<usize>,
+    rest_wq: Vec<Q>,
+    pub post: Post,
 }
 fn interpolate(a: Tr, b: Tr, t: f64) -> Tr {
     Tr {
@@ -28,12 +214,44 @@ fn interpolate(a: Tr, b: Tr, t: f64) -> Tr {
         s: a.s.lerp(b.s, t),
     }
 }
+fn compose(a: Tr, b: Tr) -> Tr {
+    Tr {
+        t: a.t + a.q.rot(b.t),
+        q: (a.q * b.q).unit(),
+        s: b.s,
+    }
+}
+pub fn yaw_q(deg: f64) -> Q {
+    let half = deg.to_radians() * 0.5;
+    Q(V::Y * half.sin(), half.cos())
+}
+/// Heading (degrees about +Y) of a rotation applied to +Z.
+pub fn heading(q: Q) -> f64 {
+    let f = q.rot(V(0., 0., 1.));
+    f.0.atan2(f.2).to_degrees()
+}
+/// Root/hips bone used for chaining and state snapshots.
+pub fn root_bone(m: &Model) -> Option<usize> {
+    let roles = crate::pose_synth::RigRoles::resolve(m);
+    roles.pelvis.or(roles.root).filter(|&i| i < m.names.len())
+}
+fn default_loader(p: &Path) -> R<Arc<Model>> {
+    Ok(Arc::new(Model::load(p)?))
+}
 impl Timeline {
     pub fn new(j: &J, m: &Model) -> R<Self> {
+        Self::with_loader(j, m, &mut default_loader)
+    }
+    pub fn with_loader(j: &J, m: &Model, load: &mut dyn FnMut(&Path) -> R<Arc<Model>>) -> R<Self> {
         let base = crate::assemble::transform(j)?.mat();
         let initial = j["clip"].s().unwrap_or("@rest");
-        let mut names = vec![initial];
-        let mut clips = vec![m.clip(initial)?];
+        let mut keys: Vec<(String, String)> = vec![(String::new(), initial.to_owned())];
+        let mut sources = vec![Source {
+            name: initial.to_owned(),
+            clip: m.clip(initial)?,
+            ext: None,
+        }];
+        let mut exts: BTreeMap<String, Arc<Ext>> = BTreeMap::new();
         let mut beats: Vec<Beat> = vec![];
         let mut last = [0.; 4];
         for b in j["beats"].list()? {
@@ -49,10 +267,20 @@ impl Timeline {
                 }
                 fade = fade.max(prev.end - start);
             }
-            let from = if b["from"] == J::Null {
-                last
+            let chain = if b["chain_root"] == J::Null {
+                false
             } else {
+                b["chain_root"].flag()?
+            };
+            if chain && beats.is_empty() {
+                return fail("chain_root needs a previous beat to continue from");
+            }
+            let from = if b["from"] != J::Null {
                 b["from"].numbers()?
+            } else if chain {
+                [0.; 4]
+            } else {
+                last
             };
             last = if b["to"] == J::Null {
                 from
@@ -65,18 +293,37 @@ impl Timeline {
                 return fail("beat movement or playback time exceeds numeric range");
             }
             let name = b["clip"].s()?;
-            let clip = if let Some(i) = names.iter().position(|s| *s == name) {
+            let model_key = b["model"].s().unwrap_or("").to_owned();
+            let key = (model_key.clone(), name.to_owned());
+            let src = if let Some(i) = keys.iter().position(|k| *k == key) {
                 i
             } else {
-                clips.push(m.clip(name)?);
-                names.push(name);
-                clips.len() - 1
+                let (clip, ext) = if model_key.is_empty() {
+                    (m.clip(name)?, None)
+                } else {
+                    let ext = if let Some(e) = exts.get(&model_key) {
+                        e.clone()
+                    } else {
+                        let other = load(Path::new(&model_key))?;
+                        let e = Arc::new(Ext::new(m, other)?);
+                        exts.insert(model_key.clone(), e.clone());
+                        e
+                    };
+                    (ext.model.clip(name)?, Some(ext))
+                };
+                sources.push(Source {
+                    name: name.to_owned(),
+                    clip,
+                    ext,
+                });
+                keys.push(key);
+                sources.len() - 1
             };
             crate::timeline::ease(&b["ease"], 0.5)?;
             beats.push(Beat {
                 start,
                 end,
-                clip,
+                src,
                 speed,
                 repeat: if b["loop"] == J::Null {
                     false
@@ -87,23 +334,95 @@ impl Timeline {
                 to: last,
                 ease: b["ease"].clone(),
                 fade,
+                chain,
+                origin: Tr::default(),
             });
         }
+        let quant = if j["sample_fps"] == J::Null {
+            None
+        } else {
+            let s = j["sample_fps"].f()?;
+            if !s.is_finite() || s <= 0. || s > 1000. {
+                return fail("sample_fps must be in (0, 1000]");
+            }
+            Some(s)
+        };
+        let root = root_bone(m);
+        let rest = m.world(&m.rest);
+        let mut tl = Self {
+            base,
+            sources,
+            beats,
+            travel: [[0.; 3]; 2],
+            quant,
+            root,
+            rest_wq: rest.iter().map(|w| w.decomp().q).collect(),
+            post: Post::default(),
+        };
+        tl.resolve_chains(m);
         let mut travel = [[0.0_f64; 3]; 2];
-        for b in &beats {
+        for b in &tl.beats {
             for p in [b.from, b.to] {
-                for i in 0..3 {
-                    travel[0][i] = travel[0][i].min(p[i]);
-                    travel[1][i] = travel[1][i].max(p[i]);
+                let p = b.origin.t + b.origin.q.rot(V(p[0], p[1], p[2]));
+                for (i, x) in p.a().into_iter().enumerate() {
+                    travel[0][i] = travel[0][i].min(x);
+                    travel[1][i] = travel[1][i].max(x);
                 }
             }
         }
-        Ok(Self {
-            base,
-            clips,
-            beats,
-            travel,
-        })
+        tl.travel = travel;
+        Ok(tl)
+    }
+    fn resolve_chains(&mut self, m: &Model) {
+        for k in 0..self.beats.len() {
+            if !self.beats[k].chain {
+                continue;
+            }
+            let t = self.beats[k].start;
+            // Previous beat (sample index k) evaluated at the start of the chained beat.
+            let (src, time, place) = self.sample(k, t);
+            let Some(root) = self.root else {
+                // No hips/pelvis: continue from the previous beat's placement instead.
+                self.beats[k].origin = place;
+                continue;
+            };
+            let prev = m.world(&self.source_pose(m, src, time));
+            let prev_pos = place.mat().pt(prev[root].1);
+            let prev_heading = heading(place.q * prev[root].decomp().q * self.rest_wq[root].inv());
+            let next_src = self.beats[k].src;
+            let next = m.world(&self.source_pose(m, next_src, 0.));
+            let next_heading = heading(next[root].decomp().q * self.rest_wq[root].inv());
+            let q = yaw_q(prev_heading - next_heading);
+            let p = q.rot(next[root].1);
+            self.beats[k].origin = Tr {
+                t: V(prev_pos.0 - p.0, place.t.1, prev_pos.2 - p.2),
+                q,
+                ..Tr::default()
+            };
+        }
+    }
+    /// Re-anchor the actor so that its root at timeline start continues an inherited world root.
+    pub fn inherit(&mut self, m: &Model, root_pos: V, yaw_deg: f64, ground_y: f64) {
+        let scale = self.base.decomp().s;
+        self.base = Tr::default().mat();
+        let (pose, _, place) = self.local_pose(m, 0.);
+        let w = m.world(&pose);
+        let (p, h) = if let Some(r) = self.root {
+            (
+                place.pt(w[r].1),
+                heading(place.decomp().q * w[r].decomp().q * self.rest_wq[r].inv()),
+            )
+        } else {
+            (place.1, heading(place.decomp().q))
+        };
+        let q = yaw_q(yaw_deg - h);
+        let rp = q.rot(V(p.0 * scale.0, p.1 * scale.1, p.2 * scale.2));
+        self.base = Tr {
+            t: V(root_pos.0 - rp.0, ground_y, root_pos.2 - rp.2),
+            q,
+            s: scale,
+        }
+        .mat();
     }
     pub fn bounds(&self, p: V, lo: &mut [f64; 3], hi: &mut [f64; 3]) {
         let mut include = |p: V| {
@@ -128,7 +447,43 @@ impl Timeline {
         }
     }
     pub fn duration(&self) -> f64 {
-        self.beats.last().map_or(self.clips[0].duration, |b| b.end)
+        self.beats
+            .last()
+            .map_or(self.sources[0].clip.duration, |b| b.end)
+    }
+    pub fn quantize(&self, t: f64) -> f64 {
+        match self.quant {
+            Some(s) => ((t * s + 1e-9).floor() / s).max(0.),
+            None => t,
+        }
+    }
+    pub fn root(&self) -> Option<usize> {
+        self.root
+    }
+    pub fn rest_q(&self, bone: usize) -> Q {
+        self.rest_wq[bone]
+    }
+    /// Clip name and local clip time active at timeline time `t`.
+    pub fn active_clip(&self, t: f64) -> (String, f64) {
+        let t = self.quantize(t);
+        let i = self.beats.partition_point(|b| b.start <= t);
+        let (src, time, _) = self.sample(i, t);
+        (self.sources[src].name.clone(), time)
+    }
+    fn source_pose(&self, m: &Model, src: usize, time: f64) -> Vec<Tr> {
+        let s = &self.sources[src];
+        match &s.ext {
+            None => s.clip.pose(m, time),
+            Some(e) => e.retarget(m, &s.clip.pose(&e.model, time)),
+        }
+    }
+    fn source_weights(&self, src: usize, node: usize, time: f64, defaults: &[f64]) -> Vec<f64> {
+        let s = &self.sources[src];
+        if s.ext.is_some() {
+            defaults.to_vec()
+        } else {
+            s.clip.weights(node, time, defaults)
+        }
     }
     fn sample(&self, i: usize, t: f64) -> (usize, f64, Tr) {
         if i == 0 {
@@ -136,7 +491,7 @@ impl Timeline {
         }
         let b = &self.beats[i - 1];
         let u = (t - b.start).clamp(0., b.end - b.start);
-        let d = self.clips[b.clip].duration;
+        let d = self.sources[b.src].clip.duration;
         let progress =
             crate::timeline::ease(&b.ease, u / (b.end - b.start)).expect("validated beat ease");
         let time = if b.repeat && d > 0. {
@@ -146,19 +501,32 @@ impl Timeline {
         };
         let angle = yaw(b.from[3], b.to[3], progress).to_radians() * 0.5;
         let pos = |v: [f64; 4]| V(v[0], v[1], v[2]);
+        let rel = Tr {
+            t: pos(b.from).lerp(pos(b.to), progress),
+            q: Q(V::Y * angle.sin(), angle.cos()),
+            ..Tr::default()
+        };
         (
-            b.clip,
+            b.src,
             time,
-            Tr {
-                t: pos(b.from).lerp(pos(b.to), progress),
-                q: Q(V::Y * angle.sin(), angle.cos()),
-                ..Tr::default()
-            },
+            if b.chain { compose(b.origin, rel) } else { rel },
         )
     }
-    pub fn at(&self, m: &Model, t: f64) -> (World, M) {
+    /// Local pose, morph weights and full placement (base × beat place) before post-processing.
+    fn local_pose(&self, m: &Model, t: f64) -> (Vec<Tr>, BTreeMap<usize, Vec<f64>>, M) {
+        let morph_of = |src: usize, time: f64| {
+            let mut morph = BTreeMap::new();
+            for mesh in &m.meshes {
+                if !mesh.targets.is_empty() {
+                    morph.entry(mesh.node).or_insert_with(|| {
+                        self.source_weights(src, mesh.node, time, &mesh.defaults)
+                    });
+                }
+            }
+            morph
+        };
         if self.beats.is_empty() {
-            return (self.clips[0].world(m, t), self.base);
+            return (self.source_pose(m, 0, t), morph_of(0, t), self.base);
         }
         let i = self.beats.partition_point(|b| b.start <= t);
         let mut first = i;
@@ -170,36 +538,79 @@ impl Timeline {
             first -= 1;
         }
         let (id, time, mut place) = self.sample(first, t);
-        let clip = &self.clips[id];
+        let mut pose = self.source_pose(m, id, time);
+        let mut morph = morph_of(id, time);
         if first == i {
-            return (clip.world(m, time), self.base.mul(place.mat()));
+            return (pose, morph, self.base.mul(place.mat()));
         }
         // Compose active fades in time order, in local bone space before forward kinematics.
-        let mut pose = clip.pose(m, time);
-        let mut morph = clip.world_pose(m, time, &pose).morph;
         for index in first + 1..=i {
             let b = &self.beats[index - 1];
             let mix = crate::timeline::smoothstep((t - b.start) / b.fade);
             let (id, time, next) = self.sample(index, t);
-            let clip = &self.clips[id];
-            for (old, new) in pose.iter_mut().zip(clip.pose(m, time)) {
+            for (old, new) in pose.iter_mut().zip(self.source_pose(m, id, time)) {
                 *old = interpolate(*old, new, mix);
             }
             place = interpolate(place, next, mix);
             for (node, weights) in &mut morph {
                 if let Some(mesh) = m.meshes.iter().find(|v| v.node == *node) {
-                    for (a, b) in weights
-                        .iter_mut()
-                        .zip(clip.weights(*node, time, &mesh.defaults))
+                    for (a, b) in
+                        weights
+                            .iter_mut()
+                            .zip(self.source_weights(id, *node, time, &mesh.defaults))
                     {
                         *a += (b - *a) * mix;
                     }
                 }
             }
         }
+        (pose, morph, self.base.mul(place.mat()))
+    }
+    /// Pose without IK / gaze post-processing (still honours `sample_fps`).
+    pub fn at_raw(&self, m: &Model, t: f64) -> (World, M) {
+        let t = self.quantize(t);
+        let (pose, morph, place) = self.local_pose(m, t);
         let mut world = m.world(&pose);
         world.morph = morph;
-        (world, self.base.mul(place.mat()))
+        (world, place)
+    }
+    pub fn at(&self, m: &Model, t: f64) -> (World, M) {
+        let t = self.quantize(t);
+        let (mut pose, morph, place) = self.local_pose(m, t);
+        if !self.post.iks.is_empty() || self.post.look.is_some() {
+            self.apply_post(m, t, &mut pose, place);
+        }
+        let mut world = m.world(&pose);
+        world.morph = morph;
+        (world, place)
+    }
+    fn apply_post(&self, m: &Model, t: f64, pose: &mut [Tr], place: M) {
+        let to_local = |p: V| place.inv_dir(p - place.1);
+        let frame = t * self.post.fps;
+        for g in &self.post.iks {
+            let w = g.envelope(frame);
+            if w <= 0. {
+                continue;
+            }
+            let goal = to_local(g.target.at(t));
+            let pole = g.pole.map_or(V(0., 0., 1.), |p| place.inv_dir(p));
+            if w >= 1. - 1e-9 {
+                crate::kinematics::ik(m, pose, g.ids, goal, pole, g.pole.is_some());
+            } else {
+                let mut solved = pose.to_vec();
+                crate::kinematics::ik(m, &mut solved, g.ids, goal, pole, g.pole.is_some());
+                for &i in &g.ids {
+                    pose[i].q = pose[i].q.slerp(solved[i].q, w).unit();
+                }
+            }
+        }
+        if let Some(look) = &self.post.look {
+            let w = look.envelope(t);
+            if w > 0. {
+                let target = to_local(look.target.at(t));
+                crate::micro_motion::look_toward(m, pose, look, target, w);
+            }
+        }
     }
 }
 
@@ -213,5 +624,11 @@ mod tests {
     fn shortest_turn() {
         assert_eq!(yaw(170., -170., 0.5), 180.);
         assert_eq!(yaw(-170., 170., 0.5), -180.);
+    }
+    #[test]
+    fn heading_and_yaw_round_trip() {
+        for d in [-170., -45., 0., 30., 135.] {
+            assert!((heading(yaw_q(d)) - d).abs() < 1e-9);
+        }
     }
 }

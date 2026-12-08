@@ -159,6 +159,9 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
         "timing",
         "root_dir",
         "audio",
+        "initial_state",
+        "state_out",
+        "events_out",
     ] {
         if let Ok(s) = j[k].s() {
             j[k] = absolute(s)?
@@ -207,6 +210,26 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
         && let Some(J::Obj(ta)) = la.get_mut("target_actor")
     {
         ta.insert("model".into(), absolute(&s)?);
+    }
+    if let Some(J::Arr(beats)) = fields.get_mut("beats") {
+        for b in beats {
+            if let Ok(s) = b["model"].s() {
+                b["model"] = absolute(s)?;
+            }
+        }
+    }
+    if let Some(J::Arr(actors)) = fields.get_mut("actors") {
+        for a in actors {
+            if let J::Obj(actor) = a
+                && let Some(J::Arr(beats)) = actor.get_mut("beats")
+            {
+                for b in beats {
+                    if let Ok(s) = b["model"].s() {
+                        b["model"] = absolute(s)?;
+                    }
+                }
+            }
+        }
     }
     for key in ["vfx_trails", "vfx_particles", "material_overrides"] {
         if let Some(J::Arr(configs)) = fields.get_mut(key) {

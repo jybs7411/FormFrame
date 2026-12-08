@@ -50,6 +50,7 @@ mod shadow;
 mod shape_diff;
 mod shot;
 mod shot_beats;
+mod shot_world;
 mod silhouette;
 mod stages;
 mod surface;

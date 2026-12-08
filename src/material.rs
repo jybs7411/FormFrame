@@ -115,6 +115,7 @@ struct Map {
     wrap: [usize; 2],
     uv: usize,
 }
+#[derive(Clone)]
 struct Paint {
     finish: Option<Finish>,
     blend: bool,
@@ -122,7 +123,7 @@ struct Paint {
     factor: [f64; 4],
     legacy: [f64; 4],
     maps: [Option<Map>; 5],
-    uv: Vec<Vec<[f64; 2]>>,
+    uv: std::sync::Arc<Vec<Vec<[f64; 2]>>>,
     uv0_index: Option<usize>,
     cut: f64,
     metallic: f64,
@@ -232,6 +233,9 @@ impl MaterialKeys {
         let mut by_pattern: BTreeMap<String, Vec<MatKeyState>> = BTreeMap::new();
         let mut order: Vec<String> = Vec::new();
         for group in items {
+            if group["keys"] == J::Null && group["frame"] != J::Null {
+                continue;
+            }
             let pat = group["match"].s()?.to_lowercase();
             if pat.is_empty() {
                 return fail("empty material_keys match");
@@ -1110,8 +1114,20 @@ pub(crate) struct GpuPaintDesc {
 }
 pub struct Materials {
     paints: Vec<Paint>,
-    images: BTreeMap<usize, Texture>,
+    images: std::sync::Arc<BTreeMap<usize, Texture>>,
     custom_shaders: Vec<CustomShaderSpec>,
+}
+/// Per-frame material state driven by `material_keys` and `proximity_triggers`.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct PaintPatch {
+    pub emission: Option<[f64; 3]>,
+    pub color: Option<[f64; 3]>,
+    pub rough: Option<f64>,
+}
+impl PaintPatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.emission.is_none() && self.color.is_none() && self.rough.is_none()
+    }
 }
 impl Materials {
     pub fn has_custom_shaders(&self) -> bool {
@@ -1133,7 +1149,7 @@ impl Materials {
             factor: [ground[0], ground[1], ground[2], 1.0],
             legacy: [0.48, 0.48, 0.44, 1.0],
             maps: [None; 5],
-            uv: Vec::new(),
+            uv: std::sync::Arc::new(Vec::new()),
             uv0_index: None,
             cut: 0.0,
             metallic: 0.0,
@@ -1154,7 +1170,7 @@ impl Materials {
         };
         Self {
             paints: (0..mesh_count).map(|_| make_paint()).collect(),
-            images: BTreeMap::new(),
+            images: std::sync::Arc::new(BTreeMap::new()),
             custom_shaders: Vec::new(),
         }
     }
@@ -1198,6 +1214,99 @@ impl Materials {
     }
     pub(crate) fn image_entries(&self) -> impl Iterator<Item = (usize, &Texture)> {
         self.images.iter().map(|(&id, tex)| (id, tex))
+    }
+    /// Lower-cased `[material, node, mesh]` names used by `match` patterns, one row per mesh.
+    pub(crate) fn mesh_names(m: &Model) -> Vec<[String; 3]> {
+        m.meshes
+            .iter()
+            .map(|mesh| {
+                let mat = mesh
+                    .material
+                    .and_then(|id| m.doc["materials"].items().ok()?.get(id))
+                    .and_then(|mat| mat["name"].s().ok())
+                    .unwrap_or("");
+                let mesh_name = m.doc["nodes"]
+                    .items()
+                    .ok()
+                    .and_then(|n| n.get(mesh.node))
+                    .and_then(|n| n["mesh"].u().ok())
+                    .and_then(|i| m.doc["meshes"].items().ok()?.get(i))
+                    .and_then(|m| m["name"].s().ok())
+                    .unwrap_or("");
+                [mat, m.names[mesh.node].as_str(), mesh_name].map(str::to_lowercase)
+            })
+            .collect()
+    }
+    /// Same wildcard rule as `material_overrides[].match` (case-insensitive substring, `*`, `?`).
+    pub(crate) fn name_matches(pattern: &str, names: &[String; 3]) -> bool {
+        let p = pattern.to_lowercase();
+        names.iter().any(|n| procedural::matches(&p, n))
+    }
+    pub(crate) fn base_emission(&self, id: usize) -> [f64; 3] {
+        let p = &self.paints[id];
+        p.finish
+            .as_ref()
+            .and_then(|f| f.emission)
+            .unwrap_or(p.emission)
+    }
+    pub(crate) fn base_color(&self, id: usize) -> [f64; 3] {
+        let p = &self.paints[id];
+        p.finish
+            .as_ref()
+            .and_then(|f| f.color)
+            .unwrap_or([p.factor[0], p.factor[1], p.factor[2]])
+    }
+    pub(crate) fn base_rough(&self, id: usize) -> f64 {
+        let p = &self.paints[id];
+        p.finish.as_ref().and_then(|f| f.rough).unwrap_or(p.rough)
+    }
+    /// Cheap per-frame copy (textures and UVs shared) with procedural finish overrides applied.
+    pub(crate) fn patched(&self, patches: &[(usize, PaintPatch)]) -> Self {
+        let mut paints = self.paints.clone();
+        for (id, patch) in patches {
+            let Some(p) = paints.get_mut(*id) else {
+                continue;
+            };
+            if patch.is_empty() {
+                continue;
+            }
+            // Drive the glTF factors (legacy + PBR, CPU + GPU) so an unchanged key renders
+            // identically; an existing procedural finish keeps precedence and is updated too.
+            if let Some(e) = patch.emission {
+                p.emission = e;
+                if let Some(f) = p.finish.as_mut()
+                    && f.emission.is_some()
+                {
+                    f.emission = Some(e);
+                }
+            }
+            if let Some(c) = patch.color {
+                for i in 0..3 {
+                    p.factor[i] = c[i];
+                    p.legacy[i] = if c[i] <= 0.0031308 {
+                        12.92 * c[i]
+                    } else {
+                        1.055 * c[i].powf(1. / 2.4) - 0.055
+                    };
+                }
+                if let Some(f) = p.finish.as_mut()
+                    && f.color.is_some()
+                {
+                    f.set_color(c);
+                }
+            }
+            if let Some(r) = patch.rough {
+                p.rough = r.clamp(0., 1.);
+                if let Some(f) = p.finish.as_mut() {
+                    f.set_rough(r);
+                }
+            }
+        }
+        Self {
+            paints,
+            images: self.images.clone(),
+            custom_shaders: self.custom_shaders.clone(),
+        }
     }
     pub fn validate_overrides(j: &J) -> R<()> {
         Rule::parse(j).map(|_| ())
@@ -1420,7 +1529,7 @@ impl Materials {
                 maps,
                 scale: mat["normalTexture"]["scale"].opt_f(1.)?,
                 strength: mat["occlusionTexture"]["strength"].opt_f(1.)?,
-                uv,
+                uv: std::sync::Arc::new(uv),
                 uv0_index,
                 cut,
                 metallic: pbr["metallicFactor"].opt_f(1.)?,
@@ -1470,7 +1579,7 @@ impl Materials {
         }
         Ok(Self {
             paints,
-            images,
+            images: std::sync::Arc::new(images),
             custom_shaders,
         })
     }

@@ -765,7 +765,7 @@ mod tests {
             doc: obj([("asset", obj([("version", st("2.0"))]))]),
             bin: vec![],
             names: (0..nodes).map(|i| format!("Bone{i}")).collect(),
-            parent: (0..nodes).map(|i| (i > 0).then_some(i - 1)).collect(),
+            parent: (0..nodes).map(|i| (i > 0).then(|| i - 1)).collect(),
             order: (0..nodes).collect(),
             rest: vec![Tr::default(); nodes],
             meshes: vec![Mesh {
