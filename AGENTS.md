@@ -1,6 +1,6 @@
 # FormFrame — AI Agent Modular Router
 
-> **FormFrame** (`.\bin\formframe.exe` / macOS·Linux `cargo build --release --offline`, `9.59 MiB`, `40` ops, pure Rust zero external crates, CPU 0% VRAM default · optional OpenGL GPU `--renderer gpu|auto`)
+> **FormFrame** (`.\bin\formframe.exe` / macOS·Linux `cargo build --release --offline`, `9.63 MiB`, `40` ops, pure Rust zero external crates, CPU 0% VRAM default · optional OpenGL GPU `--renderer gpu|auto`)
 
 > **CRITICAL FOR AI AGENTS**: **전체 `job.schema.json`(310 KB)을 통째로 읽지 마세요.** 아래 **3단계 계층 조회(L1 → L2 → L3)**로 필요한 도메인 카드와 단일 `op` 스키마만 로드하면 컨텍스트 토큰을 **85~95% 절감**하고 오작동을 줄일 수 있습니다.
 

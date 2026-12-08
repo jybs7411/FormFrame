@@ -1,92 +1,65 @@
-# FormFrame VFX Recipes (8 Archetypes · Opt-In)
+# FormFrame VFX Recipes (8 Core + 4 Universal Patterns · Opt-In)
 
-> **사용법**: 각 레시피는 [GUIDE.md](GUIDE.md)의 인과 5층을 FormFrame `shot` 파라미터로 옮긴 요약 카드다. 전체 JSON 뼈대는 `formframe tool template vfx_<name> --json`으로 바로 뽑아 쓴다.
+> **사용법**: 핵심 2~3층으로 먼저 뽑아 보고 필요할 때 나머지 층을 더한다. CLI 뼈대: `formframe tool template vfx_<slash|water_wave|explosion|beam|aura> --json`.
 
 ---
 
 ## 1. 타격 / 강타 (Hit Impact)
-- **박자**: `0.00s` 예고/점멸(`1–2f`) → `0.03s` 백색 핵+링 → `0.06–0.18s` 파편 확산 → `0.4s` 연기·바닥 흔적
-- **5층 구성**:
-  1. `Core`: `ring`(`t0: 0.0`, `intensity: 3.2`) + 순간 `point_lights`
-  2. `Body`: `impact_frames`(`t0`, 짧은 흑백/보색 반전 `2f`)
-  3. `Accent`: `sparks`(`count: 24–40`, `gravity: 6–12`, `alpha_erosion`)
-  4. `Env`: `hitstops`(`4–6f`) + 단발 `shake` + `dust`
-  5. `Residue`: 바닥 `decal`(`soft_depth: 0.4`, `life_s: 1.5+`)
-- **주의**: `ring` 크기를 캐릭터 키 `0.8H` 이상으로 키우면 주인공 포즈가 가려진다.
+- **핵심 조합**: `ring`(Core) + `impact_frames` + `hitstops`(Env) + `sparks`(`trigger: {"kind":"on_hitstop"}`)
+- **선택 여운**: 바닥 `decal`(`soft_depth: 0.4`, `life_s: 1.5`) + `light_keys`(피격 1~3f 섬광)
+- **팁**: 주인공과 겹칠 때는 `sparks`를 `attach`+오프셋으로 타격점 외곽에 둔다.
 
-## 2. 검기 / 베기 궤적 (Slash Trail · `vfx_slash`)
-- **박자**: `0.00s` 칼날 예고 발광 → `0.08–0.22s` 호(Arc) 전개 → `0.25–0.5s` 끝단 갈라짐 소멸
-- **5층 구성**:
-  1. `Core`: 무기 림 `material_overrides` + 타격점 `point_lights`
-  2. `Body`: `vfx_trails`(`from_bone`/`to_bone`, `trail_s: 0.14–0.22`, `edge_color`, `intensity: 2.5–3.5`) + `ghost_trail`
-  3. `Accent`: 궤적 끝단 따라가는 `sparks`(`trigger: "on_event"` 또는 `t0` 맞춰 배치)
-  4. `Env`: 피격 프레임 `hitstops`(`3–5f`) + `impact_frames`
-  5. `Residue`: 잔열 `embers`(`life_s: 0.8–1.2`, `gravity: -0.5`)
-- **주의**: 궤적 투명도를 `alpha_erosion`으로 깎아야 칼날 끝이 뭉뚝한 리본처럼 보이지 않는다.
+## 2. 검기 / 베기 (`vfx_slash`)
+- **핵심 조합**:
+  - `Core`: `material_keys`로 칼날 `emissive` 예고(`frame 0→4→14`) + `light_keys`(`0→peak→0`)
+  - `Body`: `vfx_trails`(`from_bone`/`to_bone`, `trail_s: 0.16–0.22`, `noise`, `edge_color`) + `ghost_trail`
+  - `Accent`/`Env`: `sparks`(`trigger: {"kind":"on_hitstop"}`, `alpha_erosion: 0.35`) + `hitstops` + `impact_frames`
+- **스키마 주의**: `vfx_trails`에는 `alpha_erosion`이 없으므로 끝단 갈라짐은 `noise`·`texture`·`edge_color`로 만든다.
 
-## 3. 물결 / 수류 파동 7단 셰이더 분해 (Water / Liquid Wave · `vfx_water_wave`)
-> 하이브리드 구조: **리본/WPO `custom_shader`(주 실루엣) + Seamless 물보라 `texture` & `alpha_erosion`(고주파 디테일)**.
-- **절차적 7단 노브(Knob) 설계**:
-  1. **WPO (Vertex Displacement)**: 파도 리본 정점을 진행 방향으로 말아 올리고(Curl) 끝단을 뾰족하게 테이퍼
-  2. **Dot Product Reflection**: 시선(`V`)·노멀(`N`) 내적(`Fresnel`)으로 수면 가장자리 하늘/광원 반사 강조
-  3. **Caustics + Normal Blend**: 서로 다른 속도로 스크롤되는 2장 노멀·코스틱스를 합성해 출렁임 생성
-  4. **In-Shader Chromatic Aberration**: 파도 굴절 경계 UV에 RGB 미세 오프셋을 셰이더 내부에서 적용(전체 화면 `lens` 색수차 남발 방지)
-  5. **Foam (거품 마스크)**: 노이즈 컷아웃 + 파고 높은 능선에 흰 거품 레이어 분리
-  6. **Edge Width / Strength**: `edge_color`와 가장자리 림 두께로 카툰/반실사 수류 경계 분리
-  7. **Edge Shape**: 파도 끝을 톱니/물방울 형태로 침식(`alpha_erosion`)
-- **FormFrame 5층 매핑**:
-  1. `Core`: 무기/시전자 표면 UV 오라 (`material_overrides` 발광 예고)
-  2. `Body`: WPO 파동 `custom_shader`(또는 `mesh_sequence`) + `vfx_trails`(`color` 청록, `edge_color` 백청)
-  3. `Accent`: Masked/Erosion 물보라 `ink_puff`/`sparks`(`soft_depth: 0.4`, 모션블러 최소화)
-  4. `Env`: `point_lights`(시안 반사광) + 짧은 `hitstops`
-  5. `Residue`: `decal` 물웅덩이(`soft_depth: 0.4`) + 바닥 거칠기 감소(젖은 바닥 반사)
+## 3. 물결 / 수류 파동 (`vfx_water_wave` — Hybrid Split)
+- **구조 분담**:
+  - **형상/말림**: `mesh_sequence`(파도 메시 시퀀스) 또는 `vfx_trails`(`noise` + `edge_color`)
+  - **광학 표면 (`--renderer gpu`, FS 전용)**: `material_overrides[].custom_shader` (`vec4 shade_custom()` 내부에서 Fresnel 내적 반사, 2중 UV 코스틱스 스크롤, 국소 색수차, 거품 `smoothstep` 컷아웃 처리; `#version` 금지, `u_time`/`v_uv0`/`v_world_pos`/`v_world_norm`/`u_view_eye` 내장 제공)
+  - **고주파 물보라**: `ink_puff`/`sparks`(`alpha_erosion: 0.55`, `soft_depth: 0.4`) + `lens.motion_blur: 0.0` + `material_keys` 바닥 `roughness` 하향(젖음)
+```glsl
+// custom_shader 스타터 예시 (--renderer gpu 전용, #version 생략)
+vec4 shade_custom() {
+  vec3 N = normalize(v_world_norm);
+  vec3 V = normalize(u_view_eye - v_world_pos);
+  float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+  float wave = sin(v_uv0.x * 18.0 - u_time * 8.0) * 0.5 + 0.5;
+  float foam = smoothstep(0.65, 0.72, wave + fresnel * 0.45);
+  vec3 col = mix(u_color_deep, u_color_crest, fresnel) + vec3(foam);
+  return vec4(col, clamp(fresnel + foam, 0.0, 1.0));
+}
+```
 
-## 4. 폭발 (Explosion · `vfx_explosion`)
-- **박자**: `0.00s` 수축 암전/예고(`2f`) → `0.03s` 백색 핵+쇼크웨이브 → `0.10–0.45s` 버섯구름·파편 → `1.5s` 잔연
-- **5층 구성**:
-  1. `Core`: 고휘도 `point_lights` + `ring`(`intensity: 3.5`)
-  2. `Body`: 다층 `smoke`/`ink_puff`(중앙 고명도 → 외곽 저명도 색 램프)
-  3. `Accent`: `sparks`/`embers`(`count: 40+`, 방사형 속도 + `gravity: 8–14`)
-  4. `Env`: `shake` + `impact_frames` + 방사형 `dust`
-  5. `Residue`: 상승 잔열 `embers` + 바닥 그을음 `decal`(`life_s: 2.0+`)
-- **주의**: `bloom.intensity`가 `0.85`를 넘으면 연기의 입체 명암(밝음→암흑 그라데이션)이 전부 날아간다.
+## 4. 폭발 (`vfx_explosion` — `vfx_fluid_2d` + 파편)
+- **핵심 조합**: `light_keys` 섬광(`0→4.2→0`) + `ring` + **`vfx_fluid_2d`**(소용돌이 폭발 연기: `vorticity`, `erode`, `vents`) + `sparks`(`floor_mode: "bounce"`) + `shockwave_warp` + `shake`
+- **팁**: `vfx_fluid_2d`를 쓰면 2D 스프라이트 연기보다 훨씬 입체적인 감김과 소멸(`erode`/`fray`)이 나온다.
 
 ## 5. 투사체 (Projectile)
-- **박자**: 발사 예고(`0.1s`) → 비행(꼬리 리본 일정 유지) → 탄착(소형 Hit Impact 호출)
-- **5층 구성**:
-  1. `Core`: 탄두 `point_lights` + 작은 `ring`/`bolt`
-  2. `Body`: `vfx_trails`(`trail_s: 0.18–0.3`)
-  3. `Accent`: 비행 궤적 따라 흘리는 소량 `embers`/`sparks`
-  4. `Env`: 발사구 `dust` / 착탄 `shake`
-  5. `Residue`: 착탄 지점 `decal` + 연기
-- **주의**: 탄두 밝기(`intensity`)보다 꼬리 밝기가 같거나 크면 날아가는 방향이 안 읽힌다. 항상 **탄두 > 꼬리 (`2:1` 이상)**.
+- **핵심 조합**: `attach` + `point_lights` + `vfx_trails` + 착탄 `trigger: {"kind":"on_contact"}`
+- **원리**: 진행 방향 가독성을 위해 **탄두 광량이 꼬리보다 항상 2배 이상** 밝게 둔다.
 
-## 6. 빔 / 번개 (Beam & Lightning · `vfx_beam`)
-- **박자**: `0.00–0.20s` 집속(수렴 링) → `0.20–0.55s` 발사(`flicker_hz` 맥동) → `0.55–0.85s` 껍질 붕괴
-- **5층 구성**:
-  1. `Core`: 발사구/착탄점 `point_lights` + 집속 `ring`
-  2. `Body`: 중심 고휘도 코어 + 다중 `bolt`(`jitter`, `branches`, `flicker_hz: 18–30`)
-  3. `Accent`: 빔 외곽 회전 `sparks` + 방사형 파편
-  4. `Env`: 발사 순간 `hitstops` + 연속 미세 `shake` + 착탄 `dust`
-  5. `Residue`: 바닥 `decal` 그을음 + 상승 `smoke`
-- **주의**: 빔 전체가 균일한 굵기면 레이저 포인터처럼 약하다. **집속 → 굵은 펄스 맥동 → 가늘어지며 끊어짐** 3박자를 반드시 준다.
+## 6. 빔 / 번개 (`vfx_beam`)
+- **핵심 조합**: 수렴 `ring`(`size: [0.9, 0.12]`) → `bolt`(`branches`, `jitter`, `flicker_hz`) + `light_keys`(집속→발사→잔광) + 착탄 `sparks` + `hitstops`
+- **리듬**: 균일한 선 1줄 대신 `수렴(0.05–0.2s) → 맥동 발사 → 가늘어지며 소멸`(`taper_over_life`)을 준다.
 
-## 7. 오라 / 장판 (Aura & Ground Ring · `vfx_aura`)
-- **박자**: 발동 확산(`0.2s`) → 순환 루프(저강도 맥동) → 종료 소멸
-- **5층 구성**:
-  1. `Core`: 바닥 `ring` + 캐릭터 주변 `point_lights`
-  2. `Body`: 완만한 `vfx_trails` 공전 또는 지면 회전 `decal`
-  3. `Accent`: 천천히 상승하는 `embers`(`gravity: -1.0`, `count: 15–25`)
-  4. `Env`: 캐릭터 발밑 미세 `dust` / 지면 `soft_depth` 결합
-  5. `Residue`: 잔광 `embers`
-- **주의**: 상시 오라가 주인공보다 밝으면 전투 가독성이 망가진다. `intensity <= 1.8`, `screen_cover <= 25%` 유지.
+## 7. 오라 / 장판 (`vfx_aura`)
+- **핵심 조합 (2~3층)**: 지면 `ring`(`soft_depth: 0.4`) + `light_keys` 저강도 호흡(`0.9→1.6→0.9`) + 상승 `embers`(`gravity: -1.1`)
+- **팁**: 상시 오라는 `opacity`와 `intensity`를 캐릭터보다 한 단계 낮춰 본 동작을 방해하지 않게 한다.
 
 ## 8. 포털 / 궁극기 (Portal & Ultimate)
-- **박자**: `0.0–0.3s` 시야 정리(주변 감광 + 예고 오라) → `0.3–0.8s` 코어 전개/폭발 → `0.8–1.8s` 여운 + 환경 상태 변화
-- **5층 구성**:
-  1. `Core`: 다층 `ring` + 강렬한 `point_lights` + 캐릭터 `material_overrides`
-  2. `Body`: `custom_shader` / `mesh_sequence` 주 형상 + `ghost_trail`
-  3. `Accent`: 대량 `sparks` + `ink_puff`(`alpha_erosion`)
-  4. `Env`: `hitstops`(`6–10f`) + `impact_frames` + `shake`
-  5. `Residue`: 넓은 범위 환경 상태 변화(젖은/탄 `decal` + 바닥 거칠기 변화 + 체공 `embers`)
-- **주의**: 등급 한도(`white flash <= 5f`, `occlusion <= 10f`) 내에서 **주인공 실루엣이 끊기지 않는 틈**을 1~2프레임 확보한다.
+- **핵심 조합**: `material_keys` 예고 → 다층 `ring` + `vfx_fluid_2d`/`mesh_sequence` + `kind: "mesh"` 파편 + `hitstops`/`impact_frames` → 바닥 `decal` + `material_keys` 환경 변화
+
+---
+
+## 범용 확장 패턴 4종 (비전투 · 3D 파편 · 유체 환경)
+
+| 유형 | 핵심 FormFrame 조합 (2~3층 시작) | 포인트 |
+|---|---|---|
+| **배리어 / 방어막** | `forma` 반구/육각 메시 + `material_overrides`(낮은 `opacity` / GPU Fresnel `custom_shader`) + 피격 시 `light_keys` 펄스 | 경계면만 밝게 띄워 내부 캐릭터 보존 |
+| **치유 / 버프** | 지면 `ring`(`soft_depth: 0.5`) + 상승 `embers`(`gravity: -1.4`, `spin_deg_s`) + 부드러운 `material_keys` 림 발광 | `hitstops`/`shake` 없이 완만한 곡선(`smoothstep`) |
+| **빙결 / 바위 파쇄** | **`vfx_particles` `kind: "mesh"`**(`model: "@shard"`, `scale_range`, `floor_mode: "bounce"`, `align_velocity: true`) + `dust` | 2D 입자가 아닌 **실제 3D 지오메트리 파편**과 바닥 바운스 |
+| **환경 화염 · 안개 · 비** | **`vfx_fluid_2d`**(상승 열기/저층 안개, `standing_clear`, `colliders`) + `rain`/`embers` + `atmosphere` 안개 | 캐릭터 `colliders`를 넣으면 인물이 지날 때 안개가 갈라짐 |
