@@ -12,9 +12,16 @@ pub struct OpMeta {
 
 pub fn meta(op: &str) -> Option<OpMeta> {
     Some(match op {
-        "job-status" | "job-wait" | "job-list" | "job-cancel" | "inspect" | "sample" | "score"
-        | "diff" | "batch" | "triangulate" | "sync-check" | "contact-detect" | "mirror-fix"
-        | "game-timing" | "framing-qa" | "undo" => OpMeta::default(),
+        "job-status" | "job-wait" | "job-list" | "job-cancel" | "inspect" | "mesh-qa"
+        | "sample" | "score" | "diff" | "batch" | "triangulate" | "sync-check"
+        | "contact-detect" | "mirror-fix" | "game-timing" | "framing-qa" | "undo" => {
+            OpMeta::default()
+        }
+        "shape-diff" => OpMeta {
+            uses_render_slot: true,
+            needs_ffmpeg_hash: true,
+            ..Default::default()
+        },
         "beat-detect" => OpMeta {
             needs_ffmpeg_hash: true,
             ..Default::default()
@@ -27,6 +34,11 @@ pub fn meta(op: &str) -> Option<OpMeta> {
         "retopo" => OpMeta {
             uses_render_slot: true,
             needs_forma_hash: true,
+            batch_product: Some(("assets", "glb")),
+            ..Default::default()
+        },
+        "mesh-polish" => OpMeta {
+            uses_render_slot: true,
             batch_product: Some(("assets", "glb")),
             ..Default::default()
         },
@@ -132,6 +144,7 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
         "tracks",
         "mapping",
         "output",
+        "output_overlay",
         "output_json",
         "camera_out",
         "light_track_out",
@@ -157,6 +170,21 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
     let J::Obj(fields) = j else {
         return crate::fail("expected job object");
     };
+    if let Some(ref_val) = fields.get_mut("reference") {
+        match ref_val {
+            J::Str(s) => {
+                *ref_val = absolute(s)?;
+            }
+            J::Arr(items) => {
+                for item in items {
+                    if let Ok(s) = item["image"].s() {
+                        item["image"] = absolute(s)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     for key in ["views", "views2d"] {
         if let Some(J::Obj(v)) = fields.get_mut(key) {
             for item in v.values_mut() {

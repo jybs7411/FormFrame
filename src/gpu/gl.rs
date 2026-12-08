@@ -63,11 +63,13 @@ pub(crate) const GL_VERSION: GLenum = 0x1F02;
 
 pub(crate) const GL_TEXTURE_2D: GLenum = 0x0DE1;
 pub(crate) const GL_TEXTURE_2D_ARRAY: GLenum = 0x8C1A;
+pub(crate) const GL_TEXTURE_3D: GLenum = 0x806F;
 pub(crate) const GL_TEXTURE0: GLenum = 0x84C0;
 pub(crate) const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
 pub(crate) const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
 pub(crate) const GL_TEXTURE_WRAP_S: GLenum = 0x2802;
 pub(crate) const GL_TEXTURE_WRAP_T: GLenum = 0x2803;
+pub(crate) const GL_TEXTURE_WRAP_R: GLenum = 0x8072;
 pub(crate) const GL_TEXTURE_MAX_LEVEL: GLenum = 0x813D;
 pub(crate) const GL_NEAREST: GLenum = 0x2600;
 pub(crate) const GL_LINEAR: GLenum = 0x2601;
@@ -141,6 +143,8 @@ pub(crate) struct Gl {
     clear: unsafe extern "system" fn(GLbitfield),
     draw_arrays: unsafe extern "system" fn(GLenum, GLint, GLsizei),
     draw_elements: unsafe extern "system" fn(GLenum, GLsizei, GLenum, *const c_void),
+    draw_elements_instanced:
+        unsafe extern "system" fn(GLenum, GLsizei, GLenum, *const c_void, GLsizei),
     draw_buffers: unsafe extern "system" fn(GLsizei, *const GLenum),
     gen_buffers: unsafe extern "system" fn(GLsizei, *mut GLuint),
     delete_buffers: unsafe extern "system" fn(GLsizei, *const GLuint),
@@ -156,6 +160,7 @@ pub(crate) struct Gl {
     vertex_attrib_i_pointer:
         unsafe extern "system" fn(GLuint, GLint, GLenum, GLsizei, *const c_void),
     vertex_attrib_4f: unsafe extern "system" fn(GLuint, GLfloat, GLfloat, GLfloat, GLfloat),
+    vertex_attrib_divisor: unsafe extern "system" fn(GLuint, GLuint),
     enable_vertex_attrib_array: unsafe extern "system" fn(GLuint),
     create_shader: unsafe extern "system" fn(GLenum) -> GLuint,
     delete_shader: unsafe extern "system" fn(GLuint),
@@ -285,6 +290,7 @@ impl Gl {
                 clear: sym(&mut get_proc, "glClear")?,
                 draw_arrays: sym(&mut get_proc, "glDrawArrays")?,
                 draw_elements: sym(&mut get_proc, "glDrawElements")?,
+                draw_elements_instanced: sym(&mut get_proc, "glDrawElementsInstanced")?,
                 draw_buffers: sym(&mut get_proc, "glDrawBuffers")?,
                 gen_buffers: sym(&mut get_proc, "glGenBuffers")?,
                 delete_buffers: sym(&mut get_proc, "glDeleteBuffers")?,
@@ -298,6 +304,7 @@ impl Gl {
                 vertex_attrib_pointer: sym(&mut get_proc, "glVertexAttribPointer")?,
                 vertex_attrib_i_pointer: sym(&mut get_proc, "glVertexAttribIPointer")?,
                 vertex_attrib_4f: sym(&mut get_proc, "glVertexAttrib4f")?,
+                vertex_attrib_divisor: sym(&mut get_proc, "glVertexAttribDivisor")?,
                 enable_vertex_attrib_array: sym(&mut get_proc, "glEnableVertexAttribArray")?,
                 create_shader: sym(&mut get_proc, "glCreateShader")?,
                 delete_shader: sym(&mut get_proc, "glDeleteShader")?,
@@ -422,6 +429,16 @@ impl Gl {
     pub(crate) fn draw_elements_u32(&self, mode: GLenum, count: GLsizei) {
         unsafe { (self.draw_elements)(mode, count, GL_UNSIGNED_INT, null()) };
     }
+    pub(crate) fn draw_elements_instanced_u32(
+        &self,
+        mode: GLenum,
+        count: GLsizei,
+        instance_count: GLsizei,
+    ) {
+        unsafe {
+            (self.draw_elements_instanced)(mode, count, GL_UNSIGNED_INT, null(), instance_count)
+        };
+    }
     pub(crate) fn draw_buffers(&self, bufs: &[GLenum]) {
         unsafe { (self.draw_buffers)(bufs.len() as GLsizei, bufs.as_ptr()) };
     }
@@ -514,6 +531,9 @@ impl Gl {
     }
     pub(crate) fn vertex_attrib_4f(&self, idx: GLuint, v: [GLfloat; 4]) {
         unsafe { (self.vertex_attrib_4f)(idx, v[0], v[1], v[2], v[3]) };
+    }
+    pub(crate) fn vertex_attrib_divisor(&self, idx: GLuint, divisor: GLuint) {
+        unsafe { (self.vertex_attrib_divisor)(idx, divisor) };
     }
 
     pub(crate) fn compile_program(&self, vs_src: &str, fs_src: &str) -> Result<GLuint, String> {

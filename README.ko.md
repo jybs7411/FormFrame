@@ -1,26 +1,26 @@
 # FormFrame
 
-Windows x64 · macOS(Apple Silicon/Intel) · Linux 지원 순수 Rust(외부 크레이트 0개, 기본 CPU GPU 0% · 선택적 무의존성 OpenGL 4.3/3.3+ GPU 가속 지원) 헤드리스 3D 통합 CLI다(37개 명령). Windows는 즉시 실행 가능한 `bin/formframe.exe`가 포함되어 있으며, macOS·Linux에서는 `cargo build --release --offline`으로 바로 빌드해 Unix 도메인 소켓 데몬·macOS CoreText 한글 자막·`h264_videotoolbox`까지 그대로 사용할 수 있다. 프로시저럴 모델링(Forma v0.4.4 연동)·**자동 리깅/복셀 측지선 스키닝(`rig`)**·리토폴로지·맵 베이킹, 멀티뷰·실루엣 모션 캡처·리타기팅, 120Hz 2차 물리, 로컬 HDR 조명·AgX/ACES CPU/GPU 렌더, 범용 게임 VFX, 멀티샷 컷신 편집을 단일 JSON 인터페이스로 처리한다. 동영상과 시작 이미지의 인코딩·디코딩에는 PATH에 설치된 ffmpeg와 ffprobe를 사용한다.
+Windows x64 · macOS(Apple Silicon/Intel) · Linux 지원 순수 Rust(외부 크레이트 0개, 기본 CPU GPU 0% · 선택적 무의존성 OpenGL 4.3/3.3+ GPU 가속 지원) 헤드리스 3D 통합 CLI다(40개 명령). Windows는 즉시 실행 가능한 `bin/formframe.exe`가 포함되어 있으며, macOS·Linux에서는 `cargo build --release --offline`으로 바로 빌드해 Unix 도메인 소켓 데몬·macOS CoreText 한글 자막·`h264_videotoolbox`까지 그대로 사용할 수 있다. 프로시저럴 모델링(Forma v0.4.4 연동)·**하이폴리 모서리 마감·음각(`mesh-polish`)**·**5단계 폐쇄 루프 정량 조형 QA(`mesh-qa`·`shape-diff`·`zebra`/`curvature` AOV·`modeling_catchlight`)**·**자동 리깅/복셀 측지선 스키닝(`rig`)**·리토폴로지·곡률/캐비티/엣지 마모 PBR 베이크(`bake-maps`), 멀티뷰·실루엣 모션 캡처·리타기팅, 120Hz 2차 물리, 로컬 HDR 조명·AgX/ACES CPU/GPU 렌더, 범용 게임 VFX, 멀티샷 컷신 편집을 단일 JSON 인터페이스로 처리한다. 동영상과 시작 이미지의 인코딩·디코딩에는 PATH에 설치된 ffmpeg와 ffprobe를 사용한다.
 
-> **문서 맵**: [English (README.md)](README.md) · [AI 에이전트 빠른 시작 · 13종 레시피 (AGENTS.md)](AGENTS.md) · [아키텍처 · 크로스플랫폼 지원표 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) · [기여 가이드 (CONTRIBUTING.md)](CONTRIBUTING.md) · [서드파티 고지 (THIRD_PARTY_NOTICES.md)](THIRD_PARTY_NOTICES.md)
+> **문서 맵**: [English (README.md)](README.md) · [AI 라우터 (AGENTS.md)](AGENTS.md) · 도메인 모듈([modeling](docs/ai/modeling.md) · [rigging](docs/ai/rigging.md) · [motion](docs/ai/motion.md) · [lookdev](docs/ai/lookdev.md) · [cinematic](docs/ai/cinematic.md) · [pipeline](docs/ai/pipeline.md)) · [아키텍처 · 크로스플랫폼 지원표 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) · [기여 가이드 (CONTRIBUTING.md)](CONTRIBUTING.md) · [서드파티 고지 (THIRD_PARTY_NOTICES.md)](THIRD_PARTY_NOTICES.md)
 
 | **PBR + AgX HDR + VFX 격돌** | **수묵 NPR (`ink_wash_drama` + `ghost_trail`)** | **실루엣 ↔ 3D 리깅 모션 비교** |
 | :---: | :---: | :---: |
 | ![FormFrame PBR AgX clash with blade ribbons, ghost trail, sparks, lightning, and shockwave](docs/showcase-pbr.jpg) | ![FormFrame Sumi-e NPR ink wash drama with dry-brush outlines, ink slash ribbon, ghost trail, and ink puffs](docs/showcase-npr-ink.jpg) | ![FormFrame synchronized silhouette mask and 3D rigged PBR motion comparison](docs/showcase-mocap-compare.gif) |
 | *방향광 그림자 · 블룸 · 본 부착 트레일 · OpenGL GPU / CPU 동등성* | *`ink_wash_drama` · `outline.dry_brush` · `ink_puff` · `ghost_trail`* | *실루엣 추출과 120Hz 망토 물리 · 검 트레일 실시간 동기화* |
 
-## 문서/명령 맵 (37개)
+## 문서/명령 맵 (40개)
 
 | 작업 | 명령 | 사용 예와 입력 형식 |
 | --- | --- | --- |
-| 모델링·지오메트리·리깅 (5) | `forma`, `rig`, `retopo`, `bake-maps`, `assemble` | [Forma 모델링](#forma-모델링) · [정적 메시 자동 리깅](#정적-메시-자동-리깅과-복셀-측지선-스키닝-rig) · [메시 단순화와 베이킹](#메시-단순화-텍스처-베이킹과-얼굴-애니메이션) |
+| 모델링·지오메트리·마감·리깅 (6) | `forma`, `mesh-polish`, `rig`, `retopo`, `bake-maps`, `assemble` | [Forma 모델링](#forma-모델링) · [정적 메시 자동 리깅](#정적-메시-자동-리깅과-복셀-측지선-스키닝-rig) · [모서리 마감·리토폴로지·곡률/마모 베이킹](#메시-단순화-텍스처-베이킹과-얼굴-애니메이션) |
 | 모션·캡처·오디오 (12) | `triangulate`, `sync-check`, `contact-detect`, `mirror-fix`, `root-motion`, `game-timing`, `beat-detect`, `retarget`, `align`, `clip-edit`, `calibrate-camera`, `silhouette-fit` | [관절·영상·보간 입력](#관절영상보간-입력) · [클립 마무리 편집](#클립-마무리-편집무비디오-합성물리-베이크-clip-edit) · [실루엣 포즈 보정/캡처](#영상-실루엣으로-포즈-보정하기) |
 | 렌더·VFX·컷신 (9) | `start`, `shot`, `edit`, `compare`, `sheet`, `motion-sheet`, `trails`, `reference`, `overlay` | [조립과 촬영](#조립과-촬영) · [CPU / GPU 렌더 품질](#cpu--gpu-렌더-품질---renderer-cpugpuauto) · [비트·물리·직교 카메라](#비트-타임라인2차-물리직교-카메라) · [VFX와 컷신 edit](#액션-이펙트vfx와-멀티샷-컷신edit) |
-| 검사·배치·비동기 (11) | `inspect`, `framing-qa`, `sample`, `score`, `diff`, `undo`, `batch`, `job-status`, `job-wait`, `job-cancel`, `job-list` | [모션 편집과 검수](#모션-편집과-검수) · [AI에서 호출](#ai에서-호출) · [비동기·병렬 배치](#비동기-작업과-병렬-배치) |
+| 검사·배치·비동기 (13) | `inspect`, `mesh-qa`, `shape-diff`, `framing-qa`, `sample`, `score`, `diff`, `undo`, `batch`, `job-status`, `job-wait`, `job-cancel`, `job-list` | [모션 편집과 검수](#모션-편집과-검수) · [AI에서 호출](#ai에서-호출) · [비동기·병렬 배치](#비동기-작업과-병렬-배치) |
 
 ## Forma 모델링
 
-FormFrame에서 모델링 엔진 Forma v0.4.4를 바로 호출한다. 전체 명령 목록은 `formframe --help`, AI용 안내와 요청 예제는 `formframe tool describe --json`의 `x-cli.forma`에 있다. 아래 예제는 새 출력 경로에서 실행한다.
+FormFrame에서 모델링 엔진 Forma v0.4.4를 바로 호출한다. AI 에이전트는 전체 310 KB 스키마를 한 번에 읽는 대신 `formframe tool index --json` → `tool domain <domain> --json` → `tool describe --op <op> [--fields a,b] --json` 및 `tool template <name> --json`으로 필요한 스키마와 골격만 조회할 수 있다(하위 호환 전체 스키마: `tool describe --json`, `x-cli.forma`). 아래 예제는 새 출력 경로에서 실행한다.
 
 ~~~powershell
 .\bin\formframe.exe forma --help
@@ -66,7 +66,7 @@ Forma의 기본 출력은 `assets/<id>.glb`다. OBJ는 `eval`, PNG는 `render`, 
 
 배경은 0–255 RGB, 상하 그라데이션(`horizon`, `horizon_y`, `clouds`, `stars`, `seed` 절차적 하늘 포함), 또는 `{"image":"backdrop.png"}`를 받는다. 이미지 배경은 중앙을 기준으로 화면을 채운다. `shot`의 PNG와 PNG 시퀀스는 `background: "transparent"`로 RGBA를 출력한다. 안개(`fog`)는 `start`/`end` 거리와 선택적 지수 `density`(0~8)를 지원하며 `focus_distance`와 함께 카메라 공간 모델 단위를 사용한다(초점 거리 생략 시 카메라 타깃에 맞춤). 블룸 반경·심도 흐림·색수차(`chromatic_aberration`, 0~5)·샤프닝(`sharpen`, 0~1)은 최종 출력 픽셀 기준이며 RGB 후처리는 다른 패스 값에 영향을 주지 않는다. `shot`/`start`/`compare`/`sheet` 모두 `look_preset`(`studio_pbr`, `cinematic_agx`, `night_interior`, `daylight_exterior`, `clay_turntable`, `preview_fast`)으로 기본 필름·조명 설정을 한 줄로 지정할 수 있다(개별 필드 명시 시 프리셋을 덮어씀).
 
-블룸은 톤매핑 전에 선형 HDR 픽셀을 여러 해상도에서 퍼뜨린다. 예를 들어 `threshold: 2`는 선형 RGB의 최대 채널이 2를 넘는 부분만 선택한다. `tonemap_mode`는 기본 `aces`와 Blender AgX의 대비와 하이라이트 탈채도를 근사하는 `agx`를 지원한다. 톤매핑 후 `exposure`와 `color_balance`의 채널별 `lift`, `gamma`, `gain`을 적용한다. 세 벡터의 중립값은 모두 `[1,1,1]`이다. `vignette`는 0~1 강도 또는 `{strength,radius,softness}` 객체다. `grain`은 `{strength,size}`로 설정하며 같은 프레임 번호와 좌표에서 같은 패턴을 만든다.
+블룸은 톤매핑 전에 선형 HDR 픽셀을 여러 해상도에서 퍼뜨린다. 예를 들어 `threshold: 2`는 선형 RGB의 최대 채널이 2를 넘는 부분만 선택한다. `tonemap_mode`는 `aces`·`agx`·**`hable`**을 지원하며, **`lens`**(`motion_blur`·`halation`·`distortion`·`anamorphic_streaks`/`ghosts`·`dof_anamorphic`·`grade`), **`atmosphere`**(Kasten-Young 태양 투과율 + GPU 3D 볼류메트릭 구름·구름 지면 그림자), **`terrain`**(로그폴라 산악/계곡 지형 + 지층·설선·장거리 셀프섀도우 베이크), **`instances`**(OpenGL 인스턴싱 스캐터·바람 `wind_sway`·왕관 자기그림자 `crown_shadow`), 1줄 시네마틱 프리셋 `look_preset`(`cine_golden_hour`·`cine_anamorphic`·`cine_storm`·`cine_epic_exterior`), `hero_metal`(`glint_cap`)·`foliage` 재질 프리셋을 통해 토큰과 속도를 희생하지 않고 실사 영화 수준의 외관 씬을 한 번에 렌더한다. 톤매핑 후 `exposure`와 `color_balance`의 채널별 `lift`, `gamma`, `gain`을 적용한다. 세 벡터의 중립값은 모두 `[1,1,1]`이다. `vignette`는 0~1 강도 또는 `{strength,radius,softness}` 객체다. `grain`은 `{strength,size}`로 설정하며 같은 프레임 번호와 좌표에서 같은 패턴을 만든다.
 
 #### 실내 조명·그림자·표면·반사
 
@@ -91,6 +91,7 @@ PowerShell에서 별도 에셋 없이 바로 실행되는 자체 데모 배치�
 .\bin\formframe.exe --help
 .\bin\formframe.exe batch --auto-start --dry-run --json .\examples\quickstart-forma-shot.json
 .\bin\formframe.exe batch --auto-start --json --human .\examples\quickstart-forma-shot.json
+.\bin\formframe.exe batch --auto-start --json .\examples\master-modeling-polish-batch.json
 .\bin\formframe.exe batch --auto-start --json --human .\examples\cutscene-vfx-batch.json
 ~~~
 
@@ -196,9 +197,11 @@ cargo build --release --offline
 
 ### 메시 단순화, 텍스처 베이킹과 얼굴 애니메이션
 
+`mesh-polish`는 절차적 CSG의 생모서리·생관통을 하이엔드 아티스트 마감 수준으로 다듬는다. `mode: "edge_bevel"`은 평면 평탄도를 100% 보존하면서 날카로운 엣지(`angle_deg` 이상)를 `bevel_radius`·`segments`(`1..=4`)로 모따기하고 가중 노멀을 재계산하며, `mode: "sdf_fillet"`(`"auto"` 포함)은 협대역 복셀 SDF·형태학적 필렛·Surface Nets·체적 보존 Taubin 스무딩으로 복합 접합부를 용접한다. `part_rules`(`*`/`?` 와일드카드·`preserve_sharp`)로 외곽/중간/날카로운 능선의 차등 베벨 위계를 제어하고 `grooves`(`plane_ring`·`collar_groove`·`line_groove`)로 파팅 라인 음각 홈을 판다. 5단계 마스터 모델링 폐쇄 루프(`forma` → `mesh-polish` → `retopo` → `bake-maps` → `mesh-qa`·`shot`) 명세는 `tool describe --json`의 `x-workflows.master_modeling`과 `examples/master-modeling-polish-batch.json`에서 확인할 수 있다.
+
 `retopo`는 삼각형 수를 줄인 모델을 GLB로 저장한다. 기본 모드인 `skin_aware`는 프리미티브마다 이차 오차를 기준으로 에지를 병합하며, `align_joint_loops`로 관절 본 축에 직교하는 변형 링을 우선 유지하고 `crease_angle_deg`로 하드서피스 모서리·분리 노멀을 보존한다. QEM 이후에는 UV 심(Seam)·Crease·경계·비다양체·스킨 웨이트를 보호하는 Delaunay 조건 기반 위상 Edge-Flip(`purify_slivers`, `edge_flip_iters`)과 체적 보존 Taubin($\lambda/\mu$) 스무딩으로 바늘형 삼각형을 정화하며, 전후 결과를 `purify_stats`와 `mesh_health_before`/`mesh_health`로 출력한다(`inspect`에서도 `mesh_health` 및 `compact: true` 이상 경고 `mesh_health_warnings`를 제공). `target_faces`는 목표 삼각형 수, `ratio`는 남길 비율(기본 0.5)이다. `joint_protect`의 기본값은 4, `smooth_iters`는 1이다. `mode: "voxel"`은 동봉된 Forma로 형상을 복구하고 UV를 생성한다. `instant_meshes` 모드에서는 `tool_path`로 실행 파일을 지정할 수 있다. 외부 도구로 재구성한 메시에는 같은 프리미티브에서 가장 가까운 원본 정점의 속성을 옮긴다. `preserve_skin`의 기본값은 `true`다.
 
-`bake-maps`는 바인드 자세에서 정렬한 고해상도 모델을 저해상도 모델의 겹치지 않는 `TEXCOORD_0` 아틀라스에 투영한다. 기본색·접선 공간 노멀·주변광 차폐 맵을 PNG로 만들어 저해상도 GLB에 넣는다. `maps`로 맵을 고르고 `size`로 해상도(기본 512), `cage_distance`로 최대 투영 거리, `pad_px`로 경계를 확장할 픽셀 수를 정한다. `export_pngs: true`이면 PNG도 따로 저장한다. 두 작업을 잇는 배치 예제는 `tool describe --json`의 `x-cli.recipes.retopo_bake`에 있다.
+`bake-maps`는 바인드 자세에서 정렬한 고해상도 모델을 저해상도 모델의 겹치지 않는 `TEXCOORD_0` 아틀라스에 투영한다. 기본색(`base_color`)·접선 공간 노멀(`normal`)·주변광 차폐(`ao`)뿐 아니라 부호 곡률(`curvature`, 중립 128 · 볼록 >128 · 오목 <128)과 단거리 오목 캐비티(`cavity`) 맵을 PNG로 구워 GLB에 넣는다. `edge_wear`(`strength`, `roughness_delta`, `metallic_delta`, `highlight_tint`, `cavity_occlusion`)를 주면 볼록 베벨 하이라이트/거칠기·금속감 변조와 오목 홈 어둡기, 표준 glTF `metallicRoughnessTexture`를 1스레드/멀티스레드 SHA-256 완전 동일하게 합성한다. `maps`로 맵을 고르고 `size`로 해상도(기본 512), `cage_distance`로 최대 투영 거리, `pad_px`로 경계를 확장할 픽셀 수를 정한다. `export_pngs: true`이면 PNG도 따로 저장한다. 두 작업을 잇는 배치 예제는 `tool describe --json`의 `x-cli.recipes.retopo_bake`에 있다.
 
 모프 타깃의 위치·노멀 변화량은 스키닝 전에 적용된다. 눈을 깜박이게 하려면 `clip-edit`에 `"morph_keys":[{"node":"Face","target":0,"keys":[[0,0],[4,1],[8,0]],"curve":"ease_in_out"}]`를 넣는다. 타깃 인덱스는 0부터 시작하고 키의 프레임 번호는 작업의 `fps`를 따른다. `retarget`에 `"twist_bones":true`를 주면 이름으로 롤·트위스트 보조 본을 찾는다. `[{"source":"Forearm","twist":"ForearmTwist","ratio":0.5}]`처럼 직접 지정할 때 `ratio`는 보조 본에 배분할 축 회전 비율이다.
 

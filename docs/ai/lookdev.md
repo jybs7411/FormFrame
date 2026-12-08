@@ -1,0 +1,69 @@
+# FormFrame Domain Guide: `lookdev` (6 ops)
+
+> **CLI 드릴다운**: `formframe tool domain lookdev --json` | `formframe tool describe --op <op> --fields look_preset,camera,terrain --json` | `formframe tool template cinematic_shot --json`
+
+## 소속 명령 (6개)
+- **`shot`**: 단일 스틸 PNG / MP4 / `png_seq` 핵심 렌더러 (CPU 결정론 & `--renderer gpu|auto` OpenGL 가속, 6종 AOV, 시네마틱 `look_preset`/`lens`/`atmosphere`/`terrain`/`instances`, NPR 수묵·셀, 120Hz 물리, 범용 VFX).
+- **`start`**: AI 영상 생성기(I2V)용 정사영 3면(`side`/`q45`/`front`) 이미지 + `cameras.json` 생성 (`passes: ["rgb","zebra","curvature"]` 지원).
+- **`sheet`**: 6fps + 구간별 키포즈 접촉 시트 PNG.
+- **`motion-sheet`**: 경량 CPU 2×2 다각도 모션 궤적 시트 PNG (`[FRONT|RIGHT / TOP|ISO]`, 어니언 스키닝·CoM·경고 마커).
+- **`compare`**: 다중 클립/원본 영상 나란히 비교 MP4 + 3D 재투영 오버레이 + 실루엣 차분 히트맵(`diff_silhouette`).
+- **`trails`**: 장노출 모션 궤적 + 부위별 정확도·미분기하(`arc_metrics`)·물리 역학(`dynamics`)·`suggested_patches`·오차 히트맵.
+
+---
+
+## 핵심 옵션 압축 가이드
+
+1. **`look_preset`으로 토큰 80%+ 절감**:
+   - PBR/기본: `studio_pbr`, `cinematic_agx`, `night_interior`, `daylight_exterior`, `clay_turntable`, `preview_fast`
+   - 시네마틱(Phase 1~3): `cine_golden_hour`, `cine_anamorphic`, `cine_storm`, `cine_epic_exterior`
+   - 모델링 진단 / NPR: `modeling_catchlight` (`zebra` + `curvature` 최적화), `ink_wash_drama`, `stylized_cel`, `dark_fantasy_rim`
+   - 어떤 프리셋이든 명시한 필드(`quality`, `tonemap_mode`, `lens`, `atmosphere`, `terrain`, `bloom` 등)로 부분 덮어쓰기 가능.
+2. **CPU vs GPU 렌더 (`renderer`: `"cpu"` | `"gpu"` | `"auto"`)**:
+   - `"cpu"`(기본): VRAM 0B, 1스레드=멀티스레드 비트 결정론.
+   - `"gpu"`/`"auto"`: 동적 FFI OpenGL 4.3/3.3+ + HW H.264 가속(`h264_nvenc`→`h264_mf`→`h264_videotoolbox`→`libx264`→`mpeg4`). 미사용 기능(구름/지형/인스턴싱 등)은 지연 컴파일되어 오버헤드 0%.
+3. **시네마틱 환경 & 재질**:
+   - `tonemap_mode`: `"aces"` / `"agx"` / `"hable"`, `lens`: `motion_blur`, `halation`, `distortion`, `anamorphic_streaks`, `anamorphic_ghosts`, `dof_anamorphic`, `edge_blur`, `grade`.
+   - `atmosphere`: `sun_elevation_deg`, 3D 볼류메트릭 구름(`clouds`), `volumetric_scatter`.
+   - `terrain`: Log-polar 절차적 지형(`preset`: `alpine`/`canyon`/`valley`/`dunes`, `bake_shadows`).
+   - `instances`: GPU 인스턴싱 스캐터(`scatter`), 명시 `transforms`, `wind_sway`, `crown_shadow`.
+   - `material_overrides`: `match`(`*`/`?`), 14종 절차적 `preset`(`hero_metal`, `foliage`, `concrete_wet`, `brushed_steel`, `weathered_wall` 등), `glint_cap`, `emissive`.
+4. **범용 게임 VFX & 자동 트리거 (`trigger`)**:
+   - `vfx_trails[]` (`bone` 또는 `from_bone`+`to_bone`), `vfx_particles[]` (`sparks`, `dust`, `embers`, `rain`, `smoke`, `ink_puff`, `ring`, `bolt`, `decal`, `mesh`), `ghost_trail[]`, `impact_frames[]` (`impact_flash` / `shockwave_warp`), `vfx_fluid_2d`, `custom_shader`.
+   - `trigger.kind`: `"on_contact"`, `"on_hitstop"`, `"bone_speed_above"` 지정 시 Speed-Ramp(`time_scale_keys`) 및 리타이밍에 자동 동기화.
+5. **진단 센서 (`visual_readability`)**: `shot` 완료 후 `figure_ground_contrast`, `vfx_occlusion_ratio`, `highlight_clipping_pct`를 측정해 저대비/가림 시 `warnings`/`hints` 리포트(No Silent Override).
+
+---
+
+## 대표 레시피
+
+### 레시피 5 — AI 영상기(WAN/VACE/Flow/Kling)용 다중 AOV + 카메라워크 (`shot`)
+```json
+{
+  "op": "shot",
+  "actors": [
+    { "model": "hero.glb", "clip": "Slash", "offset": [0, 0, 0] },
+    { "model": "env_stage.glb", "offset": [0, 0, 0] }
+  ],
+  "output": "cut01.mp4",
+  "width": 1280,
+  "height": 720,
+  "fps": 30,
+  "quality": "balanced",
+  "look_preset": "cinematic_agx",
+  "camera_keys": [
+    { "frame": 0, "pos": [2.2, 1.4, 3.0], "target": [0, 1.0, 0], "fov_deg": 38, "curve": "ease_in_out" },
+    { "frame": 29, "pos": [1.0, 1.2, 2.0], "target": [0, 1.0, 0], "fov_deg": 32 }
+  ],
+  "shake": { "frame": 12, "duration_f": 5, "amplitude": 0.04 },
+  "passes": ["rgb", "alpha", "depth", "normal", "mask", "pose2d"],
+  "audio": "slash_sfx.wav",
+  "codec": "h264"
+}
+```
+
+### 레시피 11 — 비트 타임라인 + 120Hz 물리 + 정사영 팔로우 (`shot`)
+- `actors[].beats` + `spring_chains` + `cloth_sway` + `camera: {"projection":"ortho", ...}` + `follow_actor` + `chapters`.
+
+### 레시피 13 — 범용 VFX (`bolt`·`decal`·커스텀 PNG 텍스처)
+- 푸른 코어 + 어두운 `edge_color` + `noise: 0.75`로 어둠 번개 리본, `bolt`에 `jitter=0, branches=0, flicker_hz=0`이면 직선 레이저, `decal` + `noise: 0` + PNG `texture` + `spin_deg_s`로 회전 마법진을 만든다.

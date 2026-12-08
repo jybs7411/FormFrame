@@ -205,8 +205,38 @@ fn surface_tile(
     }
     img
 }
-fn review_film(j: &J, w: usize, h: usize, m: &Model) -> R<Option<crate::film::Film>> {
-    if matches!(j["quality"].s(), Ok("high" | "balanced"))
+fn review_passes(j: &J) -> R<Vec<String>> {
+    if j["passes"] == J::Null {
+        return Ok(vec!["rgb".to_owned()]);
+    }
+    let items = j["passes"].items()?;
+    if items.is_empty() {
+        return fail("passes cannot be empty");
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let name = item.s()?;
+        if !matches!(name, "rgb" | "zebra" | "curvature") {
+            return fail("review passes must be rgb, zebra, or curvature");
+        }
+        if out.iter().any(|existing: &String| existing == name) {
+            return fail("duplicate pass in passes");
+        }
+        out.push(name.to_owned());
+    }
+    Ok(out)
+}
+
+fn review_film(
+    j: &J,
+    w: usize,
+    h: usize,
+    m: &Model,
+    passes: &[String],
+) -> R<Option<crate::film::Film>> {
+    let has_diag = passes.iter().any(|p| p != "rgb");
+    if has_diag
+        || matches!(j["quality"].s(), Ok("high" | "balanced"))
         || j["lighting"].s().is_ok_and(|s| s != "legacy")
         || [
             "look_preset",
@@ -215,6 +245,8 @@ fn review_film(j: &J, w: usize, h: usize, m: &Model) -> R<Option<crate::film::Fi
             "color_balance",
             "vignette",
             "grain",
+            "lens",
+            "atmosphere",
             "contact_shadows",
             "shadows",
             "ssao",
@@ -245,7 +277,7 @@ fn review_film(j: &J, w: usize, h: usize, m: &Model) -> R<Option<crate::film::Fi
         if film.transparent {
             return fail("transparent background requires shot PNG output");
         }
-        if m.footprint() + film.working_bytes(w, h, &["rgb".into()]) + w * h * 24 > 275_000_000 {
+        if m.footprint() + film.working_bytes(w, h, passes) + w * h * 24 > 275_000_000 {
             return fail("review panel exceeds working memory budget");
         }
         Ok(Some(film))
@@ -263,9 +295,10 @@ fn review_tile(
     style: Style,
     film: Option<&crate::film::Film>,
     frame: usize,
+    pass: &str,
 ) -> Image {
     if let Some(film) = film {
-        crate::shot::panel(m, points, cam, materials, world, style, film, frame)
+        crate::shot::panel_pass(m, points, cam, materials, world, style, film, frame, pass)
     } else {
         surface_tile(m, points, cam, materials, world, style)
     }
@@ -363,11 +396,12 @@ fn render_start(m: &Model, j: &J, pose: ReviewPose, s: usize, out: &Path) -> R<J
     if !(3 * 32..=6144).contains(&tw) {
         return fail("invalid composite width");
     }
-    dimensions(tw, s)?;
-    let film = review_film(j, tw.div_ceil(3), s, m)?;
-    let mut sheet = Image::new(tw, s);
+    let passes = review_passes(j)?;
+    let th = s * passes.len();
+    dimensions(tw, th)?;
+    let film = review_film(j, tw.div_ceil(3), s, m, &passes)?;
+    let mut sheet = Image::new(tw, th);
     let mut panels = vec![];
-    let mut x = 0;
     let mut cams = vec![];
     for (i, name) in ["side", "q45", "front"].into_iter().enumerate() {
         let width = tw / 3 + usize::from(i < tw % 3);
@@ -392,22 +426,26 @@ fn render_start(m: &Model, j: &J, pose: ReviewPose, s: usize, out: &Path) -> R<J
     } else {
         None
     };
+    let mut x = 0;
     for mut c in cams {
         c.ppm = ppm;
-        sheet.paste(
-            x,
-            0,
-            &review_tile(
-                m,
-                &points,
-                &c,
-                materials.as_ref(),
-                &w,
-                Style::from(j, false),
-                film.as_ref(),
-                j["frame"].opt_u(0)?,
-            ),
-        );
+        for (row_idx, pass) in passes.iter().enumerate() {
+            sheet.paste(
+                x,
+                row_idx * s,
+                &review_tile(
+                    m,
+                    &points,
+                    &c,
+                    materials.as_ref(),
+                    &w,
+                    Style::from(j, false),
+                    film.as_ref(),
+                    j["frame"].opt_u(0)?,
+                    pass,
+                ),
+            );
+        }
         panels.push(c.calibration(x));
         x += c.w;
         crate::tick()?
@@ -443,8 +481,9 @@ fn render_start(m: &Model, j: &J, pose: ReviewPose, s: usize, out: &Path) -> R<J
     }
     Ok(obj([
         ("width", num(tw)),
-        ("height", num(s)),
+        ("height", num(th)),
         ("views", num(3)),
+        ("passes", arr(passes.iter().map(|p| st(p)))),
         ("height_fraction", J::Num(height * ppm / s as f64)),
         ("textures", num(materials.as_ref().map_or(0, |v| v.count()))),
     ]))
@@ -481,45 +520,50 @@ fn render_sheet(
     if cols == 0 || cols > 32 {
         return fail("columns range 1..32");
     }
-    dimensions(cols * s, s)?;
+    let passes = review_passes(j)?;
+    let tile_h = s * passes.len();
+    dimensions(cols * s, tile_h)?;
     let rows = count.div_ceil(cols);
     let materials = if j["appearance"].s().ok() == Some("material") {
         Some(crate::material::Materials::load(m, j)?)
     } else {
         None
     };
-    let film = review_film(j, s, s, m)?;
-    let mut png = Png::new(out, cols * s, rows * s)?;
-    let mut band = Image::new(cols * s, s);
+    let film = review_film(j, s, s, m, &passes)?;
+    let mut png = Png::new(out, cols * s, rows * tile_h)?;
+    let mut band = Image::new(cols * s, tile_h);
     crate::parallel::ordered(
         count,
-        workspace(m, 1, s)
-            + film
-                .as_ref()
-                .map_or(0, |f| f.working_bytes(s, s, &["rgb".into()])),
+        workspace(m, 1, s) + film.as_ref().map_or(0, |f| f.working_bytes(s, s, &passes)),
         |i| {
             let frame = frames[i];
             let t = frame as f64 / fps;
             let world = clip.world(m, t);
-            let mut panel = review_tile(
-                m,
-                &skin(m, &world),
-                &cam,
-                materials.as_ref(),
-                &world,
-                Style::from(j, false),
-                film.as_ref(),
-                frame,
-            );
+            let pts = skin(m, &world);
+            let mut tile_img = Image::new(s, tile_h);
+            for (p_idx, pass) in passes.iter().enumerate() {
+                let sub = review_tile(
+                    m,
+                    &pts,
+                    &cam,
+                    materials.as_ref(),
+                    &world,
+                    Style::from(j, false),
+                    film.as_ref(),
+                    frame,
+                    pass,
+                );
+                tile_img.paste(0, p_idx * s, &sub);
+            }
             let mut phase = "";
             for p in phases {
                 if p["from"].u()? <= frame {
                     phase = p["name"].s()?
                 }
             }
-            panel.label(4, 4, &format!("F{frame}  {t:.2} S"));
-            panel.label(4, 14, phase);
-            Ok(panel)
+            tile_img.label(4, 4, &format!("F{frame}  {t:.2} S"));
+            tile_img.label(4, 14, phase);
+            Ok(tile_img)
         },
         |i, panel| {
             let col = i % cols;
@@ -527,7 +571,7 @@ fn render_sheet(
             if col + 1 == cols || i + 1 == count {
                 png.rows(&band)?;
                 if i + 1 < count {
-                    band = Image::new(cols * s, s)
+                    band = Image::new(cols * s, tile_h)
                 }
             }
             Ok(())
@@ -925,7 +969,8 @@ fn compare(
             )
         }
     }
-    let film = review_film(j, s, s, m)?;
+    let passes = review_passes(j)?;
+    let film = review_film(j, s, s, m, &passes)?;
     let materials = if j["appearance"].s().ok() == Some("material") {
         Some(crate::material::Materials::load(m, j)?)
     } else {
@@ -1047,9 +1092,7 @@ fn compare(
         crate::parallel::ordered(
             count,
             workspace(m, clips.len(), s)
-                + film
-                    .as_ref()
-                    .map_or(0, |f| f.working_bytes(s, s, &["rgb".into()])),
+                + film.as_ref().map_or(0, |f| f.working_bytes(s, s, &passes)),
             |i| {
                 let mut canvas = Image::new(width, 2 * s);
                 let t = i as f64 / fps;
@@ -1108,6 +1151,7 @@ fn compare(
                                 Style::from(j, false),
                                 film.as_ref(),
                                 i,
+                                &passes[0],
                             ),
                         )
                     }

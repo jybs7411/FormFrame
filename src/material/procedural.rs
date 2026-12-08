@@ -167,6 +167,9 @@ enum Shader {
     BrushedMetal,
     PaintedMetal,
     BuildingFacade,
+    WeatheredMetal,
+    Terrain,
+    Foliage,
 }
 #[derive(Clone, Default)]
 pub(super) struct Finish {
@@ -182,6 +185,7 @@ pub(super) struct Finish {
     wear: Option<f64>,
     wetness: Option<f64>,
     dado_height: Option<f64>,
+    glint_cap: Option<f64>,
     pub(super) unlit: Option<bool>,
     pub(super) erosion_map: Option<String>,
     pub(super) erosion: Option<f64>,
@@ -254,9 +258,27 @@ pub(crate) struct GpuFinishDesc {
     pub wear: Option<f64>,
     pub wetness: Option<f64>,
     pub dado_height: Option<f64>,
+    pub glint_cap: Option<f64>,
     pub npr: NprOverride,
 }
 impl Finish {
+    pub(super) fn set_terrain(
+        &mut self,
+        ground: [f64; 3],
+        rock: [f64; 3],
+        strata: f64,
+        snow_line: f64,
+    ) {
+        self.shader = Shader::Terrain;
+        self.color = Some(ground);
+        self.secondary_color = Some(rock);
+        self.rough = Some(0.88);
+        self.metal = Some(0.0);
+        self.strength = Some(0.38);
+        self.scale = Some(1.0);
+        self.wear = Some(strata);
+        self.dado_height = Some(snow_line);
+    }
     pub(super) fn gpu_desc(&self) -> GpuFinishDesc {
         let shader_id = match self.shader {
             Shader::Standard => 0,
@@ -271,6 +293,9 @@ impl Finish {
             Shader::BrushedMetal => 9,
             Shader::PaintedMetal => 10,
             Shader::BuildingFacade => 11,
+            Shader::WeatheredMetal => 12,
+            Shader::Terrain => 13,
+            Shader::Foliage => 14,
         };
         GpuFinishDesc {
             shader_id,
@@ -285,6 +310,7 @@ impl Finish {
             wear: self.wear,
             wetness: self.wetness,
             dado_height: self.dado_height,
+            glint_cap: self.glint_cap,
             npr: self.npr,
         }
     }
@@ -390,6 +416,26 @@ impl Finish {
                     self.scale = Some(2.5);
                     self.sheen = Some(0.35);
                 }
+                "hero_metal" => {
+                    self.shader = Shader::WeatheredMetal;
+                    self.color = Some([0.46, 0.49, 0.53]);
+                    self.rough = Some(0.32);
+                    self.metal = Some(0.55);
+                    self.strength = Some(0.18);
+                    self.scale = Some(1.5);
+                    self.wear = Some(0.45);
+                    self.glint_cap = Some(3.2);
+                }
+                "foliage" => {
+                    self.shader = Shader::Foliage;
+                    self.rough = Some(0.58);
+                    self.metal = Some(0.0);
+                    self.sheen = Some(0.15);
+                    self.strength = Some(0.08);
+                    self.scale = Some(1.0);
+                    self.wear = Some(0.45);
+                    self.npr.sss = Some((0.35, [0.55, 0.85, 0.25]));
+                }
                 _ => return fail("unknown material preset; check tool describe"),
             }
         }
@@ -407,6 +453,9 @@ impl Finish {
                 "brushed_metal" => Shader::BrushedMetal,
                 "painted_metal" => Shader::PaintedMetal,
                 "building_facade" => Shader::BuildingFacade,
+                "weathered_metal" => Shader::WeatheredMetal,
+                "terrain" => Shader::Terrain,
+                "foliage" => Shader::Foliage,
                 _ => return fail("unknown material shader"),
             };
         }
@@ -419,11 +468,13 @@ impl Finish {
             ("wear", &mut self.wear),
             ("wetness", &mut self.wetness),
             ("dado_height", &mut self.dado_height),
+            ("glint_cap", &mut self.glint_cap),
         ] {
             if j[key] != J::Null {
                 let x = j[key].f()?;
                 if x < 0.
                     || (key == "bump_scale" && x == 0.)
+                    || (key == "glint_cap" && x > 32.)
                     || (matches!(key, "roughness" | "metallic" | "sheen" | "wear" | "wetness")
                         && x > 1.)
                 {
@@ -646,10 +697,16 @@ impl Finish {
             Shader::BrushedMetal => (0.28, 0.92, 0.08, 0.),
             Shader::PaintedMetal => (0.42, 0.38, 0.30, 0.02),
             Shader::BuildingFacade => (0.88, 0.04, 0.30, 0.),
+            Shader::WeatheredMetal => (0.32, 0.55, 0.18, 0.),
+            Shader::Terrain => (0.88, 0.0, 0.38, 0.),
+            Shader::Foliage => (0.58, 0.0, 0.08, 0.15),
         };
         surface.rough = self.rough.unwrap_or(rough);
         surface.metal = self.metal.unwrap_or(metal);
         surface.sheen = self.sheen.unwrap_or(sheen);
+        if let Some(gc) = self.glint_cap {
+            surface.glint_cap = gc;
+        }
         if !matches!(
             self.shader,
             Shader::Wood
@@ -661,6 +718,9 @@ impl Finish {
                 | Shader::BrushedMetal
                 | Shader::PaintedMetal
                 | Shader::BuildingFacade
+                | Shader::WeatheredMetal
+                | Shader::Terrain
+                | Shader::Foliage
         ) {
             return;
         }
@@ -1367,6 +1427,148 @@ impl Finish {
                             }
                         }
                     }
+                }
+            }
+            Shader::WeatheredMetal => {
+                let seam_at = |qq: V| {
+                    let uu = qq.dot(axes.0);
+                    let vv = qq.dot(axes.1);
+                    let ju = ((uu / 1.4) - (uu / 1.4).round()).abs() * 1.4;
+                    let jv = ((vv / 1.8) - (vv / 1.8).round()).abs() * 1.8;
+                    (ju.min(jv) / 0.012).clamp(0.0, 1.0)
+                };
+                let seam = seam_at(q);
+                let row_id = (v / 1.8).floor();
+                let below = (v / 1.8 - row_id).clamp(0.0, 1.0);
+                let drip = smoothstep(0.54, 0.80, noise(V(u * 4.2, row_id * 2.7, q.2 * 0.5)))
+                    * smoothstep(0.65, 0.0, below);
+                let rust_run = smoothstep(0.58, 0.78, noise(V(u * 1.1, row_id, 0.4)))
+                    * smoothstep(0.75, 0.0, below);
+                let rust_bleed = smoothstep(0.62, 0.80, noise(V(u * 6.5, v * 2.1, 1.7)))
+                    * smoothstep(0.45, 0.0, below);
+                let grime = (wear * (0.45 * drip + 0.25 * (1.0 - seam))).clamp(0.0, 0.85);
+                let rust = (wear * (0.72 * rust_run + 0.55 * rust_bleed)).clamp(0.0, 0.90);
+                let dust = if orig_n.1 > 0.45 {
+                    wear * smoothstep(0.45, 0.75, orig_n.1) * 0.32
+                } else {
+                    0.0
+                };
+                let (grain, grain_g) = if need_bump {
+                    fbm_grad(q * 6.0)
+                } else {
+                    (fbm(q * 6.0), V::default())
+                };
+                let tone = (0.90 + 0.16 * grain) * (0.58 + 0.42 * seam) * (1.0 - grime * 0.50);
+                let rust_col = [
+                    base_color[0] * 0.68 + 0.22 * rust_bleed,
+                    base_color[1] * 0.39 + 0.08 * rust_bleed,
+                    base_color[2] * 0.22,
+                ];
+                let dust_col = [0.44, 0.40, 0.34];
+                let rgb = std::array::from_fn(|k| {
+                    let c0 = base_color[k] * tone;
+                    let c1 = c0 + (rust_col[k] - c0) * rust;
+                    (c1 + (dust_col[k] - c1) * dust).clamp(0.0, 1.0)
+                });
+                let rough_val =
+                    (base_rough + rust * 0.52 + grime * 0.25 + dust * 0.40).clamp(0.14, 0.95);
+                let metal_val =
+                    (base_metal * (1.0 - rust * 0.90) * (1.0 - dust * 0.65)).clamp(0.0, 1.0);
+                let dh_dq = if need_bump {
+                    let eps = 0.004;
+                    let sdt = (seam_at(q + t * eps) - seam) / eps;
+                    let sdb = (seam_at(q + b * eps) - seam) / eps;
+                    grain_g * (0.0012 * 6.0) + (t * sdt + b * sdb) * 0.0024
+                } else {
+                    V::default()
+                };
+                Eval {
+                    rgb,
+                    rough: rough_val,
+                    dh_dq,
+                    metal: Some(metal_val),
+                    emit: None,
+                }
+            }
+            Shader::Terrain => {
+                let steep = smoothstep(0.32, 0.72, 1.0 - orig_n.1);
+                let bed_warp = noise(world_p * 0.015) * 6.0;
+                let z_bed = world_p.1
+                    + 16.0 * (world_p.0 * 0.0019).sin()
+                    + 10.0 * (world_p.2 * 0.0016).sin()
+                    + bed_warp;
+                let form = noise(V(z_bed * 0.0085, world_p.0 * 0.0004, world_p.2 * 0.0004));
+                let led = 0.5
+                    + 0.5
+                        * (std::f64::consts::TAU
+                            * (z_bed / 28.0
+                                + 0.25 * noise(V(world_p.0 * 0.003, 0.0, world_p.2 * 0.003))))
+                        .sin();
+                let band_mod = (0.88 + 0.18 * form + (0.08 * led - 0.04)) * wear + (1.0 - wear);
+                let soil_det = 0.84 + 0.30 * fbm(world_p * 0.16);
+                let soil_rgb = [
+                    base_color[0] * soil_det,
+                    base_color[1] * soil_det,
+                    base_color[2] * soil_det,
+                ];
+                let rock_src = self.secondary_color.unwrap_or([0.34, 0.30, 0.25]);
+                let varnish = 1.0
+                    - 0.24
+                        * smoothstep(0.60, 0.90, steep)
+                        * smoothstep(
+                            0.45,
+                            0.80,
+                            noise(V(world_p.0 * 0.08, world_p.1 * 0.01, world_p.2 * 0.08)),
+                        );
+                let rock_rgb = rock_src.map(|c| c * band_mod * varnish);
+                let mut rgb =
+                    std::array::from_fn(|k| soil_rgb[k] + (rock_rgb[k] - soil_rgb[k]) * steep);
+                let mut rough_val = base_rough + steep * 0.05;
+                let snow_line = self.dado_height.unwrap_or(0.0);
+                if snow_line > 1.0 {
+                    let ragged = (fbm(V(world_p.0 * 0.006, 0.0, world_p.2 * 0.006)) - 0.5) * 45.0;
+                    let snow_h = snow_line + ragged;
+                    let snow = smoothstep(snow_h - 14.0, snow_h + 18.0, world_p.1)
+                        * smoothstep(0.42, 0.72, orig_n.1);
+                    let snow_col = [0.70, 0.72, 0.76];
+                    for (k, c) in rgb.iter_mut().enumerate() {
+                        *c = *c + (snow_col[k] - *c) * snow;
+                    }
+                    rough_val = rough_val + (0.62 - rough_val) * snow;
+                }
+                let dh_dq = if need_bump {
+                    fbm_grad(world_p * 0.24).1 * 0.0018
+                } else {
+                    V::default()
+                };
+                Eval {
+                    rgb,
+                    rough: rough_val.clamp(0.1, 0.98),
+                    dh_dq,
+                    metal: Some(0.0),
+                    emit: None,
+                }
+            }
+            Shader::Foliage => {
+                let h0 = noise(world_p * 4.5 + V(1.3, 0.7, -2.1));
+                let br = 0.82 + 0.36 * h0;
+                let warm = wear * smoothstep(0.55, 0.90, h0) * 0.45;
+                let rgb = [
+                    (base_color[0] * br * (1.0 + warm * 0.35)).clamp(0.0, 1.0),
+                    (base_color[1] * br * (1.0 - warm * 0.12)).clamp(0.0, 1.0),
+                    (base_color[2] * br * (1.0 - warm * 0.35)).clamp(0.0, 1.0),
+                ];
+                let dh_dq = if need_bump {
+                    fbm_grad(q * 7.5).1 * 0.0012
+                } else {
+                    V::default()
+                };
+                Eval {
+                    rgb,
+                    rough: (base_rough + (h0 - 0.5) * 0.18).clamp(0.35, 0.92),
+                    dh_dq,
+                    metal: Some(0.0),
+                    emit: None,
                 }
             }
             _ => unreachable!(),

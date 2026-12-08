@@ -38,10 +38,12 @@
 - `src/shot.rs` — Multi-actor animation evaluation, 16-row horizontal strip Visibility-Buffer opaque rasterizer, transparent back-to-front blending, range-culled parallel shadow maps, `png_seq` / H.264 MP4 output:
   - `src/shot/camera.rs` — `View` projection (`perspective` / `ortho`), `camera` / `camera_keys` / `shake` / `follow_actor`, `tracks_only`, and glTF/Unity camera + light track export.
   - `src/shot/screen_fx.rs` — HDR mip chain, screen-space GI (`ssgi`), screen-space reflections (`ssr`), and volumetric local light scattering (`add_volumetric_scatter`).
-- `src/film.rs` — Post-processing & grading (`ssaa`, SSAO, contact shadows, AgX/ACES tonemapping, bloom, DoF, `color_balance`, `vignette`, `grain`, `chromatic_aberration`, `sharpen`, exponential `fog`):
-  - `src/film/presets.rs` — Zero-runtime-cost `apply_look_preset` expansion (`studio_pbr`, `cinematic_agx`, `night_interior`, `daylight_exterior`, `clay_turntable`, `preview_fast`).
-  - `src/film/sky.rs` — Procedural sky gradient, horizon glow, domain-warped FBM clouds, and starfield renderer.
-- `src/material.rs` + `src/material/procedural.rs` — glTF PBR texture sampling + 12 UV-free world-space procedural shaders and 12 `material_overrides[].preset` shorthands.
+- `src/film.rs` — Post-processing & grading (`ssaa`, SSAO, contact shadows, AgX/ACES/Hable tonemapping, `lens` anamorphic chain & depth-aware `motion_blur`, bloom, DoF, `color_balance`, `vignette`, `grain`, `chromatic_aberration`, `sharpen`, exponential `fog`):
+  - `src/film/presets.rs` — Zero-runtime-cost `apply_look_preset` expansion (`studio_pbr`, `cinematic_agx`, `night_interior`, `daylight_exterior`, `clay_turntable`, `preview_fast`, `cine_golden_hour`, `cine_anamorphic`, `cine_storm`, `cine_epic_exterior`).
+  - `src/film/sky.rs` & `src/film/atmosphere.rs` — Procedural sky, Kasten-Young physical sun transmittance, GPU `64³` Perlin-Worley 3D cloud texture + baked `1024×512` volumetric cloud buffer, cloud ground shadows, and CPU fallback.
+- `src/environment.rs` — Log-polar procedural `terrain` heightfield builder with baked long-range sun shadows, and seeded `instances` scatter/transform loader.
+- `src/gpu/` — Zero-crate dynamic FFI OpenGL 4.3/3.3+ backend (`WGL`/`EGL`), lazy program compilation (`vol_sky_bake`, `atmosphere`, `mesh_instanced`, `shadow_instanced`), and `glDrawElementsInstanced` rendering.
+- `src/material.rs` + `src/material/procedural.rs` — glTF PBR texture sampling + 14 UV-free world-space procedural shaders (`weathered_metal`, `terrain`, `foliage`, etc.) and 14 `material_overrides[].preset` shorthands.
 - `src/render_types.rs` + `src/render_types/lighting.rs` — Orthographic calibration, `Style`, `Environment`, directional `Lights`, `LocalLight` / `LocalLights` (spot/point shadows, scatter, tube lights), and cross-platform H.264 encoder priority (`libx264` > `h264_mf` > `h264_videotoolbox` > `mpeg4`).
 - `src/shadow.rs`, `src/render.rs`, `src/edit.rs`, `src/vfx.rs`, `src/text.rs`, `src/audio.rs` — Perspective & cubemap shadow maps, review sheets (`start`/`compare`/`sheet`), `xfade` cutscene `edit`, ribbon trails/particles/hitstops, OS glyph rasterizer, WAV/BGM beat detector.
 

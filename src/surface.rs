@@ -180,6 +180,12 @@ impl Surface {
     pub fn penetration(&self, p: V) -> f64 {
         self.outward(p).len()
     }
+    pub fn signed_distance(&self, p: V) -> f64 {
+        let mut best = V(f64::INFINITY, 0., 0.);
+        self.nearest(p, &mut best);
+        let d = best.len();
+        if self.contains_union(p) { -d } else { d }
+    }
     pub fn contains_union(&self, p: V) -> bool {
         if self.bb.distance(p) > 0. {
             return false;

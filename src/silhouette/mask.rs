@@ -136,37 +136,39 @@ pub fn foreground(
     Ok(mask)
 }
 
-pub(super) fn dist_map(mask: &[u8], s: usize) -> Vec<u16> {
-    let mut d: Vec<_> = mask
-        .iter()
-        .map(|&p| if p == 0 { (2 * s) as u16 } else { 0 })
-        .collect();
-    for y in 0..s {
-        for x in 0..s {
-            let i = y * s + x;
+pub(crate) fn dist_map_wh(mask: &[u8], w: usize, h: usize) -> Vec<u16> {
+    let cap = (w + h) as u16;
+    let mut d: Vec<_> = mask.iter().map(|&p| if p == 0 { cap } else { 0 }).collect();
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
             if x > 0 {
-                d[i] = d[i].min(d[i - 1] + 1);
+                d[i] = d[i].min(d[i - 1].saturating_add(1));
             }
             if y > 0 {
-                d[i] = d[i].min(d[i - s] + 1);
+                d[i] = d[i].min(d[i - w].saturating_add(1));
             }
         }
     }
-    for y in (0..s).rev() {
-        for x in (0..s).rev() {
-            let i = y * s + x;
-            if x + 1 < s {
-                d[i] = d[i].min(d[i + 1] + 1);
+    for y in (0..h).rev() {
+        for x in (0..w).rev() {
+            let i = y * w + x;
+            if x + 1 < w {
+                d[i] = d[i].min(d[i + 1].saturating_add(1));
             }
-            if y + 1 < s {
-                d[i] = d[i].min(d[i + s] + 1);
+            if y + 1 < h {
+                d[i] = d[i].min(d[i + w].saturating_add(1));
             }
         }
     }
     d
 }
 
-pub(super) fn packed(mask: &[u8]) -> Vec<u64> {
+pub(super) fn dist_map(mask: &[u8], s: usize) -> Vec<u16> {
+    dist_map_wh(mask, s, s)
+}
+
+pub(crate) fn packed(mask: &[u8]) -> Vec<u64> {
     mask.chunks(64)
         .map(|chunk| {
             chunk
@@ -176,7 +178,7 @@ pub(super) fn packed(mask: &[u8]) -> Vec<u64> {
         })
         .collect()
 }
-pub(super) fn iou(a: &[u64], b: &[u64]) -> f64 {
+pub(crate) fn iou(a: &[u64], b: &[u64]) -> f64 {
     let (mut intersection, mut union) = (0, 0);
     for (&x, &y) in a.iter().zip(b) {
         intersection += (x & y).count_ones();

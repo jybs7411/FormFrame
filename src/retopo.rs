@@ -3,7 +3,7 @@ use crate::{
     assemble::{Sample, accessor, nearest, tree},
     fail,
     json::*,
-    math::V,
+    math::{M, V},
     model::{Mesh, Model},
 };
 use std::{
@@ -120,25 +120,6 @@ impl Geometry {
             self.normals = ids.iter().map(|&i| self.normals[i]).collect()
         }
         self.p = ids.iter().map(|&i| self.p[i]).collect()
-    }
-    fn atlas(&mut self) {
-        self.normals = normals(&self.p, &self.f);
-        let ids: Vec<_> = self.f.iter().flatten().copied().collect();
-        self.remap(&ids);
-        let grid = (self.f.len() as f64).sqrt().ceil();
-        let mut uv = vec![];
-        for (i, f) in self.f.iter_mut().enumerate() {
-            *f = [3 * i, 3 * i + 1, 3 * i + 2];
-            for (u, v) in [(0.04, 0.04), (0.96, 0.04), (0.04, 0.96)] {
-                uv.push([
-                    ((i % grid as usize) as f64 + u) / grid,
-                    ((i / grid as usize) as f64 + v) / grid,
-                    0.,
-                    0.,
-                ])
-            }
-        }
-        self.set_uv(uv)
     }
     fn set_uv(&mut self, uv: Vec<[f64; 4]>) {
         self.attrs.retain(|a| a.name != "TEXCOORD_0");
@@ -1163,6 +1144,129 @@ impl Geometry {
     }
 }
 
+fn pack_uniform_uv_atlas(items: &mut [(&mut Geometry, M)]) {
+    struct TriBox {
+        item_idx: usize,
+        ti: usize,
+        rot: usize,
+        w: f64,
+        h: f64,
+        u2: f64,
+    }
+    let mut boxes = Vec::<TriBox>::new();
+    let mut uvs: Vec<Vec<[f64; 4]>> = Vec::with_capacity(items.len());
+    for (item_idx, (g, xf)) in items.iter_mut().enumerate() {
+        if g.normals.is_empty() {
+            g.normals = normals(&g.p, &g.f);
+        }
+        let ids: Vec<usize> = g.f.iter().flatten().copied().collect();
+        g.remap(&ids);
+        for (ti, f) in g.f.iter_mut().enumerate() {
+            *f = [3 * ti, 3 * ti + 1, 3 * ti + 2];
+            let pts = f.map(|vi| xf.pt(g.p[vi]));
+            let lens = [
+                (pts[1] - pts[0]).len(),
+                (pts[2] - pts[1]).len(),
+                (pts[0] - pts[2]).len(),
+            ];
+            let mut rot = 0usize;
+            if lens[1] > lens[rot] {
+                rot = 1;
+            }
+            if lens[2] > lens[rot] {
+                rot = 2;
+            }
+            let p0 = pts[rot];
+            let p1 = pts[(rot + 1) % 3];
+            let p2 = pts[(rot + 2) % 3];
+            let l0 = (p1 - p0).len();
+            let (w, h, u2) = if l0 > 1e-12 {
+                let u_axis = (p1 - p0) * (1.0 / l0);
+                let u2 = (p2 - p0).dot(u_axis).clamp(0.0, l0);
+                let h = ((p2 - p0) - u_axis * u2).len().max(1e-7);
+                (l0, h, u2)
+            } else {
+                (1e-6, 1e-6, 0.0)
+            };
+            boxes.push(TriBox {
+                item_idx,
+                ti,
+                rot,
+                w,
+                h,
+                u2,
+            });
+        }
+        uvs.push(vec![[0.0; 4]; g.f.len() * 3]);
+    }
+    if boxes.is_empty() {
+        return;
+    }
+    boxes.sort_by(|a, b| {
+        b.h.total_cmp(&a.h)
+            .then_with(|| b.w.total_cmp(&a.w))
+            .then_with(|| a.item_idx.cmp(&b.item_idx))
+            .then_with(|| a.ti.cmp(&b.ti))
+    });
+    let pad_ratio = (0.22 / (boxes.len().max(1) as f64).sqrt()).clamp(0.001, 0.004);
+    let max_w = boxes.iter().map(|b| b.w).fold(0.0_f64, f64::max);
+    let max_h = boxes.iter().map(|b| b.h).fold(0.0_f64, f64::max);
+    let total_box_area: f64 = boxes.iter().map(|b| b.w * b.h).sum();
+    let fits = |side: f64| -> Option<Vec<(f64, f64)>> {
+        let pad = side * pad_ratio;
+        let mut cx = pad;
+        let mut cy = pad;
+        let mut row_h = 0.0_f64;
+        let mut out = Vec::with_capacity(boxes.len());
+        for b in &boxes {
+            if cx + b.w + pad > side && cx > pad {
+                cy += row_h + pad;
+                cx = pad;
+                row_h = 0.0;
+            }
+            if cx + b.w + pad > side || cy + b.h + pad > side {
+                return None;
+            }
+            out.push((cx, cy));
+            cx += b.w + pad;
+            row_h = row_h.max(b.h);
+        }
+        if cy + row_h + pad <= side {
+            Some(out)
+        } else {
+            None
+        }
+    };
+    let mut lo = max_w.max(max_h).max(1e-6);
+    let mut hi = (total_box_area.sqrt() * 2.0 + max_w + max_h).max(lo * 2.0);
+    while fits(hi).is_none() {
+        hi *= 2.0;
+    }
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        if fits(mid).is_some() {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let placements = fits(hi).expect("atlas side fit");
+    let inv_l = 1.0 / hi;
+    for (b, (ox, oy)) in boxes.iter().zip(placements) {
+        let corners = [
+            [(ox) * inv_l, (oy) * inv_l, 0.0, 0.0],
+            [(ox + b.w) * inv_l, (oy) * inv_l, 0.0, 0.0],
+            [(ox + b.u2) * inv_l, (oy + b.h) * inv_l, 0.0, 0.0],
+        ];
+        for (k, uv) in corners.into_iter().enumerate() {
+            uvs[b.item_idx][3 * b.ti + ((b.rot + k) % 3)] = uv;
+        }
+    }
+    for ((g, _), uv) in items.iter_mut().zip(uvs) {
+        g.set_uv(uv);
+    }
+}
+
 fn external(g: &mut Geometry, mode: &str, j: &J, target: usize, unwrap: bool, dst: &Path) -> R<()> {
     let mut objfile = crate::Output::staged(dst.with_extension("input.obj").as_path(), "obj")?;
     {
@@ -1284,7 +1388,7 @@ fn external(g: &mut Geometry, mode: &str, j: &J, target: usize, unwrap: bool, ds
     Ok(())
 }
 // Rebuild referenced core glTF data. Unknown extensions may address tables by index.
-fn compact_buffers(doc: &mut J, bin: &[u8]) -> R<Vec<u8>> {
+pub(crate) fn compact_buffers(doc: &mut J, bin: &[u8]) -> R<Vec<u8>> {
     fn remap(id: &mut J, old: &[J], used: &mut BTreeMap<usize, usize>, new: &mut Vec<J>) -> R<()> {
         if *id == J::Null {
             return Ok(());
@@ -1488,48 +1592,74 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
             *uses.get_mut(mid).ok_or("invalid mesh reference")? += 1
         }
     }
+    struct NodeEntry {
+        node: usize,
+        mid: usize,
+        data: J,
+        prims: Vec<(usize, Geometry)>,
+    }
     let grid = (m.meshes.len() as f64).sqrt().ceil() as usize;
-    let mut chart = 0;
+    let mut entries = Vec::<NodeEntry>::with_capacity(group.len());
     for (node, meshes) in group {
         let mid = m.doc["nodes"].items()?[node]["mesh"].u()?;
-        let mut data = m.doc["meshes"].items()?[mid].clone();
-        if let J::Arr(ps) = &mut data["primitives"] {
-            for (mesh, prim) in meshes.iter().zip(ps) {
-                let mut g = Geometry::read(m, mesh, prim, skin)?;
-                let target =
-                    ((goal as f64 * g.f.len() as f64 / before as f64).round() as usize).max(1);
-                vb += g.p.len();
-                if mode == "skin_aware" {
-                    let opts = SimplifyOpts {
-                        target,
-                        protect,
-                        smooth_iters: iters,
-                        align_joint_loops,
-                        crease_angle_deg,
-                        split_creases,
-                        purify_slivers,
-                        edge_flip_iters,
-                        bone_axes: if align_joint_loops > 0.0 {
-                            mesh_bone_axes(m, mesh, &ws)
-                        } else {
-                            BTreeMap::new()
-                        },
-                    };
-                    let st = g.simplify(&opts)?;
-                    total_flips += st.edge_flips;
-                    taubin_iters = taubin_iters.max(st.taubin_iters);
-                    vol_before_sum += st.volume_before;
-                    vol_after_sum += st.volume_after;
-                    if unwrap {
-                        g.atlas()
-                    }
-                } else {
-                    external(&mut g, mode, j, target, unwrap, dst)?
-                }
-                if g.f.is_empty() {
-                    return fail("empty retopology result");
-                }
-                if unwrap && grid > 1 {
+        let data = m.doc["meshes"].items()?[mid].clone();
+        let ps = data["primitives"].list()?;
+        let mut prims = Vec::with_capacity(meshes.len());
+        for (pi, (mesh, prim)) in meshes.iter().zip(ps).enumerate() {
+            let mut g = Geometry::read(m, mesh, prim, skin)?;
+            let target = ((goal as f64 * g.f.len() as f64 / before as f64).round() as usize).max(1);
+            vb += g.p.len();
+            if mode == "skin_aware" {
+                let opts = SimplifyOpts {
+                    target,
+                    protect,
+                    smooth_iters: iters,
+                    align_joint_loops,
+                    crease_angle_deg,
+                    split_creases,
+                    purify_slivers,
+                    edge_flip_iters,
+                    bone_axes: if align_joint_loops > 0.0 {
+                        mesh_bone_axes(m, mesh, &ws)
+                    } else {
+                        BTreeMap::new()
+                    },
+                };
+                let st = g.simplify(&opts)?;
+                total_flips += st.edge_flips;
+                taubin_iters = taubin_iters.max(st.taubin_iters);
+                vol_before_sum += st.volume_before;
+                vol_after_sum += st.volume_after;
+            } else {
+                external(&mut g, mode, j, target, unwrap, dst)?
+            }
+            if g.f.is_empty() {
+                return fail("empty retopology result");
+            }
+            prims.push((pi, g));
+        }
+        entries.push(NodeEntry {
+            node,
+            mid,
+            data,
+            prims,
+        });
+    }
+    if mode == "skin_aware" && unwrap {
+        let mut pack_items: Vec<(&mut Geometry, M)> = entries
+            .iter_mut()
+            .flat_map(|e| {
+                let xf = ws[e.node];
+                e.prims.iter_mut().map(move |(_, g)| (g, xf))
+            })
+            .collect();
+        pack_uniform_uv_atlas(&mut pack_items);
+    }
+    let mut chart = 0;
+    for mut entry in entries {
+        if let J::Arr(ps) = &mut entry.data["primitives"] {
+            for (pi, mut g) in entry.prims {
+                if mode != "skin_aware" && unwrap && grid > 1 {
                     for a in g.attrs.iter_mut().filter(|a| a.name == "TEXCOORD_0") {
                         for uv in &mut a.values {
                             uv[0] = (uv[0] + (chart % grid) as f64) / grid as f64;
@@ -1540,22 +1670,22 @@ pub fn execute(m: &Model, j: &J) -> R<J> {
                 chart += 1;
                 va += g.p.len();
                 after += g.f.len();
-                g.write(&mut doc, &mut bin, prim)?;
+                g.write(&mut doc, &mut bin, &mut ps[pi])?;
             }
         }
-        uses[mid] -= 1;
-        let id = if uses[mid] == 0 {
+        uses[entry.mid] -= 1;
+        let id = if uses[entry.mid] == 0 {
             let J::Arr(ms) = &mut doc["meshes"] else {
                 return fail("missing meshes");
             };
-            ms[mid] = data;
-            mid
+            ms[entry.mid] = entry.data;
+            entry.mid
         } else {
-            doc["meshes"].push(data)?
+            doc["meshes"].push(entry.data)?
         };
         if let J::Arr(ns) = &mut doc["nodes"] {
-            ns[node]["mesh"] = num(id);
-            if !skin && let J::Obj(n) = &mut ns[node] {
+            ns[entry.node]["mesh"] = num(id);
+            if !skin && let J::Obj(n) = &mut ns[entry.node] {
                 n.remove("skin");
             }
         }

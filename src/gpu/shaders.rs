@@ -52,6 +52,67 @@ void main() {
 }
 "#;
 
+pub(crate) const SHADOW_INSTANCED_VS: &str = r#"#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 2) in vec2 a_uv0;
+layout(location = 3) in vec2 a_uv1;
+layout(location = 5) in vec4 a_inst_c0;
+layout(location = 6) in vec4 a_inst_c1;
+layout(location = 7) in vec4 a_inst_c2;
+layout(location = 8) in vec4 a_inst_c3;
+layout(location = 9) in vec4 a_inst_tint;
+
+uniform int u_mode; // 0 = directional ortho, 1 = perspective local
+uniform vec3 u_axis_r;
+uniform vec3 u_axis_u;
+uniform vec3 u_axis_k;
+uniform vec3 u_origin_lo;
+uniform vec2 u_scale;
+uniform vec2 u_size_span;
+uniform float u_near;
+uniform vec4 u_wind_params; // strength, time, gust_speed, height_scale
+uniform vec4 u_crown_ext;   // cx, cy, cz, radius
+
+out vec2 v_uv0;
+out vec2 v_uv1;
+out float v_local_z;
+
+void main() {
+    v_uv0 = a_uv0;
+    v_uv1 = a_uv1;
+    vec3 lp = a_pos;
+    if (u_wind_params.x > 0.0) {
+        float wf = smoothstep(0.05, 0.85, max(lp.y, 0.0) / max(u_wind_params.w, 0.4));
+        float gust = sin(dot(a_inst_c3.xz, vec2(0.11, 0.07)) - u_wind_params.y * u_wind_params.z + a_inst_tint.a * 6.2831853);
+        lp.x += (gust * 0.14 + 0.05 * sin(u_wind_params.y * 4.3 + lp.y * 3.1 + a_inst_tint.a * 17.0)) * u_wind_params.x * wf;
+        lp.z += (gust * 0.07) * u_wind_params.x * wf;
+    }
+    mat4 inst_m = mat4(a_inst_c0, a_inst_c1, a_inst_c2, a_inst_c3);
+    vec3 wp = (inst_m * vec4(lp, 1.0)).xyz;
+    vec3 q = wp - (u_mode == 0 ? vec3(0.0) : u_origin_lo);
+    if (u_mode == 0) {
+        float px = 2.0 + (dot(wp, u_axis_r) - u_origin_lo.x) * u_scale.x;
+        float py = 2.0 + (dot(wp, u_axis_u) - u_origin_lo.y) * u_scale.y;
+        float pz = dot(wp, u_axis_k) - u_origin_lo.z;
+        float ndc_x = (px / u_size_span.x) * 2.0 - 1.0;
+        float ndc_y = (py / u_size_span.x) * 2.0 - 1.0;
+        float nz = clamp(1.0 - (pz / max(u_size_span.y, 1e-4)), 0.0, 1.0);
+        v_local_z = pz;
+        gl_Position = vec4(ndc_x, ndc_y, nz * 2.0 - 1.0, 1.0);
+    } else {
+        float lx = dot(q, u_axis_r);
+        float ly = dot(q, u_axis_u);
+        float lz = dot(q, u_axis_k);
+        v_local_z = lz;
+        float tan_h = max(u_size_span.x, 0.05);
+        float f = u_size_span.y;
+        float n = u_near;
+        float clip_z = (lz * (f + n) - 2.0 * f * n) / max(f - n, 1e-4);
+        gl_Position = vec4(lx / tan_h, ly / tan_h, clip_z, lz);
+    }
+}
+"#;
+
 pub(crate) const SHADOW_FS: &str = r#"#version 330 core
 in vec2 v_uv0;
 in vec2 v_uv1;
@@ -379,7 +440,7 @@ vec3 shade_surface(
     int npr_ramp_mode, float npr_bands, float npr_param1, vec3 npr_tint,
     float npr_rim_str, float npr_rim_pow, vec3 npr_rim_col, float npr_rim_back,
     float npr_sss_wrap, vec3 npr_sss_col,
-    float visibility
+    float visibility, float glint_cap
 ) {
     float nv = clamp(dot(n, eye), 0.001, 1.0);
     vec3 key = u_lights_dir[0];
@@ -504,8 +565,17 @@ vec3 shade_surface(
     if (!npr_active) {
         vec3 fres = f0 + (1.0 - f0) * grazing;
         vec3 direct = visibility * nl * (u_lights_intensity[0] / 1.6) * u_lights_color[0];
+        vec3 dir_spec = fres * (direct * d_ggx / (4.0 * max(nv + nl - nv * nl, 0.03)));
+        vec3 ind_spec = fres * (env_col * surf_ao);
+        if (glint_cap > 0.0) {
+            float hs = max(dir_spec.r, max(dir_spec.g, dir_spec.b));
+            float knee = 1.0 / (1.0 + hs / glint_cap);
+            float nv_s = smoothstep(0.04, 0.30, nv);
+            dir_spec *= knee * mix(0.30, 1.0, nv_s);
+            ind_spec *= mix(0.45, 1.0, nv_s);
+        }
         return surf_base * (1.0 - surf_metal) * (ambient * ambient_gain + direct * 1.6 + fill)
-            + fres * (env_col * surf_ao + direct * d_ggx / (4.0 * max(nv + nl - nv * nl, 0.03)))
+            + dir_spec + ind_spec
             + surf_sheen * grazing * (ambient * ambient_gain + direct)
             + local_rgb
             + surf_emit;
@@ -590,6 +660,8 @@ layout(location = 5) out vec4 out_rt5; // emission
 
 uniform int u_has_backdrop;
 uniform sampler2D u_backdrop_tex;
+uniform int u_has_vol_sky;
+uniform sampler2D u_vol_sky_tex;
 uniform int u_transparent;
 uniform int u_has_floor;
 uniform float u_floor_y;
@@ -599,11 +671,27 @@ uniform vec3 u_scene_center;
 uniform float u_scene_radius;
 
 void main() {{
-    vec4 bg = u_transparent != 0
-        ? vec4(0.0, 0.0, 0.0, 0.0)
-        : (u_has_backdrop != 0
-            ? vec4(texture(u_backdrop_tex, vec2(v_uv.x, 1.0 - v_uv.y)).rgb, 0.0)
-            : vec4(0.0, 0.0, 0.0, 0.0));
+    float ff_x = gl_FragCoord.x;
+    float ff_y = u_view_size.y - gl_FragCoord.y;
+    float sx = (ff_x - u_view_size.x * 0.5) / u_view_focal;
+    float sy = (u_view_size.y * 0.5 - ff_y) / u_view_focal;
+    vec3 axis = u_view_right * sx + u_view_up * sy;
+    vec3 origin = u_view_ortho != 0 ? (u_view_eye + axis) : u_view_eye;
+    vec3 ray = u_view_ortho != 0 ? (-u_view_back) : (axis - u_view_back);
+
+    vec4 bg = vec4(0.0, 0.0, 0.0, 0.0);
+    if (u_transparent == 0) {{
+        if (u_has_vol_sky != 0) {{
+            vec3 rd = normalize(ray);
+            float az = atan(rd.x, rd.z);
+            float el = asin(clamp(rd.y, -1.0, 1.0));
+            float su = az / 6.28318530718 + 0.5;
+            float sv = clamp((el + 0.15) / (1.57079632679 + 0.15), 0.0, 1.0);
+            bg = vec4(texture(u_vol_sky_tex, vec2(su, sv)).rgb, 0.0);
+        }} else if (u_has_backdrop != 0) {{
+            bg = vec4(texture(u_backdrop_tex, vec2(v_uv.x, 1.0 - v_uv.y)).rgb, 0.0);
+        }}
+    }}
     out_rt0 = bg;
     out_rt1 = vec4(0.0);
     out_rt2 = vec4(1.0, 0.0, 0.0, 0.0);
@@ -613,13 +701,6 @@ void main() {{
 
     if (u_has_floor == 0) return;
 
-    float ff_x = gl_FragCoord.x;
-    float ff_y = u_view_size.y - gl_FragCoord.y;
-    float sx = (ff_x - u_view_size.x * 0.5) / u_view_focal;
-    float sy = (u_view_size.y * 0.5 - ff_y) / u_view_focal;
-    vec3 axis = u_view_right * sx + u_view_up * sy;
-    vec3 origin = u_view_ortho != 0 ? (u_view_eye + axis) : u_view_eye;
-    vec3 ray = u_view_ortho != 0 ? (-u_view_back) : (axis - u_view_back);
     if (ray.y >= -1e-8) return;
 
     float d = (u_floor_y - origin.y) / ray.y;
@@ -644,7 +725,7 @@ void main() {{
             p, wn, normalize(-ray),
             base_fl, 0.75, 0.0, 1.0, vec3(0.0), 0.04, 0.0,
             0, 0.0, 0.0, vec3(0.0), 0.0, 3.0, vec3(1.0), 0.35, 0.0, vec3(0.0),
-            lit
+            lit, 0.0
         );
         shaded = mix(bg.rgb, c, fade);
     }} else {{
@@ -690,6 +771,7 @@ out vec2 v_uv0;
 out vec2 v_uv1;
 out vec4 v_color;
 out float v_cam_z;
+out vec4 v_crown_info;
 
 void main() {
     v_world_pos = a_pos;
@@ -698,6 +780,7 @@ void main() {
     v_uv0 = a_uv0;
     v_uv1 = a_uv1;
     v_color = a_color;
+    v_crown_info = vec4(0.0);
 
     vec3 d = a_pos - u_view_eye;
     float cx = dot(d, u_view_right);
@@ -716,7 +799,96 @@ void main() {
         float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
         float far_d = max(u_view_range.y, 1.0);
-        float near_d = 0.001;
+        float near_d = far_d > 200.0 ? 0.05 : 0.001;
+        float clip_z_d = (cz_d * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
+        gl_Position = vec4(nx, ny, clip_z_d * (cz / cz_d), cz);
+    }
+}
+"#;
+
+pub(crate) const MESH_INSTANCED_VS: &str = r#"#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_norm;
+layout(location = 2) in vec2 a_uv0;
+layout(location = 3) in vec2 a_uv1;
+layout(location = 4) in vec4 a_color;
+layout(location = 5) in vec4 a_inst_c0;
+layout(location = 6) in vec4 a_inst_c1;
+layout(location = 7) in vec4 a_inst_c2;
+layout(location = 8) in vec4 a_inst_c3;
+layout(location = 9) in vec4 a_inst_tint;
+
+uniform vec3 u_view_eye;
+uniform vec3 u_view_right;
+uniform vec3 u_view_up;
+uniform vec3 u_view_back;
+uniform float u_view_focal;
+uniform vec2 u_view_size;
+uniform int u_view_ortho;
+uniform vec2 u_view_range;
+uniform float u_depth_bias_m;
+uniform vec4 u_wind_params; // strength, time, gust_speed, height_scale
+uniform vec4 u_crown_ext;   // cx, cy, cz, radius (>0 enables crown self-shadowing)
+
+out vec3 v_world_pos;
+out vec3 v_world_norm;
+out vec3 v_view_norm;
+out vec2 v_uv0;
+out vec2 v_uv1;
+out vec4 v_color;
+out float v_cam_z;
+out vec4 v_crown_info;
+
+void main() {
+    vec3 lp = a_pos;
+    if (u_wind_params.x > 0.0) {
+        float wf = smoothstep(0.05, 0.85, max(lp.y, 0.0) / max(u_wind_params.w, 0.4));
+        float gust = sin(dot(a_inst_c3.xz, vec2(0.11, 0.07)) - u_wind_params.y * u_wind_params.z + a_inst_tint.a * 6.2831853);
+        float cam_d = length(a_inst_c3.xyz - u_view_eye);
+        float flutter = 0.05 * sin(u_wind_params.y * 4.3 + lp.y * 3.1 + a_inst_tint.a * 17.0) * (1.0 - smoothstep(25.0, 120.0, cam_d));
+        lp.x += (gust * 0.14 + flutter) * u_wind_params.x * wf;
+        lp.z += (gust * 0.07) * u_wind_params.x * wf;
+    }
+    mat4 inst_m = mat4(a_inst_c0, a_inst_c1, a_inst_c2, a_inst_c3);
+    vec3 wp = (inst_m * vec4(lp, 1.0)).xyz;
+    mat3 m3 = mat3(inst_m);
+    float det = determinant(m3);
+    mat3 nmat = abs(det) > 1e-12 ? transpose(inverse(m3)) : m3;
+    vec3 wn = normalize(nmat * a_norm);
+
+    v_world_pos = wp;
+    v_world_norm = wn;
+    v_view_norm = vec3(dot(wn, u_view_right), dot(wn, u_view_up), -dot(wn, u_view_back));
+    v_uv0 = a_uv0;
+    v_uv1 = a_uv1;
+    v_color = a_color * vec4(a_inst_tint.rgb, 1.0);
+    if (u_crown_ext.w > 0.0) {
+        vec3 crown_c = (inst_m * vec4(u_crown_ext.xyz, 1.0)).xyz;
+        float s_max = max(length(a_inst_c0.xyz), max(length(a_inst_c1.xyz), length(a_inst_c2.xyz)));
+        float crown_r = max(u_crown_ext.w * s_max, 0.05);
+        v_crown_info = vec4(clamp((wp - crown_c) / crown_r, vec3(-1.0), vec3(1.0)), 1.0);
+    } else {
+        v_crown_info = vec4(0.0);
+    }
+
+    vec3 d = wp - u_view_eye;
+    float cx = dot(d, u_view_right);
+    float cy = dot(d, u_view_up);
+    float cz = -dot(d, u_view_back);
+    float cz_d = max(cz - u_depth_bias_m, 0.001);
+    v_cam_z = cz_d;
+
+    if (u_view_ortho != 0) {
+        float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
+        float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
+        float span = max(u_view_range.y * 2.0, 100.0);
+        float nz = (cz_d - 0.001) / span;
+        gl_Position = vec4(nx, ny, nz * 2.0 - 1.0, 1.0);
+    } else {
+        float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
+        float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
+        float far_d = max(u_view_range.y, 1.0);
+        float near_d = far_d > 200.0 ? 0.05 : 0.001;
         float clip_z_d = (cz_d * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
         gl_Position = vec4(nx, ny, clip_z_d * (cz / cz_d), cz);
     }
@@ -733,6 +905,7 @@ in vec2 v_uv0;
 in vec2 v_uv1;
 in vec4 v_color;
 in float v_cam_z;
+in vec4 v_crown_info;
 
 layout(location = 0) out vec4 out_rt0;
 layout(location = 1) out vec4 out_rt1;
@@ -758,6 +931,7 @@ uniform float u_ao_tex_strength;
 uniform vec3 u_mask_rgb;
 uniform float u_mask_id;
 uniform float u_hero_mask;
+uniform float u_glint_cap;
 
 uniform int u_has_tex[5];
 uniform int u_tex_uv[5];
@@ -1117,6 +1291,83 @@ vec4 eval_proc(
                 }}
             }}
         }}
+    }} else if (sh == 12) {{
+        // WeatheredMetal: panel seams, rain/soot drips, rust runs/bleeds, settled dust
+        float ju = abs(u / 1.4 - round(u / 1.4)) * 1.4;
+        float jv = abs(v / 1.8 - round(v / 1.8)) * 1.8;
+        float seam = clamp(min(ju, jv) / 0.012, 0.0, 1.0);
+        float row_id = floor(v / 1.8);
+        float below = clamp(v / 1.8 - row_id, 0.0, 1.0);
+        float drip = smoothstep(0.54, 0.80, ff_noise(vec3(u * 4.2, row_id * 2.7, q.z * 0.5))) * smoothstep(0.65, 0.0, below);
+        float rust_run = smoothstep(0.58, 0.78, ff_noise(vec3(u * 1.1, row_id, 0.4))) * smoothstep(0.75, 0.0, below);
+        float rust_bleed = smoothstep(0.62, 0.80, ff_noise(vec3(u * 6.5, v * 2.1, 1.7))) * smoothstep(0.45, 0.0, below);
+        float grime = clamp(wear * (0.45 * drip + 0.25 * (1.0 - seam)), 0.0, 0.85);
+        float rust = clamp(wear * (0.72 * rust_run + 0.55 * rust_bleed), 0.0, 0.90);
+        float dust = orig_n.y > 0.45 ? wear * smoothstep(0.45, 0.75, orig_n.y) * 0.32 : 0.0;
+        vec4 gr = need_bump ? ff_fbm_grad(q * 6.0) : vec4(ff_fbm(q * 6.0), 0.0, 0.0, 0.0);
+        float tone = (0.90 + 0.16 * gr.x) * (0.58 + 0.42 * seam) * (1.0 - grime * 0.50);
+        vec3 rust_col = vec3(base_color.r * 0.68 + 0.22 * rust_bleed, base_color.g * 0.39 + 0.08 * rust_bleed, base_color.b * 0.22);
+        vec3 c0 = base_color * tone;
+        vec3 c1 = mix(c0, rust_col, rust);
+        rgb = clamp(mix(c1, vec3(0.44, 0.40, 0.34), dust), 0.0, 1.0);
+        out_rough = clamp(base_rough + rust * 0.52 + grime * 0.25 + dust * 0.40, 0.14, 0.95);
+        out_metal = clamp(base_metal * (1.0 - rust * 0.90) * (1.0 - dust * 0.65), 0.0, 1.0);
+        has_new_metal = 1;
+        if (need_bump) {{
+            float eps = 0.004;
+            vec3 qp = q + t_ax * eps;
+            float up = dot(qp, ax0), vp = dot(qp, ax1);
+            float sp = clamp(min(abs(up / 1.4 - round(up / 1.4)) * 1.4, abs(vp / 1.8 - round(vp / 1.8)) * 1.8) / 0.012, 0.0, 1.0);
+            vec3 qb = q + b_ax * eps;
+            float ub = dot(qb, ax0), vb = dot(qb, ax1);
+            float sb = clamp(min(abs(ub / 1.4 - round(ub / 1.4)) * 1.4, abs(vb / 1.8 - round(vb / 1.8)) * 1.8) / 0.012, 0.0, 1.0);
+            dh_dq = gr.yzw * (0.0012 * 6.0) + (t_ax * ((sp - seam) / eps) + b_ax * ((sb - seam) / eps)) * 0.0024;
+        }}
+    }} else if (sh == 13) {{
+        // Terrain: bedded strata, footprint-faded sine ledges, desert varnish, ragged snow line
+        float steep = smoothstep(0.32, 0.72, 1.0 - orig_n.y);
+        float bed_warp = ff_noise(world_p * 0.015) * 6.0;
+        float z_bed = world_p.y + 16.0 * sin(world_p.x * 0.0019) + 10.0 * sin(world_p.z * 0.0016) + bed_warp;
+        float form = ff_noise(vec3(z_bed * 0.0085, world_p.x * 0.0004, world_p.z * 0.0004));
+        float led = 0.5 + 0.5 * sin(6.28318530718 * (z_bed / 28.0 + 0.25 * ff_noise(vec3(world_p.x * 0.003, 0.0, world_p.z * 0.003))));
+        float fade_led = 1.0 - smoothstep(1.5, 4.0, fwidth(world_p.y));
+        float band_mod = (0.88 + 0.18 * form + (0.08 * led - 0.04) * fade_led) * wear + (1.0 - wear);
+        float soil_det = 0.84 + 0.30 * ff_fbm(world_p * 0.16);
+        vec3 soil_rgb = base_color * soil_det;
+        vec3 rock_src = has_sec ? sec_color : vec3(0.34, 0.30, 0.25);
+        float varnish = 1.0 - 0.24 * smoothstep(0.60, 0.90, steep) * smoothstep(0.45, 0.80, ff_noise(vec3(world_p.x * 0.08, world_p.y * 0.01, world_p.z * 0.08)));
+        vec3 rock_rgb = rock_src * band_mod * varnish;
+        rgb = mix(soil_rgb, rock_rgb, steep);
+        out_rough = base_rough + steep * 0.05;
+        if (dado_height > 1.0) {{
+            float ragged = (ff_fbm(vec3(world_p.x * 0.006, 0.0, world_p.z * 0.006)) - 0.5) * 45.0;
+            float snow_h = dado_height + ragged;
+            float snow = smoothstep(snow_h - 14.0, snow_h + 18.0, world_p.y) * smoothstep(0.42, 0.72, orig_n.y);
+            rgb = mix(rgb, vec3(0.70, 0.72, 0.76), snow);
+            out_rough = mix(out_rough, 0.62, snow);
+        }}
+        if (need_bump) {{
+            vec4 tg = ff_fbm_grad(world_p * 0.24);
+            dh_dq = tg.yzw * 0.0018;
+        }}
+        out_metal = 0.0;
+        has_new_metal = 1;
+    }} else if (sh == 14) {{
+        // Foliage: per-cluster hue/brightness shift + micro bump
+        float h0 = ff_noise(world_p * 4.5 + vec3(1.3, 0.7, -2.1));
+        float br = 0.82 + 0.36 * h0;
+        float warm = wear * smoothstep(0.55, 0.90, h0) * 0.45;
+        rgb = clamp(vec3(
+            base_color.r * br * (1.0 + warm * 0.35),
+            base_color.g * br * (1.0 - warm * 0.12),
+            base_color.b * br * (1.0 - warm * 0.35)
+        ), 0.0, 1.0);
+        out_rough = clamp(base_rough + (h0 - 0.5) * 0.18, 0.35, 0.92);
+        out_metal = 0.0;
+        has_new_metal = 1;
+        if (need_bump) {{
+            dh_dq = ff_fbm_grad(q * 7.5).yzw * 0.0012;
+        }}
     }}
 
     if (need_bump) {{
@@ -1168,7 +1419,15 @@ void main() {{
         float s2 = smoothstep(0.63, 0.73, a_in);
         alpha = clamp(u_alpha_bands.x * s0 + (u_alpha_bands.y - u_alpha_bands.x) * s1 + (u_alpha_bands.z - u_alpha_bands.y) * s2, 0.0, 1.0);
     }}
-    if (u_alpha_cut > 0.0 && alpha < u_alpha_cut) discard;
+    if (u_alpha_cut > 0.0) {{
+        float test_a = alpha;
+        if (u_proc_shader == 14 && u_has_tex[0] != 0) {{
+            vec2 duv = fwidth(sel_uv(u_tex_uv[0])) * 256.0;
+            float mip = max(0.0, log2(max(length(duv), 1.0)));
+            test_a *= 1.0 + mip * 0.28;
+        }}
+        if (test_a < u_alpha_cut) discard;
+    }}
     float blend_a = clamp(alpha, 0.0, 1.0);
     if (u_is_blend != 0 && blend_a <= 0.0) discard;
 
@@ -1227,6 +1486,9 @@ void main() {{
         else if (u_proc_shader == 9) {{ r_def = 0.28; m_def = 0.92; b_def = 0.08; }}
         else if (u_proc_shader == 10) {{ r_def = 0.42; m_def = 0.38; b_def = 0.30; s_def = 0.02; }}
         else if (u_proc_shader == 11) {{ r_def = 0.88; m_def = 0.04; b_def = 0.30; }}
+        else if (u_proc_shader == 12) {{ r_def = 0.32; m_def = 0.55; b_def = 0.18; }}
+        else if (u_proc_shader == 13) {{ r_def = 0.88; m_def = 0.0; b_def = 0.38; }}
+        else if (u_proc_shader == 14) {{ r_def = 0.58; m_def = 0.0; b_def = 0.08; s_def = 0.15; }}
         rough = u_proc_flags.x != 0 ? u_proc_params0.x : r_def;
         metal = u_proc_flags.y != 0 ? u_proc_params0.y : m_def;
         sheen = u_proc_flags.w != 0 ? u_proc_params1.x : s_def;
@@ -1254,6 +1516,16 @@ void main() {{
     if (final_vn.z < 0.0) final_vn = -final_vn;
 
     float vis = dir_shadow_vis(v_world_pos, wn);
+    if (v_crown_info.w > 0.5) {{
+        vec3 sd_c = normalize(u_lights_dir[0]);
+        vec3 p_c = v_crown_info.xyz;
+        float b_c = dot(p_c, sd_c);
+        float c_c = dot(p_c, p_c) - 1.0;
+        float tl = max(0.0, -b_c + sqrt(max(b_c * b_c - c_c, 0.0)));
+        float crown_vis = mix(0.24, 1.0, exp(-2.0 * tl));
+        vis *= crown_vis;
+        ao *= mix(0.62, 1.0, crown_vis);
+    }}
     vec3 rgb = vec3(0.0);
     if (u_pbr != 0) {{
         if (u_unlit != 0) {{
@@ -1263,7 +1535,7 @@ void main() {{
                 v_world_pos, wn, eye, surf_base, rough, metal, ao, emit, diel, sheen,
                 u_npr_ramp, u_npr_bands, u_npr_param1, u_npr_tint,
                 u_npr_rim.x, u_npr_rim.y, u_npr_rim_col, u_npr_rim.z,
-                u_npr_sss_wrap, u_npr_sss_col, vis
+                u_npr_sss_wrap, u_npr_sss_col, vis, u_glint_cap
             );
         }}
     }} else {{
@@ -2231,6 +2503,210 @@ void main() {
 }
 "#;
 
+pub(crate) const DOF_ANAMORPHIC_FS: &str = r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_hdr;
+
+uniform sampler2D u_hdr;
+uniform sampler2D u_rt1;
+uniform float u_focus;
+uniform float u_aperture;
+uniform float u_max_rad;
+uniform float u_oval_x;
+uniform float u_edge_blur;
+uniform vec2 u_size;
+
+void main() {
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    vec4 c0 = texelFetch(u_hdr, px, 0);
+    vec2 p = (gl_FragCoord.xy / u_size) * 2.0 - 1.0;
+    float r2_e = p.x * p.x + p.y * p.y * 0.26;
+    float edge_coc = u_edge_blur * smoothstep(0.28, 1.22, r2_e);
+    float iz = abs(texelFetch(u_rt1, px, 0).w);
+    float d0 = iz > 0.0 ? 1.0 / iz : 1e6;
+    float dof_coc = (iz > 0.0 && u_aperture > 0.0)
+        ? abs(d0 - u_focus) * u_aperture * 8.0 / max(d0, 0.1)
+        : 0.0;
+    float coc = min(dof_coc + edge_coc, u_max_rad);
+    if (coc < 0.35) {
+        out_hdr = c0;
+        return;
+    }
+    vec3 sum = c0.rgb;
+    float wt = 1.0;
+    const float GOLDEN_ANGLE = 2.39996323;
+    for (int k = 0; k < 32; k++) {
+        float frac = sqrt((float(k) + 0.5) / 32.0);
+        float ang = float(k) * GOLDEN_ANGLE;
+        ivec2 sx = px + ivec2(round(cos(ang) * u_oval_x * coc * frac), round(sin(ang) * coc * frac));
+        if (sx.x < 0 || sx.y < 0 || sx.x >= int(u_size.x) || sx.y >= int(u_size.y)) continue;
+        float siz = abs(texelFetch(u_rt1, sx, 0).w);
+        float ds = siz > 0.0 ? 1.0 / siz : 1e6;
+        if (ds < d0 - 0.1) continue;
+        sum += texelFetch(u_hdr, sx, 0).rgb;
+        wt += 1.0;
+    }
+    out_hdr = vec4(sum / wt, c0.a);
+}
+"#;
+
+pub(crate) const MOTION_BLUR_FS: &str = r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_hdr;
+
+uniform sampler2D u_hdr;
+uniform sampler2D u_rt1;
+uniform vec2 u_size;
+uniform vec3 u_cur_eye;
+uniform vec3 u_cur_right;
+uniform vec3 u_cur_up;
+uniform vec3 u_cur_back;
+uniform float u_cur_focal;
+uniform vec3 u_prev_eye;
+uniform vec3 u_prev_right;
+uniform vec3 u_prev_up;
+uniform vec3 u_prev_back;
+uniform float u_prev_focal;
+uniform float u_shutter;
+uniform int u_samples;
+uniform float u_max_px;
+
+void main() {
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    vec4 c0 = texelFetch(u_hdr, px, 0);
+    float iz = abs(texelFetch(u_rt1, px, 0).w);
+    vec2 half_sz = u_size * 0.5;
+    float sx = gl_FragCoord.x - half_sz.x;
+    float sy = gl_FragCoord.y - half_sz.y;
+    float d0 = iz > 0.0 ? 1.0 / iz : 1e4;
+    vec3 wp;
+    if (iz > 0.0) {
+        wp = u_cur_eye + u_cur_right * (sx * d0 / u_cur_focal) + u_cur_up * (sy * d0 / u_cur_focal) - u_cur_back * d0;
+    } else {
+        vec3 dir = normalize(u_cur_right * (sx / u_cur_focal) + u_cur_up * (sy / u_cur_focal) - u_cur_back);
+        wp = u_cur_eye + dir * 1e4;
+    }
+    vec3 dp = wp - u_prev_eye;
+    float px_c = dot(dp, u_prev_right);
+    float py_c = dot(dp, u_prev_up);
+    float pz_c = -dot(dp, u_prev_back);
+    if (pz_c <= 0.01) {
+        out_hdr = c0;
+        return;
+    }
+    vec2 prev_px = half_sz + vec2(px_c, py_c) * (u_prev_focal / pz_c);
+    vec2 vel = (gl_FragCoord.xy - prev_px) * u_shutter;
+    float vlen = length(vel);
+    if (vlen < 0.35) {
+        out_hdr = c0;
+        return;
+    }
+    if (vlen > u_max_px) {
+        vel *= u_max_px / vlen;
+    }
+    float ign = fract(52.9829189 * fract(0.06711056 * float(px.x) + 0.00583715 * (u_size.y - 1.0 - float(px.y))));
+    float zc = iz > 0.0 ? d0 : 1e6;
+    vec3 acc = vec3(0.0);
+    float ws = 0.0;
+    int samp = clamp(u_samples, 4, 32);
+    for (int i = 0; i < 32; i++) {
+        if (i >= samp) break;
+        float t = (float(i) + ign) / float(samp) - 0.5;
+        ivec2 sp = ivec2(floor(gl_FragCoord.xy + vel * t));
+        if (sp.x < 0 || sp.y < 0 || sp.x >= int(u_size.x) || sp.y >= int(u_size.y)) continue;
+        float siz = abs(texelFetch(u_rt1, sp, 0).w);
+        float zs = siz > 0.0 ? 1.0 / siz : 1e6;
+        if (zs < zc * 0.93) continue;
+        acc += texelFetch(u_hdr, sp, 0).rgb;
+        ws += 1.0;
+    }
+    out_hdr = vec4(ws > 0.5 ? acc / ws : c0.rgb, c0.a);
+}
+"#;
+
+pub(crate) const STREAKS_FS: &str = r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_hdr;
+
+uniform sampler2D u_hdr;
+uniform sampler2D u_rt1;
+uniform vec2 u_size;
+uniform float u_streaks;
+uniform float u_ghosts;
+uniform int u_tone;
+uniform int u_tone_mode;
+uniform int u_tonemap_sky;
+
+vec3 agx_tm_s(vec3 rgb) {
+    mat3 inset = mat3(
+        0.84248, 0.04233, 0.04238,
+        0.07843, 0.87847, 0.07843,
+        0.07922, 0.07917, 0.87914
+    );
+    mat3 outset = mat3(
+        1.19688, -0.05290, -0.05297,
+        -0.09802, 1.15190, -0.09804,
+        -0.09903, -0.09896, 1.15107
+    );
+    vec3 v = clamp((log2(max(inset * rgb, vec3(1e-10))) + 12.47393) / 16.5, 0.0, 1.0);
+    vec3 v2 = v * v;
+    vec3 v4 = v2 * v2;
+    vec3 sig = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
+    return pow(max(outset * sig, vec3(0.0)), vec3(2.2));
+}
+
+float hable_s(float x) {
+    return ((x * (0.15 * x + 0.05) + 0.004) / (x * (0.15 * x + 0.50) + 0.06)) - 0.02 / 0.30;
+}
+
+vec3 tone_sky(vec3 rgb) {
+    if (u_tone == 0) return rgb;
+    if (u_tone_mode == 1) return agx_tm_s(rgb);
+    if (u_tone_mode == 2) {
+        vec3 x = clamp(rgb * 1.9, vec3(0.0), vec3(1e15));
+        float w = hable_s(11.2);
+        return clamp(vec3(hable_s(x.r), hable_s(x.g), hable_s(x.b)) / w, 0.0, 1.0);
+    }
+    vec3 v = clamp(rgb, vec3(0.0), vec3(1e15));
+    return clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), 0.0, 1.0);
+}
+
+vec3 hi_sample(vec2 uv, float lod) {
+    vec3 c = min(textureLod(u_hdr, clamp(uv, 0.0, 1.0), lod).rgb, vec3(14.0));
+    float peak = max(c.r, max(c.g, c.b));
+    float gain = max(1.0 - 1.6 / max(peak, 1e-12), 0.0);
+    return c * gain;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    vec4 c0 = texelFetch(u_hdr, px, 0);
+    float iz = abs(texelFetch(u_rt1, px, 0).w);
+    vec2 uv = gl_FragCoord.xy / u_size;
+    vec3 add = vec3(0.0);
+    if (u_streaks > 0.0) {
+        vec3 s = vec3(0.0);
+        float ws = 0.0;
+        for (int i = -8; i <= 8; i++) {
+            float fi = float(i);
+            float w = exp(-0.045 * fi * fi);
+            float ox = fi * (4.0 / max(u_size.x, 1.0)) * (1.0 + 0.35 * abs(fi));
+            s += hi_sample(vec2(uv.x + ox, uv.y), 2.0) * w;
+            ws += w;
+        }
+        add += (s / max(ws, 1e-4)) * vec3(0.86, 0.94, 1.12) * u_streaks;
+    }
+    if (u_ghosts > 0.0) {
+        vec2 n = uv - vec2(0.5);
+        float vig = clamp(1.0 - dot(n, n) * 2.2, 0.0, 1.0);
+        vec3 g1 = hi_sample(vec2(0.5) - n * 0.65, 3.0) * vec3(0.68, 0.92, 1.18);
+        vec3 g2 = hi_sample(vec2(0.5) - n * 1.25, 3.0) * vec3(1.15, 0.84, 0.66) * 0.7;
+        add += (g1 + g2) * vig * u_ghosts;
+    }
+    out_hdr = vec4(c0.rgb + ((iz > 0.0 || u_tonemap_sky != 0) ? add : tone_sky(add)), c0.a);
+}
+"#;
+
 pub(crate) const BLOOM_EXTRACT_FS: &str = r#"#version 330 core
 in vec2 v_uv;
 layout(location = 0) out vec4 out_hdr;
@@ -2285,16 +2761,27 @@ uniform int u_pack_readability;
 uniform int u_has_bloom;
 uniform sampler2D u_bloom_tex;
 uniform float u_bloom_intensity;
+uniform float u_bloom_level_scale;
+uniform float u_halation;
 
 uniform int u_pbr;
 uniform int u_exposure_done_in_bloom;
 uniform float u_exposure;
 uniform int u_tone;
-uniform int u_agx;
+uniform int u_tone_mode;
+uniform int u_tonemap_sky;
 uniform int u_has_balance;
 uniform vec3 u_lift;
 uniform vec3 u_gamma;
 uniform vec3 u_gain;
+uniform int u_has_cine_grade;
+uniform int u_split_tone;
+uniform vec3 u_warm_hi;
+uniform vec3 u_cool_sh;
+uniform float u_shadow_str;
+uniform float u_black_lift;
+uniform float u_contrast;
+uniform float u_saturation;
 uniform int u_has_vignette;
 uniform vec3 u_vignette;
 uniform int u_has_grain;
@@ -2321,9 +2808,18 @@ vec3 agx_tm(vec3 rgb) {
     return pow(max(outset * sig, vec3(0.0)), vec3(2.2));
 }
 
+float hable_tm(float x) {
+    return ((x * (0.15 * x + 0.05) + 0.004) / (x * (0.15 * x + 0.50) + 0.06)) - 0.02 / 0.30;
+}
+
 vec3 tone_color(vec3 rgb) {
     if (u_tone == 0) return rgb;
-    if (u_agx != 0) return agx_tm(rgb);
+    if (u_tone_mode == 1) return agx_tm(rgb);
+    if (u_tone_mode == 2) {
+        vec3 x = clamp(rgb * 1.9, vec3(0.0), vec3(1e15));
+        float w = hable_tm(11.2);
+        return clamp(vec3(hable_tm(x.r), hable_tm(x.g), hable_tm(x.b)) / w, 0.0, 1.0);
+    }
     vec3 v = clamp(rgb, vec3(0.0), vec3(1e15));
     return clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), 0.0, 1.0);
 }
@@ -2341,14 +2837,41 @@ void main() {
     if (u_pbr != 0 && u_exposure_done_in_bloom == 0 && z > 0.0) {
         c *= u_exposure;
     }
-    if (u_has_bloom != 0) {
-        vec3 halo = texture(u_bloom_tex, uv).rgb * u_bloom_intensity;
-        c += (z > 0.0) ? halo : tone_color(halo);
+    if (u_has_bloom != 0 || u_halation > 0.0) {
+        vec3 raw_halo = texture(u_bloom_tex, uv).rgb * u_bloom_level_scale;
+        vec3 halo = vec3(0.0);
+        if (u_has_bloom != 0) {
+            halo += raw_halo * u_bloom_intensity;
+        }
+        if (u_halation > 0.0) {
+            halo += vec3(1.0, 0.33, 0.12) * max(raw_halo - vec3(0.35), vec3(0.0)) * u_halation;
+        }
+        c += (z > 0.0 || u_tonemap_sky != 0) ? halo : tone_color(halo);
     }
     if (u_pbr != 0) {
-        if (z > 0.0) c = tone_color(c);
+        if (z > 0.0 || u_tonemap_sky != 0) c = tone_color(c);
         if (u_has_balance != 0) {
             c = pow(max(c + (u_lift - 1.0) * (1.0 - c), vec3(0.0)), 1.0 / u_gamma) * u_gain;
+        }
+        if (u_has_cine_grade != 0) {
+            float l = clamp(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+            if (u_split_tone != 0) {
+                float hi_t = smoothstep(0.12, 0.70, l);
+                float sh_t = (1.0 - smoothstep(0.0, 0.38, l)) * u_shadow_str;
+                c *= mix(vec3(1.0), u_warm_hi, hi_t);
+                c = mix(c, c * u_cool_sh, sh_t);
+            }
+            if (u_black_lift > 0.0) {
+                c = c * (1.0 - u_black_lift) + u_black_lift * vec3(0.9, 1.0, 1.2);
+            }
+            if (u_contrast > 0.0) {
+                vec3 cl = clamp(c, 0.0, 1.0);
+                c = mix(c, cl * cl * (3.0 - 2.0 * cl), u_contrast);
+            }
+            if (abs(u_saturation - 1.0) > 1e-5) {
+                float l2 = dot(c, vec3(0.2126, 0.7152, 0.0722));
+                c = mix(vec3(l2), c, u_saturation);
+            }
         }
         if (u_has_vignette != 0) {
             float ff_y = u_size.y - (uv.y * u_size.y);
@@ -2395,6 +2918,7 @@ uniform sampler2D u_rt2; // b = hero_mask
 uniform vec2 u_size;
 uniform float u_ca;
 uniform float u_sharpen;
+uniform float u_distortion;
 
 // Up to 4 active impacts: flash or shockwave
 uniform int u_has_flash;
@@ -2415,7 +2939,13 @@ uniform float u_shock_ca;
 void main() {
     vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y); // flip Y so glReadPixels is top-down
     vec2 texel = 1.0 / u_size;
-    vec3 col = texture(u_tex, uv).rgb;
+    vec2 base_uv = uv;
+    if (abs(u_distortion) > 1e-5) {
+        vec2 d = (uv - vec2(0.5)) * 2.0;
+        float r2d = d.x * d.x + d.y * d.y * 0.26;
+        base_uv = clamp(vec2(0.5) + (uv - vec2(0.5)) * (1.0 + u_distortion * r2d), 0.0, 1.0);
+    }
+    vec3 col = texture(u_tex, base_uv).rgb;
 
     if (u_ca > 0.0) {
         vec2 ff_uv = vec2(v_uv.x, 1.0 - v_uv.y);
@@ -2425,17 +2955,17 @@ void main() {
         float dy = (ff_y - u_size.y * 0.5) / (u_size.y * 0.5);
         float r2 = dx * dx + dy * dy;
         vec2 shift = vec2(dx, -dy) * (r2 * u_ca * 1.4) * texel;
-        col.r = texture(u_tex, clamp(uv - shift, 0.0, 1.0)).r;
-        col.b = texture(u_tex, clamp(uv + shift, 0.0, 1.0)).b;
+        col.r = texture(u_tex, clamp(base_uv - shift, 0.0, 1.0)).r;
+        col.b = texture(u_tex, clamp(base_uv + shift, 0.0, 1.0)).b;
     }
 
     if (u_sharpen > 0.0) {
         float gain = u_sharpen * 0.85;
         float lc = dot(col, vec3(0.2126, 0.7152, 0.0722));
-        float l0 = dot(texture(u_tex, clamp(uv - vec2(texel.x, 0.0), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
-        float l1 = dot(texture(u_tex, clamp(uv + vec2(texel.x, 0.0), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
-        float l2 = dot(texture(u_tex, clamp(uv - vec2(0.0, texel.y), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
-        float l3 = dot(texture(u_tex, clamp(uv + vec2(0.0, texel.y), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
+        float l0 = dot(texture(u_tex, clamp(base_uv - vec2(texel.x, 0.0), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
+        float l1 = dot(texture(u_tex, clamp(base_uv + vec2(texel.x, 0.0), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
+        float l2 = dot(texture(u_tex, clamp(base_uv - vec2(0.0, texel.y), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
+        float l3 = dot(texture(u_tex, clamp(base_uv + vec2(0.0, texel.y), 0.0, 1.0)).rgb, vec3(0.2126, 0.7152, 0.0722));
         float delta = clamp((lc - 0.25 * (l0 + l1 + l2 + l3)) * gain, -28.0 / 255.0, 28.0 / 255.0);
         col = clamp(col + delta, 0.0, 1.0);
     }
@@ -2477,9 +3007,265 @@ void main() {
         col = mix(col, clamp(target, 0.0, 1.0), clamp(u_flash_strength, 0.0, 1.0));
     }
 
-    out_rgba = vec4(col, texture(u_tex, uv).a);
+    out_rgba = vec4(col, texture(u_tex, base_uv).a);
 }
 "#;
+
+pub(crate) fn vol_sky_bake_fs() -> String {
+    format!(
+        r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_sky;
+
+{GLSL_COMMON_NOISE}
+
+uniform sampler3D u_cloud_noise_3d;
+uniform vec3 u_sun_dir;
+uniform vec3 u_sun_color;
+uniform int u_has_clouds;
+uniform vec4 u_cloud_p0; // coverage, erosion, alto, cirrus
+uniform vec4 u_cloud_p1; // storm, shadow_strength, seed, time_offset
+
+float hg_phase(float cos_t, float g) {{
+    float g2 = g * g;
+    float d = max(1.0 + g2 - 2.0 * g * cos_t, 0.01);
+    return (1.0 - g2) / (12.566370614 * d * sqrt(d));
+}}
+
+vec3 dir_haze(vec3 rd, vec3 sd, vec3 sc) {{
+    vec2 h = normalize(vec2(sd.x, sd.z) + vec2(1e-6, 0.0));
+    vec2 r = normalize(vec2(rd.x, rd.z) + vec2(1e-6, 0.0));
+    float sa = clamp(dot(h, r), 0.0, 1.0);
+    return mix(vec3(0.60, 0.67, 0.75), vec3(1.04, 0.935, 0.78) * sc, sa * sa * 0.92);
+}}
+
+float weather_cov(vec2 xz, float cov_param, float seed, float time_off) {{
+    vec2 p = xz + vec2(time_off * 18.0 + seed * 131.0, seed * 97.0);
+    vec2 wq = p * 0.00018;
+    float c0 = ff_fbm(vec3(wq.x, 0.0, wq.y));
+    float wl = ff_fbm(vec3(wq.x * 0.37 + 0.71, 0.5, wq.y * 0.37 + 0.23));
+    float merged = max(c0, smoothstep(0.42, 0.80, wl) * 0.55);
+    return clamp((merged - (0.68 - cov_param * 0.42)) / 0.28, 0.0, 1.0);
+}}
+
+float sample_cloud_density(vec3 p, float cov_param, float erosion, float seed, float time_off) {{
+    float h_frac = clamp((p.y - 1200.0) / 1400.0, 0.0, 1.0);
+    float h_prof = smoothstep(0.0, 0.14, h_frac) * smoothstep(1.0, 0.35, h_frac);
+    if (h_prof <= 0.001) return 0.0;
+    float cov = weather_cov(p.xz, cov_param, seed, time_off);
+    if (cov <= 0.001) return 0.0;
+    vec3 uvw = (p + vec3(time_off * 18.0 + seed * 41.0, 0.0, seed * 29.0)) * vec3(1.0 / 3200.0, 1.0 / 1800.0, 1.0 / 3200.0);
+    vec4 n3 = texture(u_cloud_noise_3d, uvw);
+    float base_n = n3.r;
+    float det_n = n3.g * 0.625 + n3.b * 0.25 + n3.a * 0.125;
+    float d = cov * h_prof * (0.45 + 0.65 * base_n) - erosion * (1.0 - det_n) * 0.48;
+    return clamp(d, 0.0, 1.0);
+}}
+
+void main() {{
+    float az = (v_uv.x - 0.5) * 6.28318530718;
+    float el = mix(-0.15, 1.57079632679, v_uv.y);
+    float ce = cos(el);
+    vec3 rd = normalize(vec3(sin(az) * ce, sin(el), cos(az) * ce));
+    vec3 sd = normalize(u_sun_dir);
+    vec3 sc = u_sun_color;
+    float storm = u_cloud_p1.x;
+
+    float zenith_t = pow(clamp(rd.y, 0.0, 1.0), 0.45);
+    vec3 haze_col = dir_haze(rd, sd, sc);
+    vec3 zenith_col = vec3(0.14 * (1.0 - storm * 0.45), 0.26 * (1.0 - storm * 0.42), 0.52 * (1.0 - storm * 0.30));
+    vec3 sky = mix(haze_col * 0.85, zenith_col, zenith_t);
+    float cos_t = clamp(dot(rd, sd), -1.0, 1.0);
+    float mie = hg_phase(cos_t, 0.72) * 0.65 + hg_phase(cos_t, 0.96) * 0.35;
+    sky += sc * mie * 0.75 * (1.0 - storm * 0.55);
+    if (cos_t > 0.9992) {{
+        float disc = clamp((cos_t - 0.9992) / 0.0007, 0.0, 1.0);
+        sky += sc * disc * 9.0 * (1.0 - storm * 0.8);
+    }}
+
+    if (u_has_clouds != 0 && rd.y > 0.006) {{
+        float cov_p = u_cloud_p0.x;
+        float ero_p = u_cloud_p0.y;
+        float alto_p = u_cloud_p0.z;
+        float cir_p = u_cloud_p0.w;
+        float seed = u_cloud_p1.z;
+        float t_off = u_cloud_p1.w;
+
+        // High cirrus wisps (9.5 km)
+        if (cir_p > 0.01) {{
+            float tc = 9500.0 / max(rd.y, 0.05);
+            vec2 cp = rd.xz * tc * 0.00011 + vec2(seed * 7.3 + t_off * 0.002, seed * 3.1);
+            float cn = ff_fbm(vec3(cp.x * 2.4, 0.2, cp.y * 0.7));
+            float ca = smoothstep(0.56 - cir_p * 0.22, 0.84, cn) * smoothstep(0.01, 0.14, rd.y) * 0.42;
+            vec3 ccol = mix(haze_col, sc * 1.1, 0.55);
+            sky = mix(sky, ccol, ca * (1.0 - storm * 0.5));
+        }}
+
+        // Second altocumulus deck (5.8 km)
+        if (alto_p > 0.01) {{
+            float ta = 5800.0 / max(rd.y, 0.05);
+            vec2 ap = rd.xz * ta * 0.00024 + vec2(seed * 19.1 + t_off * 0.004, seed * 11.7);
+            float an = ff_fbm(vec3(ap.x, 0.8, ap.y));
+            float aa = smoothstep(0.58 - alto_p * 0.28, 0.82, an) * smoothstep(0.01, 0.16, rd.y) * 0.58;
+            vec3 acol = mix(vec3(0.24, 0.28, 0.36) * (1.0 - storm * 0.4), sc * 0.95, 0.45 + 0.4 * hg_phase(cos_t, 0.65));
+            sky = mix(sky, acol, aa);
+        }}
+
+        // Main raymarched volumetric cumulus (1.2 km .. 2.6 km)
+        if (cov_p > 0.01) {{
+            float sy = max(rd.y, 0.035);
+            float t0 = 1200.0 / sy;
+            float t1 = min(2600.0 / sy, 28000.0);
+            const int STEPS = 28;
+            float dt = (t1 - t0) / float(STEPS);
+            float ign = fract(52.9829189 * fract(0.06711056 * gl_FragCoord.x + 0.00583715 * gl_FragCoord.y));
+            vec3 acc = vec3(0.0);
+            float trans = 1.0;
+            for (int i = 0; i < STEPS; i++) {{
+                if (trans < 0.02) break;
+                float t = t0 + (float(i) + ign) * dt;
+                vec3 p = rd * t;
+                float d = sample_cloud_density(p, cov_p, ero_p, seed, t_off);
+                if (d > 0.002) {{
+                    float tau = 0.0;
+                    for (int ls = 1; ls <= 4; ls++) {{
+                        float lt = float(ls) * 140.0;
+                        tau += sample_cloud_density(p + sd * lt, cov_p, ero_p, seed, t_off) * 140.0 * 0.0055;
+                    }}
+                    float ms = 0.0, a = 1.0, b = 1.0, c = 1.0;
+                    for (int k = 0; k < 4; k++) {{
+                        float ph = mix(hg_phase(cos_t, 0.62 * c), hg_phase(cos_t, -0.22 * c), 0.42) + 0.025 * hg_phase(cos_t, 0.86 * c);
+                        ms += a * exp(-tau * b) * (0.55 + 0.45 * ph);
+                        a *= 0.52; b *= 0.38; c *= 0.55;
+                    }}
+                    ms /= 2.05;
+                    float powder = 1.0 - exp(-d * 4.5);
+                    float h_in = clamp((p.y - 1200.0) / 1400.0, 0.0, 1.0);
+                    vec3 amb = mix(vec3(0.30, 0.34, 0.42), vec3(0.84, 0.88, 0.95), h_in) * (1.0 - storm * 0.45);
+                    vec3 light = sc * (1.35 * ms * powder * (1.0 - storm * 0.42)) + amb * 0.45;
+                    float step_ext = exp(-d * dt * 0.0032);
+                    acc += trans * light * (1.0 - step_ext);
+                    trans *= step_ext;
+                }}
+            }}
+            float hor_fade = smoothstep(0.006, 0.11, rd.y);
+            vec3 cloud_sky = mix(sky, acc + sky * trans, hor_fade);
+            sky = mix(sky, cloud_sky, 0.96);
+        }}
+    }}
+
+    float peak = max(sky.r, max(sky.g, sky.b));
+    if (peak > 14.0) sky *= 14.0 / peak;
+    out_sky = vec4(sky, 1.0);
+}}
+"#
+    )
+}
+
+pub(crate) fn atmosphere_fs() -> String {
+    format!(
+        r#"#version 330 core
+in vec2 v_uv;
+layout(location = 0) out vec4 out_hdr;
+
+{GLSL_COMMON_NOISE}
+{GLSL_LIGHTING}
+
+uniform sampler2D u_hdr;
+uniform sampler2D u_rt1;
+uniform sampler2D u_rt5;
+uniform vec2 u_size;
+uniform vec3 u_sun_dir;
+uniform vec3 u_sun_color;
+uniform vec4 u_atmo_p0; // haze_density, height_fog_density, height_fog_falloff, height_fog_base_y
+uniform vec4 u_atmo_p1; // volumetric_scatter, cloud_cov, shadow_strength, seed
+uniform float u_cloud_time;
+
+float hg_a(float cos_t, float g) {{
+    float g2 = g * g;
+    float d = max(1.0 + g2 - 2.0 * g * cos_t, 0.01);
+    return (1.0 - g2) / (12.566370614 * d * sqrt(d));
+}}
+
+vec3 dir_haze_a(vec3 rd, vec3 sd, vec3 sc) {{
+    vec2 h = normalize(vec2(sd.x, sd.z) + vec2(1e-6, 0.0));
+    vec2 r = normalize(vec2(rd.x, rd.z) + vec2(1e-6, 0.0));
+    float sa = clamp(dot(h, r), 0.0, 1.0);
+    return mix(vec3(0.60, 0.67, 0.75), vec3(1.04, 0.935, 0.78) * sc, sa * sa * 0.92);
+}}
+
+float cloud_shadow_2d(vec2 xz, vec3 sd, float cov_param, float sh_str, float seed, float t_off) {{
+    if (sh_str <= 0.0 || cov_param <= 0.01) return 1.0;
+    float sy = max(sd.y, 0.08);
+    vec2 p = xz + sd.xz * (1400.0 / sy) + vec2(t_off * 18.0 + seed * 131.0, seed * 97.0);
+    vec2 wq = p * 0.00018;
+    float c0 = ff_fbm(vec3(wq.x, 0.0, wq.y));
+    float wl = ff_fbm(vec3(wq.x * 0.37 + 0.71, 0.5, wq.y * 0.37 + 0.23));
+    float merged = max(c0, smoothstep(0.42, 0.80, wl) * 0.55);
+    float cov = clamp((merged - (0.68 - cov_param * 0.42)) / 0.28, 0.0, 1.0);
+    return clamp(1.0 - cov * sh_str, 0.15, 1.0);
+}}
+
+void main() {{
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    vec4 c0 = texelFetch(u_hdr, px, 0);
+    float iz = abs(texelFetch(u_rt1, px, 0).w);
+    if (iz <= 0.0) {{
+        float pk = max(c0.r, max(c0.g, c0.b));
+        out_hdr = vec4(pk > 14.0 ? c0.rgb * (14.0 / pk) : c0.rgb, c0.a);
+        return;
+    }}
+    float d = 1.0 / iz;
+    vec2 half_sz = u_size * 0.5;
+    float sx = gl_FragCoord.x - half_sz.x;
+    float sy = gl_FragCoord.y - half_sz.y;
+    vec3 wp, rd;
+    if (u_view_ortho != 0) {{
+        wp = u_view_eye + u_view_right * (sx / u_view_focal) + u_view_up * (sy / u_view_focal) - u_view_back * d;
+        rd = normalize(-u_view_back);
+    }} else {{
+        vec3 ray = u_view_right * (sx / u_view_focal) + u_view_up * (sy / u_view_focal) - u_view_back;
+        wp = u_view_eye + ray * d;
+        rd = normalize(ray);
+    }}
+    vec3 sd = normalize(u_sun_dir);
+    vec3 sc = u_sun_color;
+    float c_shad = cloud_shadow_2d(wp.xz, sd, u_atmo_p1.y, u_atmo_p1.z, u_atmo_p1.w, u_cloud_time);
+    vec3 em = texelFetch(u_rt5, px, 0).rgb;
+    vec3 col = max(c0.rgb - em, vec3(0.0)) * c_shad + em;
+
+    float h_rel = max(wp.y - u_atmo_p0.w, 0.0);
+    float h_den = u_atmo_p0.y * exp(-h_rel * u_atmo_p0.z);
+    float optical = clamp((u_atmo_p0.x + h_den) * d, 0.0, 8.0);
+    float fog_t = 1.0 - exp(-optical);
+    vec3 haze_col = dir_haze_a(rd, sd, sc);
+    float cos_t = clamp(dot(rd, sd), -1.0, 1.0);
+
+    float vol = u_atmo_p1.x;
+    vec3 in_scat = vec3(0.0);
+    if (vol > 0.0) {{
+        float march_d = min(d, 120.0);
+        float ign = fract(52.9829189 * fract(0.06711056 * float(px.x) + 0.00583715 * (u_size.y - 1.0 - float(px.y))));
+        float vis_acc = 0.0;
+        const int VSTEPS = 12;
+        for (int s = 0; s < VSTEPS; s++) {{
+            float t = (float(s) + ign) / float(VSTEPS) * march_d;
+            vec3 sp = u_view_eye + rd * t;
+            vis_acc += dir_shadow_vis(sp, vec3(0.0, 1.0, 0.0));
+        }}
+        float avg_vis = vis_acc / float(VSTEPS);
+        float ph = 0.25 + 0.75 * hg_a(cos_t, 0.65);
+        in_scat = sc * (vol * avg_vis * ph * (1.0 - exp(-d * 0.002)) * 0.25);
+    }}
+
+    col = mix(col, haze_col, fog_t) + in_scat;
+    float pk = max(col.r, max(col.g, col.b));
+    if (pk > 14.0) col *= 14.0 / pk;
+    out_hdr = vec4(col, c0.a);
+}}
+"#
+    )
+}
 
 pub(crate) const AOV_PACK_FS: &str = r#"#version 330 core
 in vec2 v_uv;
@@ -2652,6 +3438,7 @@ in vec2 v_uv0;
 in vec2 v_uv1;
 in vec4 v_color;
 in float v_cam_z;
+in vec4 v_crown_info;
 
 layout(location = 0) out vec4 out_rt0;
 layout(location = 1) out vec4 out_rt1;
@@ -2671,6 +3458,7 @@ uniform vec2 u_view_size;
 uniform int u_view_ortho;
 uniform vec2 u_view_range;
 uniform float u_depth_bias_m;
+uniform float u_glint_cap;
 
 uniform float u_mat_opacity;
 uniform vec2 u_uv_offset;

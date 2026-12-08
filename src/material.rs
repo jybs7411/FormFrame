@@ -12,6 +12,11 @@ use std::{
     process::{Command, Stdio},
 };
 
+pub(crate) fn decode_rgba(bytes: &[u8], limit: usize) -> R<(usize, usize, Vec<u8>)> {
+    let tex = Texture::decode(bytes, limit)?;
+    Ok((tex.w, tex.h, tex.rgba))
+}
+
 pub(crate) struct Texture {
     w: usize,
     h: usize,
@@ -819,6 +824,7 @@ pub struct Surface {
     pub n: V,
     pub dielectric: f64,
     sheen: f64,
+    pub glint_cap: f64,
     pub unlit: bool,
     pub npr: NprStyle,
 }
@@ -833,6 +839,7 @@ impl Surface {
             n: V(0., 0., 1.),
             dielectric: 0.04,
             sheen: 0.,
+            glint_cap: 0.,
             unlit: false,
             npr: NprStyle::default(),
         }
@@ -918,28 +925,46 @@ impl Surface {
             }
         }
         if !self.npr.active() {
-            return std::array::from_fn(|i| {
+            let ambient = (0.17 + 0.16 * (1. + n.1))
+                * self.ao
+                * if style.lighting == "dramatic" {
+                    0.45
+                } else {
+                    1.
+                };
+            let denom = 4. * (nv + nl - nv * nl).max(0.03);
+            let mut dir_spec = [0.0f64; 3];
+            let mut ind_spec = [0.0f64; 3];
+            let mut diff = [0.0f64; 3];
+            for i in 0..3 {
                 let fres = f0[i] + (1. - f0[i]) * grazing;
-                let ambient = (0.17 + 0.16 * (1. + n.1))
-                    * self.ao
-                    * if style.lighting == "dramatic" {
-                        0.45
-                    } else {
-                        1.
-                    };
                 let ambient_gain = lights.map_or(1., |l| {
                     l.ambient.a()[i] / crate::render_types::Lights::pbr_ambient(style)
                 });
                 let direct = visibility
                     * nl
                     * lights.map_or(1., |l| l.intensity[0] / 1.6 * l.color[0].a()[i]);
-                (self.base[i]
+                diff[i] = self.base[i]
                     * (1. - self.metal)
                     * (ambient * ambient_gain + direct * 1.6 + fill[i])
-                    + fres * (env[i] * self.ao + direct * d / (4. * (nv + nl - nv * nl).max(0.03)))
-                    + self.sheen * grazing * (ambient * ambient_gain + direct)
-                    + local_rgb[i]
-                    + self.emission[i]) as f32
+                    + self.sheen * grazing * (ambient * ambient_gain + direct);
+                dir_spec[i] = fres * (direct * d / denom);
+                ind_spec[i] = fres * (env[i] * self.ao);
+            }
+            if self.glint_cap > 0.0 {
+                let hs = dir_spec[0].max(dir_spec[1]).max(dir_spec[2]);
+                let knee = 1.0 / (1.0 + hs / self.glint_cap);
+                let t_nv = ((nv - 0.04) / (0.30 - 0.04)).clamp(0.0, 1.0);
+                let nv_s = t_nv * t_nv * (3.0 - 2.0 * t_nv);
+                let d_damp = 0.30 + 0.70 * nv_s;
+                let i_damp = 0.45 + 0.55 * nv_s;
+                for i in 0..3 {
+                    dir_spec[i] *= knee * d_damp;
+                    ind_spec[i] *= i_damp;
+                }
+            }
+            return std::array::from_fn(|i| {
+                (diff[i] + dir_spec[i] + ind_spec[i] + local_rgb[i] + self.emission[i]) as f32
             });
         }
 
@@ -1092,6 +1117,47 @@ impl Materials {
     pub fn has_custom_shaders(&self) -> bool {
         !self.custom_shaders.is_empty()
     }
+    pub(crate) fn for_terrain(
+        mesh_count: usize,
+        ground: [f64; 3],
+        rock: [f64; 3],
+        strata: f64,
+        snow_line: f64,
+    ) -> Self {
+        let mut finish = procedural::Finish::default();
+        finish.set_terrain(ground, rock, strata, snow_line);
+        let make_paint = || Paint {
+            finish: Some(finish.clone()),
+            blend: false,
+            unlit: false,
+            factor: [ground[0], ground[1], ground[2], 1.0],
+            legacy: [0.48, 0.48, 0.44, 1.0],
+            maps: [None; 5],
+            uv: Vec::new(),
+            uv0_index: None,
+            cut: 0.0,
+            metallic: 0.0,
+            rough: 0.88,
+            emission: [0.0; 3],
+            scale: 1.0,
+            strength: 0.45,
+            erosion_image: None,
+            erosion: 0.0,
+            erosion_softness: 0.05,
+            edge_color: None,
+            edge_width: 0.0,
+            alpha_bands: None,
+            depth_bias_m: 0.0,
+            back_image: None,
+            custom_shader_idx: None,
+            custom_tex_images: [None; 4],
+        };
+        Self {
+            paints: (0..mesh_count).map(|_| make_paint()).collect(),
+            images: BTreeMap::new(),
+            custom_shaders: Vec::new(),
+        }
+    }
     pub(crate) fn custom_shaders(&self) -> &[CustomShaderSpec] {
         &self.custom_shaders
     }
@@ -1213,6 +1279,18 @@ impl Materials {
             if wants_uv0 && let Some(&(_, acc)) = mesh.uv.iter().find(|p| p.0 == 0) {
                 uv.push(m.uv(acc, mesh.verts.len())?);
                 sets.push(0);
+            }
+            let wants_uv1 = finish.as_ref().is_some_and(|f| f.custom_shader.is_some());
+            if wants_uv1
+                && !sets.contains(&1)
+                && let Some(&(_, acc)) = mesh.uv.iter().find(|p| p.0 == 1)
+            {
+                if sets.is_empty() {
+                    uv.push(vec![[0.0, 0.0]; mesh.verts.len()]);
+                    sets.push(0);
+                }
+                uv.push(m.uv(acc, mesh.verts.len())?);
+                sets.push(1);
             }
             for (slot, info) in [
                 &pbr["baseColorTexture"],
@@ -1872,6 +1950,7 @@ impl Materials {
                 n,
                 dielectric: 0.04,
                 sheen: 0.,
+                glint_cap: 0.,
                 unlit: mm.unlit.unwrap_or(p.unlit),
                 npr: NprStyle::default(),
             },

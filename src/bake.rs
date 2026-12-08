@@ -17,14 +17,84 @@ pub fn maps(j: &J) -> R<Vec<&str>> {
         j["maps"].items()?.iter().map(J::s).collect::<R<_>>()?
     };
     if maps.is_empty()
-        || maps
-            .iter()
-            .enumerate()
-            .any(|(i, s)| !matches!(*s, "base_color" | "normal" | "ao") || maps[..i].contains(s))
+        || maps.iter().enumerate().any(|(i, s)| {
+            !matches!(*s, "base_color" | "normal" | "ao" | "curvature" | "cavity")
+                || maps[..i].contains(s)
+        })
     {
         return fail("invalid or duplicate bake maps");
     }
     Ok(maps)
+}
+pub fn exported_maps(j: &J) -> R<Vec<&'static str>> {
+    let req = maps(j)?;
+    let mut out: Vec<&'static str> = req
+        .into_iter()
+        .map(|s| match s {
+            "base_color" => "base_color",
+            "normal" => "normal",
+            "ao" => "ao",
+            "curvature" => "curvature",
+            _ => "cavity",
+        })
+        .collect();
+    if j["edge_wear"] != J::Null {
+        if !out.contains(&"base_color") {
+            out.push("base_color");
+        }
+        out.push("metallic_roughness");
+    }
+    Ok(out)
+}
+#[derive(Clone, Copy)]
+struct EdgeWear {
+    strength: f64,
+    roughness_delta: f64,
+    metallic_delta: f64,
+    highlight_tint: [f64; 3],
+    cavity_occlusion: f64,
+}
+impl EdgeWear {
+    fn parse(j: &J) -> R<Option<Self>> {
+        if j["edge_wear"] == J::Null {
+            return Ok(None);
+        }
+        let ew = &j["edge_wear"];
+        let strength = ew["strength"].opt_f(0.65)?;
+        let roughness_delta = ew["roughness_delta"].opt_f(-0.18)?;
+        let metallic_delta = ew["metallic_delta"].opt_f(0.15)?;
+        let cavity_occlusion = ew["cavity_occlusion"].opt_f(0.45)?;
+        let highlight_tint = if ew["highlight_tint"] == J::Null {
+            [0.92, 0.94, 0.98]
+        } else {
+            ew["highlight_tint"].numbers::<3>()?
+        };
+        if !(0.0..=1.0).contains(&strength)
+            || !(-0.5..=0.5).contains(&roughness_delta)
+            || !(-0.5..=0.5).contains(&metallic_delta)
+            || !(0.0..=1.0).contains(&cavity_occlusion)
+            || highlight_tint
+                .iter()
+                .any(|c| !c.is_finite() || !(0.0..=1.0).contains(c))
+        {
+            return fail("invalid bake-maps edge_wear parameter range");
+        }
+        Ok(Some(Self {
+            strength,
+            roughness_delta,
+            metallic_delta,
+            highlight_tint,
+            cavity_occlusion,
+        }))
+    }
+}
+fn srgb_u8_to_linear(v: u8) -> f64 {
+    let x = v as f64 / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
 }
 pub fn png_path(dst: &Path, map: &str) -> PathBuf {
     dst.with_file_name(format!(
@@ -194,7 +264,20 @@ fn basis(n: V, t: V, b: V) -> (V, V) {
     (t, if bit.dot(b) < 0. { -bit } else { bit })
 }
 pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
-    let maps = maps(j)?;
+    let edge_wear = EdgeWear::parse(j)?;
+    let emitted = exported_maps(j)?;
+    let mut work_maps: Vec<&'static str> = emitted.clone();
+    if edge_wear.is_some() {
+        if !work_maps.contains(&"curvature") {
+            work_maps.push("curvature");
+        }
+        if !work_maps.contains(&"cavity") {
+            work_maps.push("cavity");
+        }
+    }
+    let need_curv = work_maps.contains(&"curvature");
+    let need_cav = work_maps.contains(&"cavity");
+
     let size = j["size"].opt_u(512)?;
     let samples = j["ao_samples"].opt_u(12)?;
     let pad = j["pad_px"].opt_u(4)?;
@@ -208,6 +291,11 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         &obj([("quality", st("balanced")), ("texture_max", num(size))]),
     )?;
     let hw = high.world(&high.rest);
+    let high_curv = if need_curv || need_cav {
+        crate::mesh_qa::signed_vertex_curvature(&high, &hw)
+    } else {
+        vec![]
+    };
     let mut bvh = Bvh {
         nodes: vec![],
         faces: vec![],
@@ -235,33 +323,40 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         return fail("negative cage distance");
     }
     let bias = (diagonal * 1e-6).max(1e-8);
+    let cavity_range = (diagonal * 0.025).max(bias * 12.0);
     let fresh = |distance| Hit {
         distance,
         face: usize::MAX,
         u: 0.,
         v: 0.,
     };
-    let mut images: Vec<_> = maps
+    let mut images: Vec<_> = work_maps
         .iter()
         .map(|&s| Image {
             w: size,
             h: size,
             rgb: match s {
                 "normal" => [128, 128, 255],
-                "ao" => [255; 3],
+                "ao" | "cavity" => [255; 3],
+                "curvature" => [128; 3],
+                "metallic_roughness" => [255, 128, 0],
                 _ => [0; 3],
             }
             .repeat(size * size),
         })
         .collect();
     let mut mask = vec![0u8; size * size];
-    let hemisphere: Vec<_> = (0..samples)
-        .map(|k| {
-            let r = ((k as f64 + 0.5) / samples as f64).sqrt();
-            let (s, c) = (k as f64 * 2.39996322972865).sin_cos();
-            V(r * c, r * s, (1. - r * r).sqrt())
-        })
-        .collect();
+    let hemi_dirs = |count: usize| -> Vec<V> {
+        (0..count)
+            .map(|k| {
+                let r = ((k as f64 + 0.5) / count as f64).sqrt();
+                let (s, c) = (k as f64 * 2.39996322972865).sin_cos();
+                V(r * c, r * s, (1. - r * r).sqrt())
+            })
+            .collect()
+    };
+    let hemisphere = hemi_dirs(samples);
+    let cav_hemisphere = hemi_dirs(16);
     for (m, p) in low.meshes.iter().zip(&positions) {
         let ns = m.skin_normals(&lw);
         let uv = low.uv(
@@ -324,7 +419,14 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                         } else {
                             hn
                         };
-                        for (map, img) in maps.iter().zip(images.iter_mut()) {
+                        let signed_curv = if need_curv || need_cav {
+                            let cs = h.idx.map(|i| high_curv[h.mesh][i] as f64);
+                            let w0 = 1.0 - hit.u - hit.v;
+                            (w0 * cs[0] + hit.u * cs[1] + hit.v * cs[2]).clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        for (map, img) in work_maps.iter().zip(images.iter_mut()) {
                             let rgb = match *map {
                                 "base_color" => paint.base.map(|x| display(x, false)),
                                 "normal" => {
@@ -332,6 +434,36 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                                     [detail.dot(t), detail.dot(b), detail.dot(n)]
                                         .map(|x| ((x * 0.5 + 0.5) * 255.).round() as u8)
                                 }
+                                "curvature" => {
+                                    [((0.5 + 0.5 * signed_curv).clamp(0.0, 1.0) * 255.0).round()
+                                        as u8; 3]
+                                }
+                                "cavity" => {
+                                    let start = mix(h.p, hit.u, hit.v) + hn * bias;
+                                    let t = hn.perp();
+                                    let b = hn.cross(t);
+                                    let visible = cav_hemisphere
+                                        .iter()
+                                        .filter(|d| {
+                                            !bvh.query(
+                                                0,
+                                                start,
+                                                Some(t * d.0 + b * d.1 + hn * d.2),
+                                                &mut fresh(cavity_range),
+                                                true,
+                                            )
+                                        })
+                                        .count();
+                                    let short_ao = visible as f64 / cav_hemisphere.len() as f64;
+                                    let concave = (-signed_curv).max(0.0);
+                                    let cav = (short_ao * (1.0 - 0.65 * concave)).clamp(0.0, 1.0);
+                                    [(cav * 255.0).round() as u8; 3]
+                                }
+                                "metallic_roughness" => [
+                                    255,
+                                    (paint.rough.clamp(0.04, 1.0) * 255.0).round() as u8,
+                                    (paint.metal.clamp(0.0, 1.0) * 255.0).round() as u8,
+                                ],
                                 _ => {
                                     let start = mix(h.p, hit.u, hit.v) + hn * bias;
                                     let t = hn.perp();
@@ -405,6 +537,43 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     if covered == 0 {
         return fail("no bake hits: check UVs, world alignment and cage_distance");
     }
+    if let Some(ew) = edge_wear {
+        let base_idx = work_maps.iter().position(|&m| m == "base_color").unwrap();
+        let curv_idx = work_maps.iter().position(|&m| m == "curvature").unwrap();
+        let cav_idx = work_maps.iter().position(|&m| m == "cavity").unwrap();
+        let mr_idx = work_maps
+            .iter()
+            .position(|&m| m == "metallic_roughness")
+            .unwrap();
+        for (px_i, &mval) in mask.iter().enumerate() {
+            if mval != 1 {
+                continue;
+            }
+            let off = px_i * 3;
+            let curv_f = images[curv_idx].rgb[off] as f64 / 255.0;
+            let cav_f = images[cav_idx].rgb[off] as f64 / 255.0;
+            let convex = ((curv_f - 0.52) / 0.48).clamp(0.0, 1.0);
+            let crevice = (1.0 - cav_f).clamp(0.0, 1.0);
+            let wear_mask = (convex * ew.strength).clamp(0.0, 1.0);
+
+            for ch in 0..3 {
+                let lin = srgb_u8_to_linear(images[base_idx].rgb[off + ch]);
+                let darkened = lin * (1.0 - ew.cavity_occlusion * crevice);
+                let worn = darkened + (ew.highlight_tint[ch] - darkened) * (wear_mask * 0.55);
+                images[base_idx].rgb[off + ch] = display(worn.clamp(0.0, 1.0), false);
+            }
+
+            let base_r = images[mr_idx].rgb[off + 1] as f64 / 255.0;
+            let base_m = images[mr_idx].rgb[off + 2] as f64 / 255.0;
+            let new_r =
+                (base_r + ew.roughness_delta * wear_mask + 0.15 * ew.cavity_occlusion * crevice)
+                    .clamp(0.04, 1.0);
+            let new_m = (base_m + ew.metallic_delta * wear_mask).clamp(0.0, 1.0);
+            images[mr_idx].rgb[off] = 255;
+            images[mr_idx].rgb[off + 1] = (new_r * 255.0).round() as u8;
+            images[mr_idx].rgb[off + 2] = (new_m * 255.0).round() as u8;
+        }
+    }
     for pass in 1..=pad as u8 {
         for i in 0..mask.len() {
             if mask[i] != 0 {
@@ -441,7 +610,10 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         ("wrapT", num(33071)),
     ]))?;
     let mut bindings = vec![];
-    for (map, img) in maps.iter().zip(images) {
+    for (map, img) in work_maps.iter().zip(images) {
+        if !emitted.contains(map) {
+            continue;
+        }
         let path = png_path(dst, map);
         let export = j["export_pngs"] == J::Bool(true);
         let scratch = dst.with_extension(format!("{map}.bake"));
@@ -499,8 +671,25 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                         p["baseColorFactor"] = nums([1., 1., 1., alpha]);
                         p["baseColorTexture"] = info.clone()
                     }
+                    "metallic_roughness" => {
+                        if mat["pbrMetallicRoughness"] == J::Null {
+                            mat["pbrMetallicRoughness"] = obj([])
+                        }
+                        let p = &mut mat["pbrMetallicRoughness"];
+                        p["metallicFactor"] = J::Num(1.0);
+                        p["roughnessFactor"] = J::Num(1.0);
+                        p["metallicRoughnessTexture"] = info.clone()
+                    }
                     "normal" => mat["normalTexture"] = info.clone(),
-                    _ => mat["occlusionTexture"] = info.clone(),
+                    "ao" => mat["occlusionTexture"] = info.clone(),
+                    "curvature" | "cavity" => {
+                        if mat["extras"] == J::Null {
+                            mat["extras"] = obj([])
+                        }
+                        let key = format!("formframe_{map}Texture");
+                        mat["extras"][key.as_str()] = info.clone();
+                    }
+                    _ => {}
                 }
             }
         }
@@ -524,7 +713,8 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             "coverage_pct",
             J::Num(100. * covered as f64 / (size * size) as f64),
         ),
-        ("maps_baked", arr(maps.into_iter().map(st))),
+        ("maps_baked", arr(emitted.into_iter().map(st))),
+        ("edge_wear_applied", J::Bool(edge_wear.is_some())),
         ("bytes_embedded", num(bytes)),
         ("png_outputs", arr(sidecars)),
     ]))

@@ -8,9 +8,9 @@
 
 **Zero-dependency pure-Rust headless 3D CLI for AI agents and automated game/video pipelines — Windows, macOS (Apple Silicon & Intel), and Linux.**
 
-One JSON interface with **37 operations** covering procedural modeling (bundled **Forma v0.4.4**), **auto-rigging & geodesic voxel skinning (`rig`)**, skin-aware retopology & texture baking, multi-view & skeleton-free silhouette motion capture, **reference-free creative motion QA (`popping_spans`, CoM `drift_spans` → executable `clip-edit` / `game-timing` `suggested_patches`), transactional `undo`, token-lean `motion_diff`, and on-demand 2×2 `motion-sheet`**, 120 Hz secondary physics, **declarative cinematic camera rig & renderless `framing-qa`**, deterministic HDR/AgX CPU rendering + **optional zero-crate OpenGL 4.3/3.3+ GPU acceleration (`--renderer gpu|auto`)**, **NPR sumi-e ink wash shaders & dry-brush outlines**, universal game VFX (`vfx_trails`, `vfx_particles`, `ghost_trail`, `impact_frames`, `hitstops`, `trigger`), visual readability QA, multi-shot cutscene editing (`edit`), audio beat detection, and parallel DAG batch execution with SHA-256 caching.
+One JSON interface with **40 operations** covering procedural modeling (bundled **Forma v0.4.4**), **pure-Rust high-poly edge polishing, differential bevel hierarchies & parting micro-grooves (`mesh-polish`)**, **5-stage closed-loop quantitative modeling QA (`mesh-qa`, `shape-diff`, `"zebra"` / `"curvature"` AOV passes, `"modeling_catchlight"` preset)**, **auto-rigging & geodesic voxel skinning (`rig`)**, skin-aware retopology & deterministic curvature/cavity/edge-wear PBR baking (`bake-maps`), multi-view & skeleton-free silhouette motion capture, **reference-free creative motion QA (`popping_spans`, CoM `drift_spans` → executable `clip-edit` / `game-timing` `suggested_patches`), transactional `undo`, token-lean `motion_diff`, and on-demand 2×2 `motion-sheet`**, 120 Hz secondary physics, **declarative cinematic camera rig & renderless `framing-qa`**, deterministic HDR/AgX CPU rendering + **optional zero-crate OpenGL 4.3/3.3+ GPU acceleration (`--renderer gpu|auto`)**, **NPR sumi-e ink wash shaders & dry-brush outlines**, universal game VFX (`vfx_trails`, `vfx_particles`, `ghost_trail`, `impact_frames`, `hitstops`, `trigger`), visual readability QA, multi-shot cutscene editing (`edit`), audio beat detection, and parallel DAG batch execution with SHA-256 caching.
 
-> **Docs & Guides**: **English** | [한국어 (README.ko.md)](README.ko.md) | [AI Agent Quickstart & 13 Recipes (AGENTS.md)](AGENTS.md) | [Architecture & macOS Matrix (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) | [Contributing (CONTRIBUTING.md)](CONTRIBUTING.md)
+> **Docs & Guides**: **English** | [한국어 (README.ko.md)](README.ko.md) | [AI Router (AGENTS.md)](AGENTS.md) | Domain Modules ([modeling](docs/ai/modeling.md), [rigging](docs/ai/rigging.md), [motion](docs/ai/motion.md), [lookdev](docs/ai/lookdev.md), [cinematic](docs/ai/cinematic.md), [pipeline](docs/ai/pipeline.md)) | [Architecture & macOS Matrix (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) | [Contributing (CONTRIBUTING.md)](CONTRIBUTING.md)
 
 | **PBR + AgX HDR + VFX Clash** | **Sumi-e NPR (`ink_wash_drama` + `ghost_trail`)** | **Silhouette ↔ 3D Rigged Motion Comparison** |
 | :---: | :---: | :---: |
@@ -22,7 +22,7 @@ One JSON interface with **37 operations** covering procedural modeling (bundled 
 ## Why FormFrame?
 
 - **Pure Rust, zero external Cargo crates**: Instant offline builds (`cargo build --release --offline`), single native executable, no Python runtime or Blender installation required.
-- **0% GPU VRAM by default + Optional Zero-Crate GPU Renderer (`--renderer cpu|gpu|auto`)**: Deterministic CPU software renderer by default (0 bytes VRAM, 1-thread vs multi-thread bit-identical SHA-256), with HDR PBR, 512²/1024² directional & local spot/cubemap shadow maps (`cast_shadows`), Poisson PCF, SSAO (`ao_strength`), screen-space contact shadows, `ssr`, `ssgi`, AgX/ACES tonemapping, procedural sky (`horizon`, `clouds`, `stars`), exponential `fog.density`, multi-res bloom, DoF, `chromatic_aberration`, `sharpen`, and 6 AOV passes (`rgb`, `alpha`, `depth`, `normal`, `mask`, `pose2d`). Pass `--renderer gpu` / `--renderer auto` (`FORMFRAME_RENDERER`, or `shot.renderer`) to engage dynamic FFI **OpenGL 4.3/3.3+ (`WGL`/`EGL`)** + hardware H.264 priority (`h264_nvenc` → `h264_mf` → `h264_videotoolbox`), cutting `540×960` 120-frame MP4 rendering on an RTX 4070 from `8.941s` to **`1.619s` (5.52×)** standalone or **`0.608s–0.619s` (3.26×–3.99×)** warm daemon with **4.8×–6.1× lower RAM** and **`0.17 / 255` RGB MAE** vs CPU (falling back cleanly to CPU on macOS/no-GPU hosts).
+- **0% GPU VRAM by default + Optional Zero-Crate GPU & Cinematic Pipeline (`--renderer cpu|gpu|auto`)**: Deterministic CPU software renderer by default (0 bytes VRAM, 1-thread vs multi-thread bit-identical SHA-256), with HDR PBR, 512²/1024² directional & local spot/cubemap shadow maps (`cast_shadows`), Poisson PCF, SSAO (`ao_strength`), screen-space contact shadows, `ssr`, `ssgi`, AgX/ACES/**Hable** tonemapping, anamorphic film lens post chain (`lens`: depth-aware `motion_blur`, `halation`, `distortion`, `anamorphic_streaks`/`ghosts`, oval `dof_anamorphic`, split-tone `grade`), physical `atmosphere` + **3D raymarched volumetric clouds** + cloud ground shadows, log-polar **procedural `terrain`** (strata, snow line, baked long-range shadows), **OpenGL instanced scatter (`instances` with `wind_sway` & `crown_shadow`)**, 14 procedural shaders/presets (`hero_metal` with `glint_cap`, `foliage`, `terrain`), 1-line `cine_*` `look_preset`s (`cine_golden_hour`, `cine_anamorphic`, `cine_storm`, `cine_epic_exterior`), and 6 AOV passes (`rgb`, `alpha`, `depth`, `normal`, `mask`, `pose2d`). Pass `--renderer gpu` / `--renderer auto` (`FORMFRAME_RENDERER`, or `shot.renderer`) to engage dynamic FFI **OpenGL 4.3/3.3+ (`WGL`/`EGL`)** + hardware H.264 priority (`h264_nvenc` → `h264_mf` → `h264_videotoolbox`), cutting `540×960` 120-frame MP4 rendering on an RTX 4070 from `8.941s` to **`1.619s` (5.52×)** standalone or **`0.608s–0.619s` (3.26×–3.99×)** warm daemon with **4.8×–6.1× lower RAM** and **`0.17 / 255` RGB MAE** vs CPU (falling back cleanly to CPU on macOS/no-GPU hosts).
 - **Built for AI agents & CI**: Machine-readable JSON schema (`formframe tool describe --json`), compact model/geometry outputs (`inspect` `compact: true`, `forma` `--compact` / `compact: true`), `#include` / `#include_once` modular `.forma` preprocessing, declarative `look_preset` & `material_overrides[].preset` shorthands, atomic non-overwriting outputs, persistent daemon (Windows Named Pipe `\\.\pipe\formframe-v1` / macOS & Linux Unix socket `/tmp/formframe-v1.sock`), async job queue (`job-wait` `any: true`), and DAG-parallel `batch` pipelines with SHA-256 receipts.
 
 ---
@@ -46,30 +46,37 @@ echo '{"op":"inspect","model":"character.glb","compact":true}' | ./target/releas
 ### Run the Self-Contained Demos (Windows — No External Assets Needed)
 
 ```powershell
-# 1. Inspect the complete 37-op JSON schema
-.\bin\formframe.exe tool describe --json
+# 1. Progressive 3-tier AI discovery (low-token: index -> domain card -> tree-shaken op / template; or full `tool describe --json`)
+.\bin\formframe.exe tool index --json
+.\bin\formframe.exe tool domain modeling --json
+.\bin\formframe.exe tool describe --op mesh-polish --json
+.\bin\formframe.exe tool template master_modeling --json
 
 # 2. Procedural sword (Forma) -> Inspect -> AgX/HDR + Lightning/Ring VFX still PNG
 .\bin\formframe.exe batch --auto-start --dry-run --json .\examples\quickstart-forma-shot.json
 .\bin\formframe.exe batch --auto-start --json --human .\examples\quickstart-forma-shot.json
 
-# 3. Procedural beacon -> 2 animated VFX shots (sparks, bolt, ring, rotating decal, step cut) -> multi-shot MP4 edit
+# 3. 5-Stage Master Modeling Gate: Forma -> mesh-polish (differential bevel + grooves) -> retopo -> bake-maps (curvature/cavity/edge_wear) -> mesh-qa Stage 3/4 -> diagnostics & AgX/NPR shots
+.\bin\formframe.exe batch --auto-start --json .\examples\master-modeling-polish-batch.json
+
+# 4. Procedural beacon -> 2 animated VFX shots (sparks, bolt, ring, rotating decal, step cut) -> multi-shot MP4 edit
 .\bin\formframe.exe batch --auto-start --json --human .\examples\cutscene-vfx-batch.json
 ```
 
-Outputs are saved with SHA-256 receipts under `results/quickstart/` and `results/cutscene_demo/`.
+Outputs are saved with SHA-256 receipts under `results/quickstart/`, `results/master_modeling_demo/`, and `results/cutscene_demo/`.
 
 ---
 
-## 37 Operations Map
+## 40 Operations Map
 
-### A. Procedural Modeling, Auto-Rigging, Retopology & Assembly (5)
+### A. Procedural Modeling, High-Poly Polish, Auto-Rigging, Retopology & Assembly (6)
 | `op` | Description | Key Options |
 |---|---|---|
 | `forma` | Procedural 3D modeling, CSG booleans, sweep, `subsurf`, `remesh`, `unwrap` via bundled Forma v0.4.4 (`#include` / `#include_once` preprocessing) | `args`, `stdin`, `cwd`, `compact` (`--compact`), `out_format` (`glb`/`png`/`svg`/`obj`) |
+| `mesh-polish` | **Pure-Rust high-poly edge polishing & micro-grooves**: planar-preserving `edge_bevel`, narrow-band BVH/morphological `sdf_fillet`, wildcard `part_rules` differential bevel hierarchy (`preserve_sharp`), procedural `grooves` (`plane_ring`/`collar_groove`/`line_groove`), area/angle-weighted normals | `mode` (`auto`/`edge_bevel`/`sdf_fillet`), `angle_deg`, `bevel_radius`, `segments` (`1..=4`), `sdf_resolution`, `taubin_iters`, `part_rules`, `grooves`, `compact` (`--compact`) |
 | `rig` | **Auto-rig static meshes** (`humanoid`/`quadruped`/`custom` + `twist_bones`) with **voxel geodesic LBS weights**, declarative `weight_edit`, and extreme-angle `rig_qa` | `mode` (`auto`/`bind`/`weight_edit`/`qa_only`), `skeleton`, `front`, `landmarks`, `twist_bones`, `binding` (`geodesic`/`euclidean`), `voxel_res`, `weight_edit` (`isolate_branches`, `falloff_curve`, `max_influences`), `rig_qa`, `qa_angles_deg` |
 | `retopo` | Game-ready retopology (`skin_aware` QEM with **joint loop alignment**, **crease preservation**, and **Delaunay Edge-Flip + volume-preserving Taubin sliver purification**, `voxel` Forma remesh + LSCM UV, optional `instant_meshes`) | `mode`, `target_faces`, `ratio`, `joint_protect`, `align_joint_loops`, `crease_angle_deg`, `purify_slivers`, `edge_flip_iters`, `smooth_iters`, `unwrap_uv`, `preserve_skin` |
-| `bake-maps` | High-poly → low-poly multithreaded UV texture baking embedded into GLB (`base_color`, `normal`, `ao`) | `high`, `low`, `maps`, `size`, `cage_distance`, `ao_samples`, `pad_px`, `export_pngs` |
+| `bake-maps` | High-poly → low-poly multithreaded UV texture baking embedded into GLB (`base_color`, `normal`, `ao`, **`curvature`**, **`cavity`** + deterministic **`edge_wear`** `metallic_roughness`/albedo synthesis) | `high`, `low`, `maps`, `size`, `cage_distance`, `ao_samples`, `pad_px`, `edge_wear` (`strength`, `roughness_delta`, `metallic_delta`, `highlight_tint`, `cavity_occlusion`), `export_pngs` |
 | `assemble` | Rigid bone-socket weapon/prop attachment, skinned apparel `weight_transfer`, mesh hiding | `attach` (`model`, `parent_bone`, `offset`, `rot_deg`, `scale`, `mode`, `source_mesh`), `hide_meshes` |
 
 ### B. Multi-View Mocap, Retargeting, Editing & Audio Sync (12)
@@ -101,10 +108,12 @@ Outputs are saved with SHA-256 receipts under `results/quickstart/` and `results
 | `reference` | Extract key reference frames and PTS timestamps from source video | `video`, `frames`, `columns`, `size` |
 | `overlay` | Render 2D keypoint detection overlay contact sheet | `video`, `views2d`, `edges`, `source_size`, `frames`, `min_confidence` |
 
-### D. Inspection, Quantitative QA, DAG Batch & Async Jobs (11)
+### D. Inspection, Quantitative QA, DAG Batch & Async Jobs (13)
 | `op` | Description | Key Options |
 |---|---|---|
 | `inspect` | Inspect glTF/GLB nodes, bones, **local `twist`/`flexion` axis hints (`limb_axes`)**, **BVH-accelerated `mesh_health` topology/UV diagnostics**, clips, meshes (`compact: true` emits `mesh_health_warnings` only on anomalies) | `model`, `compact` |
+| `mesh-qa` | **Renderless modeling & bevel-finish QA (`stage: 1..4`)**: topology/floating islands, un-beveled `razor_edge_ratio` + local AABB spans, boolean `shading_pinch_count`, slivers, cross-section `curvature_spikes`, 70:20:10 `detail_hierarchy`, UV overlap/density CV & `suggested_patches` | `model`, `stage` (`1..=4`), `style` (`hard_surface`/`organic`/`stylized`), `razor_angle_deg`, `compact` (`--compact`) |
+| `shape-diff` | **Reference image reverse-projection shape & curve diff**: strictly isotropic `auto_align`, `silhouette_iou`, `contour_chamfer_px`, `aspect_ratio_err_pct`, `internal_edge_match`, per-slice `slice_errors` (`width_err_pct`, scale/offset hints) & 4-color `output_overlay` PNG | `model`, `reference` (path or `[{view, image, camera}]`), `auto_align`, `bg_mode`, `axis`, `slices`, `output_overlay`, `compact` (`--compact`) |
 | `framing-qa` | Fast renderless (<5ms) cinematic framing & spatial QA: screen coverage, headroom, `out_of_frame_spans` (head/limbs/weapon tips), `mesh_penetration_spans`, **180° Line-of-Action violations**, and actionable `suggested_patches` | `camera`/`camera_keys`/`cuts`, `weapon_tips`, `line_of_action`, `near_clearance`, `camera_out`, `track_space` |
 | `sample` | Extract 3D world-space bone positions at specified frames | `clip`, `bones`, `frames`, `fps` |
 | `score` | Physics QA + **`arc_metrics` (curvature/kinks/PCA planarity/spacing) + `dynamics` (non-hit `popping_spans`, contact-vs-CoM `drift_spans`, jerk, kinetic chain Δt, momentum `style_hint`)** + silhouette IoU + **executable `clip-edit`/`game-timing` `suggested_patches`** | `config`, `thresholds`, `contacts`, `markers`, `mass_preset`, `density_overrides`, `hitstops`, `impact_frames`, `impact_margin_frames`, `tracks`, `views2d`, `cameras`, `video`, `silhouette_size`, `bg_mode`, `shadow_suppress` |
@@ -178,6 +187,11 @@ Outputs are saved with SHA-256 receipts under `results/quickstart/` and `results
 - **Character-Relative `motion_diff`**: Motion edits return a compact world-basis summary (`fwd`/`right`/`up` deltas, arc length, peak velocity/acc/jerk for up to 6 key bones) plus non-blocking advisory warnings (`ground_penetration`, `foot_sliding`, `balance_instability`, `self_collision_or_hyperextension`).
 - **On-Demand 2×2 `motion-sheet`**: Renders `[FRONT | RIGHT / TOP | ISO]` in a single fast CPU PNG (`800×800` default) with velocity-graded motion trails, frame tick dots, past/hero/future onion-skinning, `Y=0` floor grid, CoM plumb marker, and red anomaly rings.
 
+### 10. High-Poly Edge Polishing, Curvature/Cavity Baking & 5-Stage Master Modeling Gate (`mesh-polish`, `bake-maps`, `mesh-qa`, `shape-diff`)
+- **Pure-Rust Edge Polish & Parting Grooves (`mesh-polish`)**: Eliminates raw 90° CSG programmer-art edges via planar-preserving `edge_bevel` (rational circular bevel arcs + dual-zipper sliver-free triangulation + weighted split normals) and narrow-band BVH/morphological `sdf_fillet` (Surface Nets + volume-preserving Taubin smoothing). Wildcard `part_rules` enforce primary/secondary/`preserve_sharp` hierarchies, while `grooves` (`plane_ring`, `collar_groove`, `line_groove`) conformally engrave 3D parting lines.
+- **High-to-Low Curvature/Cavity & Deterministic `edge_wear` (`bake-maps`)**: Bakes signed high-poly `"curvature"` (`128` neutral, `> 128` convex bevel, `< 128` concave crevice) and short-range raycast `"cavity"` alongside `base_color`, `normal`, and `ao` (`1-thread` vs `N-thread` bit-identical SHA-256), and optionally composites convex highlights + crevice darkening + glTF `metallicRoughnessTexture` directly into the baked low-poly GLB.
+- **Built-In 5-Stage Closed-Loop Workflow (`x-workflows.master_modeling`)**: Served in `formframe tool describe --json` and demonstrated end-to-end in [`examples/master-modeling-polish-batch.json`](examples/master-modeling-polish-batch.json) (`forma --scene` → `mesh-polish` → `mesh-qa` Stage 3 → `retopo` → `bake-maps` → `mesh-qa` Stage 4 → `modeling_catchlight`/`zebra`/`curvature` + `cinematic_agx`/`ink_wash_drama` shots).
+
 ---
 
 ## Build & Test
@@ -190,7 +204,7 @@ cargo build --release --offline
 
 On Windows, copy `target\release\formframe.exe` to `bin\formframe.exe` (after stopping any running `formframe.exe` daemon) if you invoke `.\bin\formframe.exe` directly. On macOS/Linux, run `./target/release/formframe`.
 
-For module boundaries, the cross-platform 37-op compatibility matrix, and v0.2+ architecture details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+For module boundaries, the cross-platform 40-op compatibility matrix, and v0.2+ architecture details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
