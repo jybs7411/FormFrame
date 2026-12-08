@@ -3,7 +3,7 @@ use super::backend;
 use super::gl::*;
 use super::{GpuCaps, shaders};
 use crate::image::Image;
-use crate::material::{GpuPaintDesc, RampMode};
+use crate::material::{CustomBlend, CustomShaderSpec, CustomUniformVal, GpuPaintDesc, RampMode};
 use crate::math::V;
 use crate::{R, fail};
 use std::collections::{BTreeMap, VecDeque};
@@ -58,6 +58,7 @@ pub(crate) struct GpuFilmConfig {
     pub contact: bool,
     pub floor: bool,
     pub floor_y: Option<f32>,
+    pub floor_color: Option<[f32; 3]>,
     pub pbr: bool,
     pub tone: bool,
     pub agx: bool,
@@ -116,6 +117,7 @@ pub(crate) struct GpuMeshStatic {
     pub indices: Vec<u32>,
     pub uv0: Vec<[f32; 2]>,
     pub uv1: Vec<[f32; 2]>,
+    pub colors: Vec<[f32; 4]>,
 }
 
 pub(crate) struct GpuShotSetup {
@@ -134,6 +136,36 @@ pub(crate) struct GpuShotSetup {
     pub meshes: Vec<GpuMeshStatic>,
     pub gltf_textures: Vec<(usize, usize, usize, usize, Vec<u8>)>,
     pub vfx_textures: Vec<(usize, usize, usize, Vec<u8>)>,
+    pub custom_shaders: Vec<(usize, usize, CustomShaderSpec)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct GpuFrameMatMod {
+    pub opacity: f32,
+    pub uv_offset: [f32; 2],
+    pub uv_scale: [f32; 2],
+    pub alpha_cutoff: Option<f32>,
+    pub color: Option<[f32; 3]>,
+    pub emissive: Option<[f32; 3]>,
+    pub erosion: Option<f32>,
+    pub unlit: Option<bool>,
+    pub custom_uniforms: Vec<(String, CustomUniformVal)>,
+}
+
+impl From<crate::material::FrameMatMod> for GpuFrameMatMod {
+    fn from(m: crate::material::FrameMatMod) -> Self {
+        Self {
+            opacity: m.opacity as f32,
+            uv_offset: [m.uv_offset[0] as f32, m.uv_offset[1] as f32],
+            uv_scale: [m.uv_scale[0] as f32, m.uv_scale[1] as f32],
+            alpha_cutoff: m.alpha_cutoff.map(|v| v as f32),
+            color: m.color.map(|c| c.map(|v| v as f32)),
+            emissive: m.emissive.map(|c| c.map(|v| v as f32)),
+            erosion: m.erosion.map(|v| v as f32),
+            unlit: m.unlit,
+            custom_uniforms: m.custom_uniforms.into_iter().collect(),
+        }
+    }
 }
 
 pub(crate) struct GpuMeshFrame {
@@ -141,7 +173,9 @@ pub(crate) struct GpuMeshFrame {
     pub pos_norms: Vec<[f32; 6]>,
     pub winding: f64,
     pub blended_indices: Option<Vec<u32>>,
+    pub sort_depth: f32,
     pub node_offset: usize,
+    pub mat_mod: GpuFrameMatMod,
 }
 
 pub(crate) struct GpuGhostFrame {
@@ -192,15 +226,29 @@ pub(crate) struct GpuImpactShock {
     pub ca: f32,
 }
 
+pub(crate) struct GpuFluidDraw {
+    pub verts: Vec<[f32; 5]>,
+    pub indices: Vec<u32>,
+    pub gas_n: usize,
+    pub gas_rg: Vec<[f32; 2]>,
+    pub ink_color: [f32; 3],
+    pub wash_steps: [f32; 3],
+    pub opacity: f32,
+    pub standing_clear: [f32; 2],
+    pub floor_y: f32,
+}
+
 pub(crate) type EnvLevels = Vec<(usize, usize, Vec<[f32; 3]>)>;
 
 pub(crate) struct GpuFrameInput {
     pub frame: usize,
+    pub time: f32,
     pub view: crate::shot::View,
     pub lights: GpuLightsConfig,
     pub env_levels: Option<EnvLevels>,
     pub local_lights: Vec<GpuLocalLightConfig>,
     pub meshes: Vec<GpuMeshFrame>,
+    pub fluids: Vec<GpuFluidDraw>,
     pub ghosts: Vec<GpuGhostFrame>,
     pub vfx_quads: Vec<GpuVfxQuad>,
     pub impact_flash: Option<GpuImpactFlash>,
@@ -264,6 +312,7 @@ struct Programs {
     bloom_extract: GLuint,
     bloom_blur: GLuint,
     tonemap_grade: GLuint,
+    fluid: Option<GLuint>,
     ghost: Option<GLuint>,
     vfx: Option<GLuint>,
     ssgi: Option<GLuint>,
@@ -308,6 +357,7 @@ impl Programs {
             bloom_extract,
             bloom_blur,
             tonemap_grade,
+            fluid: None,
             ghost: None,
             vfx: None,
             ssgi: None,
@@ -321,6 +371,13 @@ impl Programs {
         })
     }
 
+    fn fluid(&mut self, gl: &Gl) -> Result<GLuint, String> {
+        if let Some(id) = self.fluid {
+            return Ok(id);
+        }
+        let fs = shaders::fluid_fs();
+        lazy_prog(&mut self.fluid, gl, shaders::FLUID_VS, &fs)
+    }
     fn ghost(&mut self, gl: &Gl) -> Result<GLuint, String> {
         lazy_prog(&mut self.ghost, gl, shaders::GHOST_VS, shaders::GHOST_FS)
     }
@@ -389,6 +446,7 @@ impl Programs {
         gl.delete_program(self.bloom_blur);
         gl.delete_program(self.tonemap_grade);
         for opt in [
+            &mut self.fluid,
             &mut self.ghost,
             &mut self.vfx,
             &mut self.ssgi,
@@ -673,6 +731,7 @@ struct UploadedMesh {
     blend_ebo: GLuint,
     pos_vbo: GLuint,
     uv_vbo: GLuint,
+    color_vbo: GLuint,
     index_count: usize,
     actor_idx: usize,
     paint: Option<GpuPaintDesc>,
@@ -685,6 +744,16 @@ struct ActiveShot {
     meshes: Vec<UploadedMesh>,
     gltf_tex: BTreeMap<(usize, usize), GLuint>,
     vfx_tex: BTreeMap<usize, GLuint>,
+    custom_progs: BTreeMap<
+        (usize, usize),
+        (
+            GLuint,
+            CustomBlend,
+            bool,
+            BTreeMap<String, CustomUniformVal>,
+        ),
+    >,
+    fluid_tex: GLuint,
     backdrop_tex: GLuint,
     env_tex: GLuint,
     last_lights: Option<GpuLightsConfig>,
@@ -786,6 +855,9 @@ impl WorkerState {
                 self.gl.delete_buffer(m.blend_ebo);
                 self.gl.delete_buffer(m.pos_vbo);
                 self.gl.delete_buffer(m.uv_vbo);
+                if m.color_vbo != 0 {
+                    self.gl.delete_buffer(m.color_vbo);
+                }
             }
             for t in s.gltf_tex.into_values() {
                 self.gl.delete_texture(t);
@@ -793,6 +865,10 @@ impl WorkerState {
             for t in s.vfx_tex.into_values() {
                 self.gl.delete_texture(t);
             }
+            for (prog, _, _, _) in s.custom_progs.into_values() {
+                self.gl.delete_program(prog);
+            }
+            self.gl.delete_texture(s.fluid_tex);
             self.gl.delete_texture(s.backdrop_tex);
             self.gl.delete_texture(s.env_tex);
         }
@@ -847,6 +923,16 @@ impl WorkerState {
             Self::upload_rgba_tex(&self.gl, 1, 1, &[0, 0, 0, 0], [33071, 33071])
         };
         let env_tex = Self::upload_rgba_tex(&self.gl, 1, 1, &[0, 0, 0, 255], [10497, 33071]);
+        let fluid_tex = self.gl.gen_texture();
+        self.gl.bind_texture(GL_TEXTURE_2D, fluid_tex);
+        self.gl
+            .tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        self.gl
+            .tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        self.gl
+            .tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+        self.gl
+            .tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
 
         let mut meshes = Vec::with_capacity(setup.meshes.len());
         for sm in &setup.meshes {
@@ -875,6 +961,17 @@ impl WorkerState {
             self.gl.vertex_attrib_f32(2, 2, 16, 0);
             self.gl.vertex_attrib_f32(3, 2, 16, 8);
 
+            let color_vbo = if sm.colors.len() == n_verts && !sm.colors.is_empty() {
+                let c_vbo = self.gl.gen_buffer();
+                self.gl.bind_buffer(GL_ARRAY_BUFFER, c_vbo);
+                self.gl
+                    .buffer_data_slice(GL_ARRAY_BUFFER, &sm.colors, GL_STATIC_DRAW);
+                self.gl.vertex_attrib_f32(4, 4, 16, 0);
+                c_vbo
+            } else {
+                0
+            };
+
             self.gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
             self.gl
                 .buffer_data_slice(GL_ELEMENT_ARRAY_BUFFER, &sm.indices, GL_STATIC_DRAW);
@@ -886,6 +983,7 @@ impl WorkerState {
                 blend_ebo,
                 pos_vbo,
                 uv_vbo,
+                color_vbo,
                 index_count: sm.indices.len(),
                 actor_idx: sm.actor_idx,
                 paint: sm.paint,
@@ -894,11 +992,54 @@ impl WorkerState {
             });
         }
 
+        let mut custom_progs = BTreeMap::new();
+        for (actor_idx, sidx, spec) in &setup.custom_shaders {
+            let (fs_src, user_line) = shaders::build_custom_mesh_fs(spec);
+            match self.gl.compile_program(shaders::MESH_VS, &fs_src) {
+                Ok(prog) => {
+                    custom_progs.insert(
+                        (*actor_idx, *sidx),
+                        (prog, spec.blend, spec.depth_write, spec.uniforms.clone()),
+                    );
+                }
+                Err(e) => {
+                    for (prog, _, _, _) in custom_progs.into_values() {
+                        self.gl.delete_program(prog);
+                    }
+                    for m in meshes {
+                        self.gl.delete_vao(m.vao);
+                        self.gl.delete_buffer(m.ebo);
+                        self.gl.delete_buffer(m.blend_ebo);
+                        self.gl.delete_buffer(m.pos_vbo);
+                        self.gl.delete_buffer(m.uv_vbo);
+                        if m.color_vbo != 0 {
+                            self.gl.delete_buffer(m.color_vbo);
+                        }
+                    }
+                    for t in gltf_tex.into_values() {
+                        self.gl.delete_texture(t);
+                    }
+                    for t in vfx_tex.into_values() {
+                        self.gl.delete_texture(t);
+                    }
+                    self.gl.delete_texture(fluid_tex);
+                    self.gl.delete_texture(backdrop_tex);
+                    self.gl.delete_texture(env_tex);
+                    return fail(&format!(
+                        "custom_shader '{}' (user code starts at expanded line {}): {e}",
+                        spec.source_path, user_line
+                    ));
+                }
+            }
+        }
+
         self.shot = Some(ActiveShot {
             setup,
             meshes,
             gltf_tex,
             vfx_tex,
+            custom_progs,
+            fluid_tex,
             backdrop_tex,
             env_tex,
             last_lights: None,
@@ -957,20 +1098,20 @@ impl WorkerState {
         );
         let film = &shot.setup.film;
 
-        // 1. Upload frame vertex streams + sorted blend EBOs
-        for mf in &input.meshes {
-            let um = &shot.meshes[mf.static_id];
-            gl.bind_buffer(GL_ARRAY_BUFFER, um.pos_vbo);
-            gl.buffer_data_empty(GL_ARRAY_BUFFER, mf.pos_norms.len() * 24, GL_STREAM_DRAW);
-            gl.buffer_sub_data_slice(GL_ARRAY_BUFFER, 0, &mf.pos_norms);
-            if let Some(ref bidx) = mf.blended_indices {
-                gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.blend_ebo);
-                gl.buffer_data_empty(GL_ELEMENT_ARRAY_BUFFER, bidx.len() * 4, GL_STREAM_DRAW);
-                gl.buffer_sub_data_slice(GL_ELEMENT_ARRAY_BUFFER, 0, bidx);
+        // Track which input mesh index occupies each static mesh's stream VBOs (supports shared instances)
+        let mut uploaded_pos = vec![usize::MAX; shot.meshes.len()];
+        let mut uploaded_blend = vec![usize::MAX; shot.meshes.len()];
+        let upload_pos = |gl: &Gl, uploaded: &mut [usize], mf_idx: usize, mf: &GpuMeshFrame| {
+            let sid = mf.static_id;
+            if uploaded[sid] != mf_idx {
+                let um = &shot.meshes[sid];
+                gl.bind_buffer(GL_ARRAY_BUFFER, um.pos_vbo);
+                gl.buffer_data_empty(GL_ARRAY_BUFFER, mf.pos_norms.len() * 24, GL_STREAM_DRAW);
+                gl.buffer_sub_data_slice(GL_ARRAY_BUFFER, 0, &mf.pos_norms);
+                gl.bind_buffer(GL_ARRAY_BUFFER, 0);
+                uploaded[sid] = mf_idx;
             }
-        }
-        gl.bind_buffer(GL_ARRAY_BUFFER, 0);
-        gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        };
 
         // 2. Upload Environment mip pyramid (64x32 RGB32F) only when lights change
         if shot.last_lights != Some(input.lights) {
@@ -1072,13 +1213,19 @@ impl WorkerState {
             gl.u2f(progs.shadow, "u_size_span", [sz as f32, z_span as f32]);
             gl.u1i(progs.shadow, "u_base_tex", 0);
 
-            for mf in &input.meshes {
-                let um = &shot.meshes[mf.static_id];
-                if um.paint.as_ref().is_some_and(|p| p.blend) {
+            for (mf_idx, mf) in input.meshes.iter().enumerate() {
+                if mf.blended_indices.is_some() {
                     continue;
                 }
-                let cut = um.paint.as_ref().map_or(0.0, |p| p.cut as f32);
+                upload_pos(gl, &mut uploaded_pos, mf_idx, mf);
+                let um = &shot.meshes[mf.static_id];
+                let cut = mf
+                    .mat_mod
+                    .alpha_cutoff
+                    .unwrap_or_else(|| um.paint.as_ref().map_or(0.0, |p| p.cut as f32));
                 gl.u1f(progs.shadow, "u_alpha_cut", cut);
+                gl.u2f(progs.shadow, "u_uv_offset", mf.mat_mod.uv_offset);
+                gl.u2f(progs.shadow, "u_uv_scale", mf.mat_mod.uv_scale);
                 if cut > 0.0
                     && let Some(ref paint) = um.paint
                 {
@@ -1206,17 +1353,26 @@ impl WorkerState {
                     gl.u2f(progs.shadow, "u_size_span", [tan_h as f32, light.range]);
                     gl.u1f(progs.shadow, "u_near", near as f32);
 
-                    for mf in &input.meshes {
+                    for (mf_idx, mf) in input.meshes.iter().enumerate() {
+                        if mf.blended_indices.is_some() {
+                            continue;
+                        }
                         let um = &shot.meshes[mf.static_id];
                         if um
                             .paint
                             .as_ref()
-                            .is_some_and(|p| p.blend || p.emission.iter().any(|&e| e > 0.0))
+                            .is_some_and(|p| p.emission.iter().any(|&e| e > 0.0))
                         {
                             continue;
                         }
-                        let cut = um.paint.as_ref().map_or(0.0, |p| p.cut as f32);
+                        upload_pos(gl, &mut uploaded_pos, mf_idx, mf);
+                        let cut = mf
+                            .mat_mod
+                            .alpha_cutoff
+                            .unwrap_or_else(|| um.paint.as_ref().map_or(0.0, |p| p.cut as f32));
                         gl.u1f(progs.shadow, "u_alpha_cut", cut);
+                        gl.u2f(progs.shadow, "u_uv_offset", mf.mat_mod.uv_offset);
+                        gl.u2f(progs.shadow, "u_uv_scale", mf.mat_mod.uv_scale);
                         if cut > 0.0
                             && let Some(ref paint) = um.paint
                         {
@@ -1360,6 +1516,14 @@ impl WorkerState {
             "u_floor_y",
             film.floor_y.unwrap_or(shot.setup.default_floor_y),
         );
+        let fl_lin = film.floor_color.unwrap_or([0.11, 0.12, 0.13]);
+        let fl_srgb = film
+            .floor_color
+            .map_or([106.0 / 255.0, 109.0 / 255.0, 114.0 / 255.0], |c| {
+                c.map(|v| crate::material::encode(v as f64) as f32)
+            });
+        gl.u3f(progs.backdrop_floor, "u_floor_color", fl_lin);
+        gl.u3f(progs.backdrop_floor, "u_floor_legacy_srgb", fl_srgb);
         gl.u3f(progs.backdrop_floor, "u_scene_center", shot.setup.center);
         gl.u1f(progs.backdrop_floor, "u_scene_radius", shot.setup.radius);
 
@@ -1372,10 +1536,13 @@ impl WorkerState {
         gl.depth_mask(true);
         gl.use_program(progs.mesh);
         bind_lighting(progs.mesh);
+        gl.vertex_attrib_4f(4, [1.0, 1.0, 1.0, 1.0]);
         gl.u1iv(progs.mesh, "u_tex", &[0, 1, 2, 3, 4]);
         gl.u1i(progs.mesh, "u_dir_shadow_tex", 5);
         gl.u1i(progs.mesh, "u_env_tex", 6);
         gl.u1i(progs.mesh, "u_local_shadow_tex", 7);
+        gl.u1i(progs.mesh, "u_erosion_tex", 8);
+        gl.u1i(progs.mesh, "u_back_tex", 9);
         gl.active_texture(5);
         gl.bind_texture(GL_TEXTURE_2D, targets.dir_shadow_tex);
         gl.active_texture(6);
@@ -1435,7 +1602,8 @@ impl WorkerState {
             gl.u3f(progs.mesh, "u_npr_sss_col", npr.sss_color.map(|v| v as f32));
         };
 
-        let draw_mesh = |mf: &GpuMeshFrame, is_blend: bool| {
+        let mut draw_mesh = |mf_idx: usize, mf: &GpuMeshFrame, is_blend: bool| {
+            upload_pos(gl, &mut uploaded_pos, mf_idx, mf);
             let um = &shot.meshes[mf.static_id];
             if um.double_sided {
                 gl.disable(GL_CULL_FACE);
@@ -1451,6 +1619,150 @@ impl WorkerState {
                 ((mask_id_raw >> 16) & 0xFF) as f32 / 255.0,
             ];
             let mid_u16 = (((mf.node_offset + um.node) % 65534) + 1) as f32;
+            let mc = mf.mat_mod.color.unwrap_or([0.0; 3]);
+            let me = mf.mat_mod.emissive.unwrap_or([0.0; 3]);
+
+            if let Some(ref paint) = um.paint
+                && let Some(sidx) = paint.custom_shader_idx
+                && let Some(&(cprog, cblend, cdepth_write, ref defaults)) =
+                    shot.custom_progs.get(&(um.actor_idx, sidx))
+            {
+                let mut em = paint.emission;
+                if let Some(fin) = paint.finish
+                    && let Some(fe) = fin.emission
+                {
+                    em = fe;
+                }
+                let emits = (film.ao || film.contact)
+                    && (em.iter().any(|&c| c > 0.0)
+                        || paint.maps[4].is_some()
+                        || mf
+                            .mat_mod
+                            .emissive
+                            .is_some_and(|e| e.iter().any(|&c| c > 0.0)));
+                gl.use_program(cprog);
+                Self::set_view_uniforms(gl, cprog, &input.view, sw, sh, input.view.focal);
+                gl.u1f(cprog, "u_time", input.time);
+                gl.u1i(cprog, "u_frame", input.frame as i32);
+                gl.u1f(cprog, "u_depth_bias_m", paint.depth_bias_m as f32);
+                gl.u1f(cprog, "u_mat_opacity", mf.mat_mod.opacity);
+                gl.u2f(cprog, "u_uv_offset", mf.mat_mod.uv_offset);
+                gl.u2f(cprog, "u_uv_scale", mf.mat_mod.uv_scale);
+                gl.u4f(
+                    cprog,
+                    "u_mat_color",
+                    [
+                        mc[0],
+                        mc[1],
+                        mc[2],
+                        if mf.mat_mod.color.is_some() { 1.0 } else { 0.0 },
+                    ],
+                );
+                gl.u4f(
+                    cprog,
+                    "u_mat_emit",
+                    [
+                        me[0],
+                        me[1],
+                        me[2],
+                        if mf.mat_mod.emissive.is_some() {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                    ],
+                );
+                gl.u1i(cprog, "u_pbr", i32::from(film.pbr));
+                gl.u1i(cprog, "u_is_blend", i32::from(is_blend));
+                gl.u3f(cprog, "u_mask_rgb", mask_rgb);
+                gl.u1f(cprog, "u_mask_id", mid_u16);
+                gl.u1f(
+                    cprog,
+                    "u_hero_mask",
+                    if mf.node_offset == 0 { 1.0 } else { 0.0 },
+                );
+                gl.u1i(cprog, "u_is_emitter", i32::from(emits));
+
+                gl.u1i(cprog, "u_base_tex", 0);
+                if let Some(m) = paint.maps[0]
+                    && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, m.image))
+                {
+                    gl.u1i(cprog, "u_has_base_tex", 1);
+                    gl.active_texture(0);
+                    gl.bind_texture(GL_TEXTURE_2D, tid);
+                } else {
+                    gl.u1i(cprog, "u_has_base_tex", 0);
+                }
+                let mut has_custom = [0i32; 4];
+                gl.u1i(cprog, "u_tex0", 1);
+                gl.u1i(cprog, "u_tex1", 2);
+                gl.u1i(cprog, "u_tex2", 3);
+                gl.u1i(cprog, "u_tex3", 4);
+                for (slot, img_opt) in paint.custom_tex_images.iter().enumerate() {
+                    if let Some(img_id) = img_opt
+                        && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, *img_id))
+                    {
+                        has_custom[slot] = 1;
+                        gl.active_texture((slot + 1) as u32);
+                        gl.bind_texture(GL_TEXTURE_2D, tid);
+                        gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+                        gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+                    }
+                }
+                gl.u1iv(cprog, "u_has_custom_tex", &has_custom);
+                gl.u1i(cprog, "u_scene_rt1", 5);
+                if is_blend {
+                    gl.active_texture(5);
+                    gl.bind_texture(GL_TEXTURE_2D, targets.scene_rts[1]);
+                }
+
+                for (uname, uval) in defaults {
+                    gl.set_custom_uniform(cprog, uname, uval.as_slice());
+                }
+                for (uname, uval) in &mf.mat_mod.custom_uniforms {
+                    gl.set_custom_uniform(cprog, uname, uval.as_slice());
+                }
+
+                gl.depth_mask(cdepth_write);
+                if is_blend && cblend == CustomBlend::Add {
+                    gl.blend_func_separate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
+                }
+
+                gl.bind_vao(um.vao);
+                if is_blend {
+                    if let Some(ref bidx) = mf.blended_indices {
+                        gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.blend_ebo);
+                        if uploaded_blend[mf.static_id] != mf_idx {
+                            gl.buffer_data_empty(
+                                GL_ELEMENT_ARRAY_BUFFER,
+                                bidx.len() * 4,
+                                GL_STREAM_DRAW,
+                            );
+                            gl.buffer_sub_data_slice(GL_ELEMENT_ARRAY_BUFFER, 0, bidx);
+                            uploaded_blend[mf.static_id] = mf_idx;
+                        }
+                        gl.draw_elements_u32(GL_TRIANGLES, bidx.len() as i32);
+                    }
+                } else {
+                    gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.ebo);
+                    gl.draw_elements_u32(GL_TRIANGLES, um.index_count as i32);
+                }
+
+                if is_blend && cblend == CustomBlend::Add {
+                    gl.blend_func_separate(
+                        GL_SRC_ALPHA,
+                        GL_ONE_MINUS_SRC_ALPHA,
+                        GL_ONE,
+                        GL_ONE_MINUS_SRC_ALPHA,
+                    );
+                }
+                gl.depth_mask(!is_blend);
+                gl.use_program(progs.mesh);
+                gl.active_texture(5);
+                gl.bind_texture(GL_TEXTURE_2D, targets.dir_shadow_tex);
+                return;
+            }
+
             gl.u3f(progs.mesh, "u_mask_rgb", mask_rgb);
             gl.u1f(progs.mesh, "u_mask_id", mid_u16);
             gl.u1f(
@@ -1459,6 +1771,33 @@ impl WorkerState {
                 if mf.node_offset == 0 { 1.0 } else { 0.0 },
             );
             gl.u1i(progs.mesh, "u_is_blend", i32::from(is_blend));
+            gl.u1f(progs.mesh, "u_mat_opacity", mf.mat_mod.opacity);
+            gl.u2f(progs.mesh, "u_uv_offset", mf.mat_mod.uv_offset);
+            gl.u2f(progs.mesh, "u_uv_scale", mf.mat_mod.uv_scale);
+            gl.u4f(
+                progs.mesh,
+                "u_mat_color",
+                [
+                    mc[0],
+                    mc[1],
+                    mc[2],
+                    if mf.mat_mod.color.is_some() { 1.0 } else { 0.0 },
+                ],
+            );
+            gl.u4f(
+                progs.mesh,
+                "u_mat_emit",
+                [
+                    me[0],
+                    me[1],
+                    me[2],
+                    if mf.mat_mod.emissive.is_some() {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                ],
+            );
 
             let mut has_tex = [0i32; 5];
             let mut tex_uv = [0i32; 5];
@@ -1470,9 +1809,72 @@ impl WorkerState {
                     em = fe;
                 }
                 let emits = (film.ao || film.contact)
-                    && (em.iter().any(|&c| c > 0.0) || paint.maps[4].is_some());
+                    && (em.iter().any(|&c| c > 0.0)
+                        || paint.maps[4].is_some()
+                        || mf
+                            .mat_mod
+                            .emissive
+                            .is_some_and(|e| e.iter().any(|&c| c > 0.0)));
                 gl.u1i(progs.mesh, "u_is_emitter", i32::from(emits));
-                gl.u1f(progs.mesh, "u_alpha_cut", paint.cut as f32);
+                gl.u1f(
+                    progs.mesh,
+                    "u_alpha_cut",
+                    mf.mat_mod.alpha_cutoff.unwrap_or(paint.cut as f32),
+                );
+                gl.u1f(progs.mesh, "u_depth_bias_m", paint.depth_bias_m as f32);
+                gl.u1i(
+                    progs.mesh,
+                    "u_unlit",
+                    i32::from(mf.mat_mod.unlit.unwrap_or(paint.unlit)),
+                );
+                if let Some(er_id) = paint.erosion_image
+                    && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, er_id))
+                {
+                    gl.active_texture(8);
+                    gl.bind_texture(GL_TEXTURE_2D, tid);
+                    gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+                    gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+                    gl.u1i(progs.mesh, "u_has_erosion", 1);
+                    gl.u4f(
+                        progs.mesh,
+                        "u_erosion_params",
+                        [
+                            mf.mat_mod.erosion.unwrap_or(paint.erosion as f32),
+                            paint.erosion_softness.max(1e-4) as f32,
+                            paint.edge_width as f32,
+                            if paint.edge_color.is_some() { 1.0 } else { 0.0 },
+                        ],
+                    );
+                    gl.u3f(
+                        progs.mesh,
+                        "u_edge_color",
+                        paint.edge_color.unwrap_or([0.0; 3]).map(|v| v as f32),
+                    );
+                } else {
+                    gl.u1i(progs.mesh, "u_has_erosion", 0);
+                    gl.u4f(progs.mesh, "u_erosion_params", [0.0; 4]);
+                    gl.u3f(progs.mesh, "u_edge_color", [0.0; 3]);
+                }
+                if let Some(bk_id) = paint.back_image
+                    && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, bk_id))
+                {
+                    gl.active_texture(9);
+                    gl.bind_texture(GL_TEXTURE_2D, tid);
+                    gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                    gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                    gl.u1i(progs.mesh, "u_has_back_tex", 1);
+                } else {
+                    gl.u1i(progs.mesh, "u_has_back_tex", 0);
+                }
+                if let Some(b) = paint.alpha_bands {
+                    gl.u4f(
+                        progs.mesh,
+                        "u_alpha_bands",
+                        [b[0] as f32, b[1] as f32, b[2] as f32, 1.0],
+                    );
+                } else {
+                    gl.u4f(progs.mesh, "u_alpha_bands", [0.0; 4]);
+                }
                 gl.u4f(progs.mesh, "u_base_factor", paint.factor.map(|v| v as f32));
                 gl.u4f(
                     progs.mesh,
@@ -1583,8 +1985,33 @@ impl WorkerState {
                 }
             } else {
                 // Clay fallback
-                gl.u1i(progs.mesh, "u_is_emitter", 0);
-                gl.u1f(progs.mesh, "u_alpha_cut", 0.0);
+                gl.u1i(
+                    progs.mesh,
+                    "u_is_emitter",
+                    i32::from(
+                        (film.ao || film.contact)
+                            && mf
+                                .mat_mod
+                                .emissive
+                                .is_some_and(|e| e.iter().any(|&c| c > 0.0)),
+                    ),
+                );
+                gl.u1f(
+                    progs.mesh,
+                    "u_alpha_cut",
+                    mf.mat_mod.alpha_cutoff.unwrap_or(0.0),
+                );
+                gl.u1f(progs.mesh, "u_depth_bias_m", 0.0);
+                gl.u1i(
+                    progs.mesh,
+                    "u_unlit",
+                    i32::from(mf.mat_mod.unlit.unwrap_or(false)),
+                );
+                gl.u1i(progs.mesh, "u_has_erosion", 0);
+                gl.u4f(progs.mesh, "u_erosion_params", [0.0; 4]);
+                gl.u3f(progs.mesh, "u_edge_color", [0.0; 3]);
+                gl.u1i(progs.mesh, "u_has_back_tex", 0);
+                gl.u4f(progs.mesh, "u_alpha_bands", [0.0; 4]);
                 gl.u4f(progs.mesh, "u_base_factor", [0.74, 0.65, 0.49, 1.0]);
                 gl.u4f(
                     progs.mesh,
@@ -1606,6 +2033,15 @@ impl WorkerState {
             if is_blend {
                 if let Some(ref bidx) = mf.blended_indices {
                     gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.blend_ebo);
+                    if uploaded_blend[mf.static_id] != mf_idx {
+                        gl.buffer_data_empty(
+                            GL_ELEMENT_ARRAY_BUFFER,
+                            bidx.len() * 4,
+                            GL_STREAM_DRAW,
+                        );
+                        gl.buffer_sub_data_slice(GL_ELEMENT_ARRAY_BUFFER, 0, bidx);
+                        uploaded_blend[mf.static_id] = mf_idx;
+                    }
                     gl.draw_elements_u32(GL_TRIANGLES, bidx.len() as i32);
                 }
             } else {
@@ -1614,12 +2050,11 @@ impl WorkerState {
             }
         };
 
-        for mf in &input.meshes {
-            let um = &shot.meshes[mf.static_id];
-            if um.paint.as_ref().is_some_and(|p| p.blend) {
+        for (mf_idx, mf) in input.meshes.iter().enumerate() {
+            if mf.blended_indices.is_some() {
                 continue;
             }
-            draw_mesh(mf, false);
+            draw_mesh(mf_idx, mf, false);
         }
 
         // 7. Depth-sorted BLEND Geometry Pass
@@ -1636,10 +2071,16 @@ impl WorkerState {
                 GL_ONE,
                 GL_ONE_MINUS_SRC_ALPHA,
             );
-            for mf in &input.meshes {
-                if mf.blended_indices.is_some() {
-                    draw_mesh(mf, true);
-                }
+            let mut blend_order: Vec<(usize, f32)> = input
+                .meshes
+                .iter()
+                .enumerate()
+                .filter(|(_, mf)| mf.blended_indices.is_some())
+                .map(|(idx, mf)| (idx, mf.sort_depth))
+                .collect();
+            blend_order.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            for (idx, _) in blend_order {
+                draw_mesh(idx, &input.meshes[idx], true);
             }
             gl.disable(GL_BLEND);
             gl.depth_mask(true);
@@ -1648,6 +2089,82 @@ impl WorkerState {
 
         // Note: u_proc_flags uniform uses ivec4; wait — Gl needs u4i helper or we switch u_proc_flags!
         // Let's handle that via u_proc_flags helper on Gl if needed.
+
+        // 7b. 2.5D Ground Fluid Sheet Pass (after opaque + blend geometry, before ghosts & VFX)
+        if !input.fluids.is_empty() {
+            let fluid_prog = progs.fluid(gl)?;
+            gl.use_program(fluid_prog);
+            Self::set_view_uniforms(gl, fluid_prog, &input.view, sw, sh, input.view.focal);
+            gl.u1i(fluid_prog, "u_scene_rt1", 0);
+            gl.u1i(fluid_prog, "u_scene_rt2", 1);
+            gl.u1i(fluid_prog, "u_gas_tex", 2);
+            gl.active_texture(0);
+            gl.bind_texture(GL_TEXTURE_2D, targets.scene_rts[1]);
+            gl.active_texture(1);
+            gl.bind_texture(GL_TEXTURE_2D, targets.scene_rts[2]);
+
+            gl.disable(GL_CULL_FACE);
+            gl.enable(GL_BLEND);
+            gl.disable(GL_DEPTH_TEST);
+            gl.depth_mask(false);
+            gl.bind_vao(self.dyn_vao);
+
+            for fl in &input.fluids {
+                if fl.verts.is_empty() || fl.indices.is_empty() || fl.gas_n == 0 {
+                    continue;
+                }
+                gl.active_texture(2);
+                gl.bind_texture(GL_TEXTURE_2D, shot.fluid_tex);
+                gl.tex_image_2d(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RG32F,
+                    fl.gas_n,
+                    fl.gas_n,
+                    GL_RG,
+                    GL_FLOAT,
+                    fl.gas_rg.as_ptr().cast(),
+                );
+
+                gl.bind_buffer(GL_ARRAY_BUFFER, self.dyn_vbo);
+                gl.buffer_data_slice(GL_ARRAY_BUFFER, &fl.verts, GL_STREAM_DRAW);
+                gl.vertex_attrib_f32(0, 3, 20, 0);
+                gl.vertex_attrib_f32(1, 2, 20, 12);
+                gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, self.dyn_ebo);
+                gl.buffer_data_slice(GL_ELEMENT_ARRAY_BUFFER, &fl.indices, GL_STREAM_DRAW);
+
+                let ink_col = if shot.setup.film.pbr {
+                    fl.ink_color
+                } else {
+                    fl.ink_color
+                        .map(|c| crate::material::encode(f64::from(c)) as f32)
+                };
+                gl.u3f(fluid_prog, "u_ink_color", ink_col);
+                gl.u3f(fluid_prog, "u_wash_steps", fl.wash_steps);
+                gl.u1f(fluid_prog, "u_opacity", fl.opacity);
+                gl.u2f(fluid_prog, "u_standing_clear", fl.standing_clear);
+                gl.u1f(fluid_prog, "u_floor_y", fl.floor_y);
+
+                gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
+                gl.blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+                gl.u1i(fluid_prog, "u_cover_pass", 0);
+                gl.draw_elements_u32(GL_TRIANGLES, fl.indices.len() as i32);
+
+                if shot.setup.has_rgb {
+                    gl.draw_buffers(&[GL_COLOR_ATTACHMENT3]);
+                    gl.color_mask(false, false, false, true);
+                    gl.blend_func_separate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
+                    gl.u1i(fluid_prog, "u_cover_pass", 1);
+                    gl.draw_elements_u32(GL_TRIANGLES, fl.indices.len() as i32);
+                    gl.color_mask(true, true, true, true);
+                }
+            }
+
+            gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
+            gl.disable(GL_BLEND);
+            gl.depth_mask(true);
+            gl.enable(GL_DEPTH_TEST);
+        }
 
         // 8. Ghost Trails Pass (depth pre-pass + GL_EQUAL single-surface blend)
         if !input.ghosts.is_empty() {

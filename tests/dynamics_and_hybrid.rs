@@ -959,3 +959,229 @@ fn silhouette_fit_2d_soft_anchor_prevents_occluded_limb_drift() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn val_to_json(v: &Val) -> String {
+    match v {
+        Val::Null => "null".into(),
+        Val::Bool(b) => b.to_string(),
+        Val::Num(n) => format!("{n}"),
+        Val::Str(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+        Val::Arr(xs) => format!(
+            "[{}]",
+            xs.iter().map(val_to_json).collect::<Vec<_>>().join(",")
+        ),
+        Val::Obj(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(k, v)| format!("\"{k}\":{}", val_to_json(v)))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    }
+}
+
+#[test]
+fn reference_free_popping_spans_and_clip_edit_smooth_loop() {
+    let dir = temp_dir("pop_loop");
+    write_sword_rig(&dir);
+
+    // Pure creative keypose clip (zero reference video):
+    // - smooth motion overall
+    // - sharp rotational pop at frame 7 on forearm.R (non-hit)
+    // - intentional impact snap at frame 18 (exempted by impact_frames)
+    let _ = run_cli(
+        &dir,
+        Some(1),
+        r#"{
+          "op": "clip-edit",
+          "model": "sword_rig.gltf",
+          "clip": "PopTest",
+          "output": "pop.glb",
+          "frames": 26,
+          "fps": 30,
+          "keyposes": [
+            {"frame": 0, "curve": "ease", "bone_rot_deg": {"upper_arm.R": [0, 0, 0]}},
+            {"frame": 14, "curve": "ease_in_out", "bone_rot_deg": {"upper_arm.R": [0, 40, 0]}},
+            {"frame": 25, "curve": "settle", "bone_rot_deg": {"upper_arm.R": [0, 45, 0]}}
+          ],
+          "deltas": [
+            {"bone": "forearm.R", "from_frame": 7, "to_frame": 7, "rot_deg": [0, 75, 0]},
+            {"bone": "forearm.R", "from_frame": 18, "to_frame": 18, "rot_deg": [0, 85, 0]}
+          ]
+        }"#,
+    );
+
+    let (_, score1) = run_cli(
+        &dir,
+        Some(1),
+        r#"{"op":"score","model":"pop.glb","clip":"PopTest","fps":30,"impact_frames":[18],"impact_margin_frames":2}"#,
+    );
+    let kin1 = score1.get("result").get("dynamics").get("kinematics");
+    let pop_count1 = kin1.get("popping_span_count").as_f64();
+    assert!(
+        pop_count1 >= 1.0,
+        "expected popping_spans >= 1, got {kin1:?}"
+    );
+
+    let spans1 = kin1.get("popping_spans").as_arr();
+    assert!(
+        spans1.iter().any(|s| {
+            let pk = s.get("peak_frame").as_f64();
+            (6.0..=9.0).contains(&pk)
+        }),
+        "expected non-hit pop near frame 7, got {spans1:?}"
+    );
+    assert!(
+        spans1.iter().all(|s| {
+            let pk = s.get("peak_frame").as_f64();
+            !(16.0..=20.0).contains(&pk)
+        }),
+        "impact frame 18 window should be exempted: {spans1:?}"
+    );
+
+    let patches = score1.get("result").get("suggested_patches").as_arr();
+    let pop_patch = patches
+        .iter()
+        .find(|p| {
+            matches!(p.get("op"), Val::Str(op) if op == "clip-edit")
+                && matches!(p.get("issue"), Val::Str(iss) if iss == "non_hit_angular_pop")
+        })
+        .expect("expected clip-edit non_hit_angular_pop suggested_patch");
+    let patch_obj = pop_patch.get("patch");
+    assert!(
+        !patch_obj.get("smooth_spans").as_arr().is_empty(),
+        "expected smooth_spans in clip-edit patch: {pop_patch:?}"
+    );
+
+    // Apply the suggested clip-edit patch directly!
+    let mut fix_job = match patch_obj {
+        Val::Obj(m) => m.clone(),
+        other => panic!("unexpected patch object: {other:?}"),
+    };
+    fix_job.insert("op".into(), Val::Str("clip-edit".into()));
+    fix_job.insert("model".into(), Val::Str("pop.glb".into()));
+    fix_job.insert("source_clip".into(), Val::Str("PopTest".into()));
+    fix_job.insert("clip".into(), Val::Str("PopFixed".into()));
+    fix_job.insert("output".into(), Val::Str("pop_fixed.glb".into()));
+    fix_job.insert("fps".into(), Val::Num(30.0));
+    let fix_json = val_to_json(&Val::Obj(fix_job));
+    let _ = run_cli(&dir, Some(1), &fix_json);
+
+    let (_, score2) = run_cli(
+        &dir,
+        Some(1),
+        r#"{"op":"score","model":"pop_fixed.glb","clip":"PopFixed","fps":30,"impact_frames":[18],"impact_margin_frames":2}"#,
+    );
+    let kin2 = score2.get("result").get("dynamics").get("kinematics");
+    let max_alpha1 = kin1.get("max_local_angular_accel_deg_s2").as_f64();
+    let max_alpha2 = kin2.get("max_local_angular_accel_deg_s2").as_f64();
+    assert!(
+        max_alpha2 < max_alpha1 * 0.5,
+        "expected smooth_spans patch to cut non-hit angular popping acceleration by >50%: before={max_alpha1:.1}, after={max_alpha2:.1}"
+    );
+    assert_eq!(
+        kin2.get("popping_span_count").as_f64(),
+        0.0,
+        "expected popping_span_count == 0 after smooth_spans patch, got {kin2:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn contact_detect_com_drift_spans_and_pelvis_shift_loop() {
+    let dir = temp_dir("drift_loop");
+    write_sword_rig(&dir);
+
+    // Grounded animation where chest/upper body shifts +0.85m in X outside planted feet
+    let _ = run_cli(
+        &dir,
+        Some(1),
+        r#"{
+          "op": "clip-edit",
+          "model": "sword_rig.gltf",
+          "clip": "DriftTest",
+          "output": "drift.glb",
+          "frames": 25,
+          "fps": 30,
+          "keyposes": [
+            {"frame": 0, "curve": "ease", "root_offset": [0, 0, 0]},
+            {"frame": 24, "curve": "ease", "root_offset": [0, 0, 0]}
+          ],
+          "deltas": [
+            {"bone": "chest", "from_frame": 6, "to_frame": 18, "trans": [0.85, 0, 0], "ease_in_f": 4, "ease_out_f": 4}
+          ]
+        }"#,
+    );
+
+    let (_, score1) = run_cli(
+        &dir,
+        Some(1),
+        r#"{
+          "op": "score",
+          "model": "drift.glb",
+          "clip": "DriftTest",
+          "fps": 30,
+          "contacts": {"foot.L": [[0, 24]], "foot.R": [[0, 24]]}
+        }"#,
+    );
+    let com1 = score1.get("result").get("dynamics").get("com_support");
+    assert_eq!(com1.get("contact_source").as_str(), "contact_detect");
+    assert!(
+        com1.get("drift_span_count").as_f64() >= 1.0,
+        "expected drift_span_count >= 1, got {com1:?}"
+    );
+    let span0 = &com1.get("drift_spans").as_arr()[0];
+    assert_eq!(span0.get("balance_bone").as_str(), "chest");
+    let rec_trans = span0.get("recommended_trans").as_arr();
+    assert!(
+        rec_trans[0].as_f64() < -0.2,
+        "expected negative X chest counter-shift recommendation, got {rec_trans:?}"
+    );
+
+    let patches = score1.get("result").get("suggested_patches").as_arr();
+    let drift_patch = patches
+        .iter()
+        .find(|p| {
+            matches!(p.get("op"), Val::Str(op) if op == "clip-edit")
+                && matches!(p.get("issue"), Val::Str(iss) if iss == "com_support_drift")
+        })
+        .expect("expected clip-edit com_support_drift suggested_patch");
+
+    let mut fix_job = match drift_patch.get("patch") {
+        Val::Obj(m) => m.clone(),
+        other => panic!("unexpected patch object: {other:?}"),
+    };
+    fix_job.insert("op".into(), Val::Str("clip-edit".into()));
+    fix_job.insert("model".into(), Val::Str("drift.glb".into()));
+    fix_job.insert("source_clip".into(), Val::Str("DriftTest".into()));
+    fix_job.insert("clip".into(), Val::Str("DriftFixed".into()));
+    fix_job.insert("output".into(), Val::Str("drift_fixed.glb".into()));
+    fix_job.insert("fps".into(), Val::Num(30.0));
+    let _ = run_cli(&dir, Some(1), &val_to_json(&Val::Obj(fix_job)));
+
+    let (_, score2) = run_cli(
+        &dir,
+        Some(1),
+        r#"{
+          "op": "score",
+          "model": "drift_fixed.glb",
+          "clip": "DriftFixed",
+          "fps": 30,
+          "contacts": {"foot.L": [[0, 24]], "foot.R": [[0, 24]]}
+        }"#,
+    );
+    let com2 = score2.get("result").get("dynamics").get("com_support");
+    let max1 = span0.get("max_margin_m").as_f64();
+    let max2 = if com2.get("drift_span_count").as_f64() == 0.0 {
+        0.0
+    } else {
+        com2.get("drift_spans").as_arr()[0]
+            .get("max_margin_m")
+            .as_f64()
+    };
+    assert!(
+        max2 < max1 * 0.5,
+        "expected pelvis counter-shift patch to cut CoM support drift: before={max1:.3}m, after={max2:.3}m"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

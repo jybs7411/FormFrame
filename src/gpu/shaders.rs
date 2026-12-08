@@ -61,6 +61,8 @@ uniform int u_mode;
 uniform int u_has_base_tex;
 uniform int u_base_uv_idx;
 uniform float u_alpha_cut;
+uniform vec2 u_uv_offset;
+uniform vec2 u_uv_scale;
 uniform vec4 u_base_factor;
 uniform sampler2D u_base_tex;
 
@@ -71,7 +73,7 @@ void main() {
     if (u_alpha_cut > 0.0) {
         float a = u_base_factor.a;
         if (u_has_base_tex != 0) {
-            vec2 uv = u_base_uv_idx == 1 ? v_uv1 : v_uv0;
+            vec2 uv = (u_base_uv_idx == 1 ? v_uv1 : v_uv0) * u_uv_scale + u_uv_offset;
             a *= texture(u_base_tex, uv).a;
         }
         if (a < u_alpha_cut) {
@@ -591,6 +593,8 @@ uniform sampler2D u_backdrop_tex;
 uniform int u_transparent;
 uniform int u_has_floor;
 uniform float u_floor_y;
+uniform vec3 u_floor_color;
+uniform vec3 u_floor_legacy_srgb;
 uniform vec3 u_scene_center;
 uniform float u_scene_radius;
 
@@ -635,7 +639,7 @@ void main() {{
 
     vec3 shaded = bg.rgb;
     if (u_pbr != 0) {{
-        vec3 base_fl = vec3(0.11, 0.12, 0.13);
+        vec3 base_fl = u_floor_color;
         vec3 c = shade_surface(
             p, wn, normalize(-ray),
             base_fl, 0.75, 0.0, 1.0, vec3(0.0), 0.04, 0.0,
@@ -649,14 +653,14 @@ void main() {{
             float nl = max(dot(wn, u_lights_dir[i]), 0.0);
             irrad += u_lights_color[i] * (u_lights_intensity[i] * nl * (i == 0 ? lit : 1.0));
         }}
-        vec3 fl_srgb = vec3(106.0, 109.0, 114.0) / 255.0 * irrad * u_exposure;
+        vec3 fl_srgb = u_floor_legacy_srgb * irrad * u_exposure;
         shaded = mix(bg.rgb, fl_srgb, fade);
     }}
 
     out_rt0 = vec4(shaded, fade);
     out_rt1 = vec4(n_view, 1.0 / d);
     out_rt2 = vec4(0.75, 0.04, 0.0, 0.0);
-    out_rt3 = vec4(0.11, 0.12, 0.13, 0.0);
+    out_rt3 = vec4(u_floor_color, 0.0);
 }}
 "#
     )
@@ -667,6 +671,7 @@ layout(location = 0) in vec3 a_pos;
 layout(location = 1) in vec3 a_norm;
 layout(location = 2) in vec2 a_uv0;
 layout(location = 3) in vec2 a_uv1;
+layout(location = 4) in vec4 a_color;
 
 uniform vec3 u_view_eye;
 uniform vec3 u_view_right;
@@ -676,12 +681,14 @@ uniform float u_view_focal;
 uniform vec2 u_view_size;
 uniform int u_view_ortho;
 uniform vec2 u_view_range;
+uniform float u_depth_bias_m;
 
 out vec3 v_world_pos;
 out vec3 v_world_norm;
 out vec3 v_view_norm;
 out vec2 v_uv0;
 out vec2 v_uv1;
+out vec4 v_color;
 out float v_cam_z;
 
 void main() {
@@ -690,26 +697,28 @@ void main() {
     v_view_norm = vec3(dot(a_norm, u_view_right), dot(a_norm, u_view_up), -dot(a_norm, u_view_back));
     v_uv0 = a_uv0;
     v_uv1 = a_uv1;
+    v_color = a_color;
 
     vec3 d = a_pos - u_view_eye;
     float cx = dot(d, u_view_right);
     float cy = dot(d, u_view_up);
     float cz = -dot(d, u_view_back);
-    v_cam_z = cz;
+    float cz_d = max(cz - u_depth_bias_m, 0.001);
+    v_cam_z = cz_d;
 
     if (u_view_ortho != 0) {
         float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
         float span = max(u_view_range.y * 2.0, 100.0);
-        float nz = (cz - 0.001) / span;
+        float nz = (cz_d - 0.001) / span;
         gl_Position = vec4(nx, ny, nz * 2.0 - 1.0, 1.0);
     } else {
         float nx = (cx * u_view_focal) / (u_view_size.x * 0.5);
         float ny = (cy * u_view_focal) / (u_view_size.y * 0.5);
         float far_d = max(u_view_range.y, 1.0);
         float near_d = 0.001;
-        float clip_z = (cz * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
-        gl_Position = vec4(nx, ny, clip_z, cz);
+        float clip_z_d = (cz_d * (far_d + near_d) - 2.0 * far_d * near_d) / max(far_d - near_d, 1e-4);
+        gl_Position = vec4(nx, ny, clip_z_d * (cz / cz_d), cz);
     }
 }
 "#;
@@ -722,6 +731,7 @@ in vec3 v_world_norm;
 in vec3 v_view_norm;
 in vec2 v_uv0;
 in vec2 v_uv1;
+in vec4 v_color;
 in float v_cam_z;
 
 layout(location = 0) out vec4 out_rt0;
@@ -753,6 +763,21 @@ uniform int u_has_tex[5];
 uniform int u_tex_uv[5];
 uniform sampler2D u_tex[5];
 
+// Ink & keyframed material uniforms
+uniform int u_unlit;
+uniform float u_mat_opacity;
+uniform vec2 u_uv_offset;
+uniform vec2 u_uv_scale;
+uniform vec4 u_mat_color;
+uniform vec4 u_mat_emit;
+uniform int u_has_erosion;
+uniform sampler2D u_erosion_tex;
+uniform vec4 u_erosion_params; // (erosion, softness, edge_width, has_edge_color)
+uniform vec3 u_edge_color;
+uniform int u_has_back_tex;
+uniform sampler2D u_back_tex;
+uniform vec4 u_alpha_bands; // (b0, b1, b2, enabled > 0.5)
+
 // Procedural override uniforms
 uniform int u_proc_shader; // -1 = none, 0..=11 = procedural
 uniform vec4 u_proc_color; // rgb + has_color(w > 0.5)
@@ -773,7 +798,7 @@ uniform float u_npr_sss_wrap;
 uniform vec3 u_npr_sss_col;
 
 vec2 sel_uv(int idx) {{
-    return idx == 1 ? v_uv1 : v_uv0;
+    return (idx == 1 ? v_uv1 : v_uv0) * u_uv_scale + u_uv_offset;
 }}
 
 vec4 eval_proc(
@@ -1114,12 +1139,37 @@ void main() {{
     wn = u_view_right * vn.x + u_view_up * vn.y - u_view_back * vn.z;
 
     vec4 base = u_base_factor;
-    if (u_has_tex[0] != 0) {{
+    if (!gl_FrontFacing && u_has_back_tex != 0) {{
+        vec4 s = texture(u_back_tex, sel_uv(0));
+        base *= vec4(pow(s.rgb, vec3(2.2)), s.a);
+    }} else if (u_has_tex[0] != 0) {{
         vec4 s = texture(u_tex[0], sel_uv(u_tex_uv[0]));
         base *= vec4(pow(s.rgb, vec3(2.2)), s.a);
     }}
-    if (u_alpha_cut > 0.0 && base.a < u_alpha_cut) discard;
-    float blend_a = clamp(base.a, 0.0, 1.0);
+    float alpha = base.a * v_color.a * u_mat_opacity;
+    float eb = 0.0;
+    if (u_has_erosion != 0) {{
+        float h = texture(u_erosion_tex, sel_uv(0)).r;
+        float eff_er = u_erosion_params.x;
+        float soft = max(u_erosion_params.y, 1e-4);
+        float th = eff_er * (1.0 + 2.0 * soft) - soft;
+        float cut = smoothstep(th - soft, th + soft, h);
+        if (cut < 0.004) discard;
+        alpha *= cut;
+        if (u_erosion_params.w > 0.5 && u_erosion_params.z > 0.0) {{
+            float t = clamp((h - th) / u_erosion_params.z, 0.0, 1.0);
+            eb = 1.0 - t * t * (3.0 - 2.0 * t);
+        }}
+    }}
+    if (u_alpha_bands.w > 0.5) {{
+        float a_in = clamp(alpha, 0.0, 1.0);
+        float s0 = smoothstep(0.01, 0.11, a_in);
+        float s1 = smoothstep(0.31, 0.41, a_in);
+        float s2 = smoothstep(0.63, 0.73, a_in);
+        alpha = clamp(u_alpha_bands.x * s0 + (u_alpha_bands.y - u_alpha_bands.x) * s1 + (u_alpha_bands.z - u_alpha_bands.y) * s2, 0.0, 1.0);
+    }}
+    if (u_alpha_cut > 0.0 && alpha < u_alpha_cut) discard;
+    float blend_a = clamp(alpha, 0.0, 1.0);
     if (u_is_blend != 0 && blend_a <= 0.0) discard;
 
     float rough = u_rough;
@@ -1196,18 +1246,26 @@ void main() {{
         if (u_proc_emit.w < 0.5 && he != 0) emit = out_em;
         wn = out_wn;
     }}
+    if (u_mat_color.w > 0.5) surf_base = u_mat_color.rgb;
+    if (u_mat_emit.w > 0.5) emit = u_mat_emit.rgb;
+    surf_base *= v_color.rgb;
+    if (u_erosion_params.w > 0.5 && eb > 0.0) surf_base = mix(surf_base, u_edge_color, eb);
     vec3 final_vn = vec3(dot(wn, u_view_right), dot(wn, u_view_up), -dot(wn, u_view_back));
     if (final_vn.z < 0.0) final_vn = -final_vn;
 
     float vis = dir_shadow_vis(v_world_pos, wn);
     vec3 rgb = vec3(0.0);
     if (u_pbr != 0) {{
-        rgb = shade_surface(
-            v_world_pos, wn, eye, surf_base, rough, metal, ao, emit, diel, sheen,
-            u_npr_ramp, u_npr_bands, u_npr_param1, u_npr_tint,
-            u_npr_rim.x, u_npr_rim.y, u_npr_rim_col, u_npr_rim.z,
-            u_npr_sss_wrap, u_npr_sss_col, vis
-        );
+        if (u_unlit != 0) {{
+            rgb = surf_base + emit;
+        }} else {{
+            rgb = shade_surface(
+                v_world_pos, wn, eye, surf_base, rough, metal, ao, emit, diel, sheen,
+                u_npr_ramp, u_npr_bands, u_npr_param1, u_npr_tint,
+                u_npr_rim.x, u_npr_rim.y, u_npr_rim_col, u_npr_rim.z,
+                u_npr_sss_wrap, u_npr_sss_col, vis
+            );
+        }}
     }} else {{
         vec3 irrad = u_lights_ambient;
         for (int i = 0; i < 3; i++) {{
@@ -1216,9 +1274,14 @@ void main() {{
             irrad += u_lights_color[i] * (u_lights_intensity[i] * nl * (i == 0 ? vis : 1.0));
         }}
         vec3 leg = u_legacy_factor.rgb;
-        if (u_has_tex[0] != 0) leg *= texture(u_tex[0], sel_uv(u_tex_uv[0])).rgb;
-        vec3 lit_rgb = leg * irrad * u_exposure + emit;
-        if (u_proc_shader >= 0) lit_rgb = surf_base * irrad * u_exposure + emit;
+        if (!gl_FrontFacing && u_has_back_tex != 0) leg *= texture(u_back_tex, sel_uv(0)).rgb;
+        else if (u_has_tex[0] != 0) leg *= texture(u_tex[0], sel_uv(u_tex_uv[0])).rgb;
+        if (u_mat_color.w > 0.5) leg = pow(max(u_mat_color.rgb, vec3(0.0)), vec3(1.0 / 2.2));
+        leg *= v_color.rgb;
+        if (u_erosion_params.w > 0.5 && eb > 0.0) leg = mix(leg, pow(max(u_edge_color, vec3(0.0)), vec3(1.0 / 2.2)), eb);
+        vec3 lit_rgb = (u_proc_shader >= 0)
+            ? (u_unlit != 0 ? surf_base : surf_base * irrad * u_exposure) + emit
+            : (u_unlit != 0 ? leg + emit : leg * irrad * u_exposure + emit);
         rgb = clamp(lit_rgb, 0.0, 1.0);
     }}
 
@@ -2454,3 +2517,210 @@ void main() {
     }
 }
 "#;
+
+pub(crate) const FLUID_VS: &str = r#"#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec2 a_uv;
+
+uniform vec3 u_view_eye;
+uniform vec3 u_view_right;
+uniform vec3 u_view_up;
+uniform vec3 u_view_back;
+uniform float u_view_focal;
+uniform vec2 u_view_size;
+uniform int u_view_ortho;
+
+out vec3 v_world_pos;
+out vec2 v_uv;
+out float v_cam_z;
+
+void main() {
+    v_world_pos = a_pos;
+    v_uv = a_uv;
+    vec3 d = a_pos - u_view_eye;
+    float cx = dot(d, u_view_right);
+    float cy = dot(d, u_view_up);
+    float cz = -dot(d, u_view_back);
+    v_cam_z = cz;
+    float w = u_view_ortho != 0 ? 1.0 : cz;
+    gl_Position = vec4((cx * u_view_focal) / (u_view_size.x * 0.5), (cy * u_view_focal) / (u_view_size.y * 0.5), 0.0, w);
+}
+"#;
+
+pub(crate) fn fluid_fs() -> String {
+    r#"#version 330 core
+in vec3 v_world_pos;
+in vec2 v_uv;
+in float v_cam_z;
+
+layout(location = 0) out vec4 out_rt0;
+
+uniform sampler2D u_scene_rt1;
+uniform sampler2D u_scene_rt2;
+uniform sampler2D u_gas_tex;
+
+uniform vec3 u_view_eye;
+uniform vec3 u_view_right;
+uniform vec3 u_view_up;
+uniform vec3 u_view_back;
+uniform float u_view_focal;
+uniform vec2 u_view_size;
+uniform int u_view_ortho;
+
+uniform vec3 u_ink_color;
+uniform vec3 u_wash_steps;
+uniform float u_opacity;
+uniform vec2 u_standing_clear;
+uniform float u_floor_y;
+uniform int u_cover_pass;
+
+float fl_hash2(vec2 p) {
+    return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
+}
+
+float fl_noise2(vec2 p) {
+    vec2 k = floor(p);
+    vec2 f = p - k;
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = fl_hash2(k);
+    float b = fl_hash2(k + vec2(1.0, 0.0));
+    float c = fl_hash2(k + vec2(0.0, 1.0));
+    float d = fl_hash2(k + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float fl_smoothstep(float e0, float e1, float x) {
+    float span = max(e1 - e0, 1e-9);
+    float t = clamp((x - e0) / span, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+void main() {
+    if (v_cam_z < 0.001) discard;
+    float iz = 1.0 / v_cam_z;
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    float opaque = abs(texelFetch(u_scene_rt1, px, 0).w);
+    if (iz <= opaque) discard;
+
+    float gas_r = max(texture(u_gas_tex, v_uv).r, 0.0);
+    float tooth = 0.8 + 0.4 * fl_noise2(v_world_pos.xz * 24.0);
+    float d = gas_r * tooth;
+    float d0 = fl_smoothstep(0.03, 0.30, d);
+    float d1 = fl_smoothstep(0.22, 0.38, d);
+    float d2 = fl_smoothstep(0.46, 0.60, d);
+    float wash = clamp(u_wash_steps.x * d0 + u_wash_steps.y * d1 + u_wash_steps.z * d2, 0.0, 1.0);
+
+    float clear = 1.0;
+    if (opaque > 0.0) {
+        float sd = 1.0 / opaque;
+        float sx = (gl_FragCoord.x - u_view_size.x * 0.5) / u_view_focal;
+        float sy = (gl_FragCoord.y - u_view_size.y * 0.5) / u_view_focal;
+        vec3 axis = u_view_right * sx + u_view_up * sy;
+        vec3 wp = u_view_ortho != 0
+            ? (u_view_eye + axis - u_view_back * sd)
+            : (u_view_eye + (axis - u_view_back) * sd);
+        float lo = u_floor_y + u_standing_clear.x;
+        float hi = u_floor_y + u_standing_clear.y;
+        if (hi > lo) {
+            clear = 1.0 - fl_smoothstep(lo, hi, wp.y);
+        }
+    }
+
+    float a = clamp(wash * u_opacity * clear, 0.0, 1.0);
+    if (a <= 1e-6) discard;
+
+    if (u_cover_pass != 0) {
+        float hero = texelFetch(u_scene_rt2, px, 0).b;
+        if (hero < 0.5) discard;
+        out_rt0 = vec4(0.0, 0.0, 0.0, a);
+        return;
+    }
+
+    out_rt0 = vec4(u_ink_color * a, a);
+}
+"#
+    .to_string()
+}
+
+pub(crate) fn build_custom_mesh_fs(spec: &crate::material::CustomShaderSpec) -> (String, usize) {
+    let mut src = String::from(
+        r#"#version 330 core
+in vec3 v_world_pos;
+in vec3 v_world_norm;
+in vec3 v_view_norm;
+in vec2 v_uv0;
+in vec2 v_uv1;
+in vec4 v_color;
+in float v_cam_z;
+
+layout(location = 0) out vec4 out_rt0;
+layout(location = 1) out vec4 out_rt1;
+layout(location = 2) out vec4 out_rt2;
+layout(location = 3) out vec4 out_rt3;
+layout(location = 4) out vec4 out_rt4;
+layout(location = 5) out vec4 out_rt5;
+
+uniform float u_time;
+uniform int u_frame;
+uniform vec3 u_view_eye;
+uniform vec3 u_view_right;
+uniform vec3 u_view_up;
+uniform vec3 u_view_back;
+uniform float u_view_focal;
+uniform vec2 u_view_size;
+uniform int u_view_ortho;
+uniform vec2 u_view_range;
+uniform float u_depth_bias_m;
+
+uniform float u_mat_opacity;
+uniform vec2 u_uv_offset;
+uniform vec2 u_uv_scale;
+uniform vec4 u_mat_color;
+uniform vec4 u_mat_emit;
+uniform sampler2D u_base_tex;
+uniform int u_has_base_tex;
+uniform sampler2D u_tex0;
+uniform sampler2D u_tex1;
+uniform sampler2D u_tex2;
+uniform sampler2D u_tex3;
+uniform int u_has_custom_tex[4];
+uniform sampler2D u_scene_rt1;
+uniform int u_pbr;
+uniform int u_is_blend;
+uniform vec3 u_mask_rgb;
+uniform float u_mask_id;
+uniform float u_hero_mask;
+uniform int u_is_emitter;
+"#,
+    );
+    for (uname, uval) in &spec.uniforms {
+        src.push_str(&format!("uniform {} {};\n", uval.glsl_type(), uname));
+    }
+    src.push('\n');
+    let user_start_line = src.lines().count() + 1;
+    src.push_str(&spec.source);
+    src.push_str(
+        r#"
+
+void main() {
+    vec4 res = shade_custom();
+    float a = clamp(res.a * u_mat_opacity, 0.0, 1.0);
+    if (u_is_blend != 0) {
+        if (a <= 1e-4) discard;
+        out_rt0 = vec4(res.rgb, a);
+        return;
+    }
+    vec3 vn = normalize(v_view_norm);
+    if (dot(vn, vec3(0.0, 0.0, 1.0)) < 0.0) vn = -vn;
+    float inv_z = 1.0 / max(v_cam_z, 0.001);
+    out_rt0 = vec4(res.rgb, 1.0);
+    out_rt1 = vec4(vn, u_is_emitter != 0 ? -inv_z : inv_z);
+    out_rt2 = vec4(0.85, 0.04, u_hero_mask, 0.0);
+    out_rt3 = vec4(clamp(res.rgb, 0.0, 1.0), 0.0);
+    out_rt4 = vec4(u_mask_rgb, u_mask_id);
+    out_rt5 = vec4(u_is_emitter != 0 ? res.rgb : vec3(0.0), 1.0);
+}
+"#,
+    );
+    (src, user_start_line)
+}

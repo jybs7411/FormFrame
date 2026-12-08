@@ -777,6 +777,7 @@ mod tests {
                 node: 0,
                 verts: vec![V(0., 0., 0.); 5000],
                 normals: vec![],
+                colors: vec![],
                 triangles: vec![[0, 1, 2]; 8000],
                 weights: vec![],
                 binds: vec![],

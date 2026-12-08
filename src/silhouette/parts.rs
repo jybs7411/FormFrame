@@ -266,6 +266,7 @@ mod tests {
             binds: vec![],
             triangles: vec![[0, 1, 2], [3, 4, 5]],
             normals: vec![],
+            colors: vec![],
             uv: vec![],
             material: None,
             targets: vec![],

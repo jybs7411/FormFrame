@@ -138,6 +138,14 @@ impl View {
         )
     }
 
+    pub(crate) fn px_world(self, p: V) -> f64 {
+        if self.ortho {
+            1.0 / self.focal.max(1e-6)
+        } else {
+            self.space(p).2.max(0.01) / self.focal.max(1e-6)
+        }
+    }
+
     pub(super) fn world_normal(self, n: V) -> V {
         self.right * n.0 + self.up * n.1 + self.back * n.2
     }

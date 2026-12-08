@@ -1008,6 +1008,7 @@ mod tests {
                 node: 0,
                 verts: verts.clone(),
                 normals: vec![],
+                colors: vec![],
                 triangles: vec![],
                 weights: vec![],
                 binds: vec![],

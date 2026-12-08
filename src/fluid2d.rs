@@ -1,0 +1,1344 @@
+use crate::{R, fail, json::*, math::V, vfx::Clock};
+use std::f64::consts::PI;
+
+#[inline]
+pub(crate) fn fract_glsl(x: f64) -> f64 {
+    x - x.floor()
+}
+
+#[inline]
+pub(crate) fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let span = (e1 - e0).max(1e-9);
+    let t = ((x - e0) / span).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+pub(crate) fn hash2(px: f64, py: f64) -> f64 {
+    fract_glsl((px * 12.9898 + py * 78.233).sin() * 43758.5453)
+}
+
+#[inline]
+pub(crate) fn noise2(px: f64, py: f64) -> f64 {
+    let kx = px.floor();
+    let ky = py.floor();
+    let fx = px - kx;
+    let fy = py - ky;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let a = hash2(kx, ky);
+    let b = hash2(kx + 1.0, ky);
+    let c = hash2(kx, ky + 1.0);
+    let d = hash2(kx + 1.0, ky + 1.0);
+    let l0 = a + (b - a) * ux;
+    let l1 = c + (d - c) * ux;
+    l0 + (l1 - l0) * uy
+}
+
+#[inline]
+fn eddy2(qx: f64, qy: f64) -> [f64; 2] {
+    const E: f64 = 0.2;
+    let inv = 1.0 / (2.0 * E);
+    [
+        (noise2(qx, qy + E) - noise2(qx, qy - E)) * inv,
+        (noise2(qx - E, qy) - noise2(qx + E, qy)) * inv,
+    ]
+}
+
+#[derive(Clone)]
+pub struct FluidVentSpec {
+    pub static_from: Option<V>,
+    pub static_to: Option<V>,
+    pub attach_actor: Option<usize>,
+    pub attach_bone: Option<usize>,
+    pub attach_offset: V,
+    pub t0: f64,
+    pub t1: f64,
+    pub vel: Option<[f64; 2]>,
+    pub dose: f64,
+    pub radius: f64,
+    pub push: f64,
+    pub height: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+pub struct FluidColliderSpec {
+    pub actor: usize,
+    pub bone: Option<usize>,
+    pub radius: f64,
+    pub rest_push: f64,
+    pub max_speed: f64,
+}
+
+#[derive(Clone)]
+pub struct Fluid2dConfig {
+    pub vel_n: usize,
+    pub gas_n: usize,
+    pub jacobi: usize,
+    pub size_m: f64,
+    pub center: [f64; 2],
+    pub follow_actor: Option<usize>,
+    pub floor_y: f64,
+    pub rows: usize,
+    pub vorticity: f64,
+    pub swirl: f64,
+    pub damp: f64,
+    pub max_speed: f64,
+    pub thin: f64,
+    pub erode: f64,
+    pub fray: f64,
+    pub settle_y: f64,
+    pub sink_rate: f64,
+    pub color: [f64; 3],
+    pub opacity: f64,
+    pub wash_steps: [f64; 3],
+    pub standing_clear: [f64; 2],
+    pub substeps: usize,
+    pub vents: Vec<FluidVentSpec>,
+    pub colliders: Vec<FluidColliderSpec>,
+}
+
+impl Default for Fluid2dConfig {
+    fn default() -> Self {
+        Self {
+            vel_n: 64,
+            gas_n: 128,
+            jacobi: 12,
+            size_m: 8.0,
+            center: [0.0, 0.0],
+            follow_actor: None,
+            floor_y: 0.0,
+            rows: 32,
+            vorticity: 4.0,
+            swirl: 5.0,
+            damp: 2.2,
+            max_speed: 6.0,
+            thin: 2.0,
+            erode: 0.36,
+            fray: 11.0,
+            settle_y: 0.35,
+            sink_rate: 1.6,
+            color: [0.015, 0.012, 0.010],
+            opacity: 1.0,
+            wash_steps: [0.20, 0.14, 0.16],
+            standing_clear: [0.10, 0.35],
+            substeps: 2,
+            vents: Vec::new(),
+            colliders: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct FluidFrameSnapshot {
+    pub window_xz: [f32; 2],
+    pub size_m: f32,
+    pub floor_y: f32,
+    pub gas_n: usize,
+    pub gas: Vec<[f32; 2]>,
+}
+
+pub struct FluidLayer {
+    pub config: Fluid2dConfig,
+    pub frames: Vec<Option<FluidFrameSnapshot>>,
+}
+
+pub struct FluidSystem {
+    pub layers: Vec<FluidLayer>,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveVent {
+    ax: f64,
+    az: f64,
+    bx: f64,
+    bz: f64,
+    vx: f64,
+    vz: f64,
+    push: f64,
+    radius: f64,
+    dose: f64,
+    ha: f64,
+    hb: f64,
+    along: f64,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveCollider {
+    x: f64,
+    z: f64,
+    r: f64,
+    vx: f64,
+    vz: f64,
+    rest_push: f64,
+}
+
+struct FluidGrid {
+    vel_n: usize,
+    gas_n: usize,
+    size_m: f64,
+    window: [f64; 2],
+    was_window: [f64; 2],
+    clock: f64,
+    vel: Vec<[f64; 2]>,
+    vel2: Vec<[f64; 2]>,
+    vel_hat: Vec<[f64; 2]>,
+    div: Vec<f64>,
+    p: Vec<f64>,
+    p2: Vec<f64>,
+    gas: Vec<[f64; 2]>,
+    gas2: Vec<[f64; 2]>,
+    gas_hat: Vec<[f64; 2]>,
+}
+
+impl FluidGrid {
+    fn new(vel_n: usize, gas_n: usize, size_m: f64, center: [f64; 2]) -> Self {
+        let cell = size_m / vel_n as f64;
+        let wx = ((center[0] - size_m * 0.5) / cell).floor() * cell;
+        let wz = ((center[1] - size_m * 0.5) / cell).floor() * cell;
+        let vn2 = vel_n * vel_n;
+        let gn2 = gas_n * gas_n;
+        Self {
+            vel_n,
+            gas_n,
+            size_m,
+            window: [wx, wz],
+            was_window: [wx, wz],
+            clock: 0.0,
+            vel: vec![[0.0; 2]; vn2],
+            vel2: vec![[0.0; 2]; vn2],
+            vel_hat: vec![[0.0; 2]; vn2],
+            div: vec![0.0; vn2],
+            p: vec![0.0; vn2],
+            p2: vec![[0.0; 2]; vn2].into_iter().map(|_| 0.0).collect(),
+            gas: vec![[0.0; 2]; gn2],
+            gas2: vec![[0.0; 2]; gn2],
+            gas_hat: vec![[0.0; 2]; gn2],
+        }
+    }
+
+    #[inline]
+    fn world_of(&self, win: [f64; 2], u: f64, v: f64) -> (f64, f64) {
+        (win[0] + u * self.size_m, win[1] + v * self.size_m)
+    }
+
+    #[inline]
+    fn uv_of(&self, win: [f64; 2], wx: f64, wz: f64) -> (f64, f64) {
+        ((wx - win[0]) / self.size_m, (wz - win[1]) / self.size_m)
+    }
+
+    #[inline]
+    fn sample_bilinear_zero(buf: &[[f64; 2]], n: usize, u: f64, v: f64) -> [f64; 2] {
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return [0.0, 0.0];
+        }
+        let nf = n as f64;
+        let tx = (u * nf - 0.5).clamp(0.0, nf - 1.0);
+        let ty = (v * nf - 0.5).clamp(0.0, nf - 1.0);
+        let x0 = tx.floor() as usize;
+        let y0 = ty.floor() as usize;
+        let x1 = (x0 + 1).min(n - 1);
+        let y1 = (y0 + 1).min(n - 1);
+        let fx = tx - x0 as f64;
+        let fy = ty - y0 as f64;
+        let c00 = buf[y0 * n + x0];
+        let c10 = buf[y0 * n + x1];
+        let c01 = buf[y1 * n + x0];
+        let c11 = buf[y1 * n + x1];
+        let r0 = c00[0] + (c10[0] - c00[0]) * fx;
+        let r1 = c01[0] + (c11[0] - c01[0]) * fx;
+        let g0 = c00[1] + (c10[1] - c00[1]) * fx;
+        let g1 = c01[1] + (c11[1] - c01[1]) * fx;
+        [r0 + (r1 - r0) * fy, g0 + (g1 - g0) * fy]
+    }
+
+    #[inline]
+    fn texel_clamped(buf: &[[f64; 2]], n: usize, ix: isize, iy: isize) -> [f64; 2] {
+        let cx = ix.clamp(0, n as isize - 1) as usize;
+        let cy = iy.clamp(0, n as isize - 1) as usize;
+        buf[cy * n + cx]
+    }
+
+    #[inline]
+    fn collider_at(cols: &[ActiveCollider], wx: f64, wz: f64) -> Option<ActiveCollider> {
+        for &c in cols {
+            let dx = wx - c.x;
+            let dz = wz - c.z;
+            if dx * dx + dz * dz < c.r * c.r {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    fn gas_advect_vel(&self, cols: &[ActiveCollider], wx: f64, wz: f64) -> [f64; 2] {
+        let (u, v) = self.uv_of(self.window, wx, wz);
+        let mut out = Self::sample_bilinear_zero(&self.vel, self.vel_n, u, v);
+        for &c in cols {
+            let dx = wx - c.x;
+            let dz = wz - c.z;
+            let r = (dx * dx + dz * dz).sqrt();
+            if r > 1e-4 && c.rest_push != 0.0 {
+                let off = (r - c.r - 0.12) / 0.2;
+                let mag = c.rest_push * (-off * off).exp();
+                out[0] += (dx / r) * mag;
+                out[1] += (dz / r) * mag;
+            }
+        }
+        out
+    }
+
+    fn maccormack_advect_vel(&mut self, dt: f64) {
+        let n = self.vel_n;
+        // Pass 0: backward semi-Lagrangian -> vel_hat
+        for y in 0..n {
+            let v = (y as f64 + 0.5) / n as f64;
+            for x in 0..n {
+                let u = (x as f64 + 0.5) / n as f64;
+                let (wx, wz) = self.world_of(self.window, u, v);
+                let (bu, bv) = self.uv_of(self.was_window, wx, wz);
+                let vel_here = Self::sample_bilinear_zero(&self.vel, n, bu, bv);
+                let (pu, pv) = self.uv_of(
+                    self.was_window,
+                    wx - vel_here[0] * dt,
+                    wz - vel_here[1] * dt,
+                );
+                self.vel_hat[y * n + x] = Self::sample_bilinear_zero(&self.vel, n, pu, pv);
+            }
+        }
+        // Pass 1: forward correction with 4-texel min/max clamp -> vel2
+        for y in 0..n {
+            let v = (y as f64 + 0.5) / n as f64;
+            for x in 0..n {
+                let u = (x as f64 + 0.5) / n as f64;
+                let (wx, wz) = self.world_of(self.window, u, v);
+                let (bu, bv) = self.uv_of(self.was_window, wx, wz);
+                let src_w = Self::sample_bilinear_zero(&self.vel, n, bu, bv);
+                let hat = self.vel_hat[y * n + x];
+                let (fu, fv) = self.uv_of(self.window, wx + src_w[0] * dt, wz + src_w[1] * dt);
+                let there = Self::sample_bilinear_zero(&self.vel_hat, n, fu, fv);
+                let raw = [
+                    hat[0] + 0.5 * (src_w[0] - there[0]),
+                    hat[1] + 0.5 * (src_w[1] - there[1]),
+                ];
+                let (su, sv) = self.uv_of(self.was_window, wx - src_w[0] * dt, wz - src_w[1] * dt);
+                let fx = (su * n as f64 - 0.5).floor() as isize;
+                let fy = (sv * n as f64 - 0.5).floor() as isize;
+                let a = Self::texel_clamped(&self.vel, n, fx, fy);
+                let b = Self::texel_clamped(&self.vel, n, fx + 1, fy);
+                let c = Self::texel_clamped(&self.vel, n, fx, fy + 1);
+                let d = Self::texel_clamped(&self.vel, n, fx + 1, fy + 1);
+                let min0 = a[0].min(b[0]).min(c[0]).min(d[0]);
+                let min1 = a[1].min(b[1]).min(c[1]).min(d[1]);
+                let max0 = a[0].max(b[0]).max(c[0]).max(d[0]);
+                let max1 = a[1].max(b[1]).max(c[1]).max(d[1]);
+                let res = [raw[0].clamp(min0, max0), raw[1].clamp(min1, max1)];
+                self.vel2[y * n + x] = if res[0].is_finite() && res[1].is_finite() {
+                    res
+                } else {
+                    [0.0, 0.0]
+                };
+            }
+        }
+    }
+
+    fn apply_forces_into_hat(
+        &mut self,
+        cfg: &Fluid2dConfig,
+        dt: f64,
+        vents: &[ActiveVent],
+        cols: &[ActiveCollider],
+    ) {
+        let n = self.vel_n;
+        let cell = self.size_m / n as f64;
+        let inv2h = 1.0 / (2.0 * cell);
+        // Compute curl into div temporarily
+        for y in 0..n {
+            for x in 0..n {
+                let xm = x.saturating_sub(1);
+                let xp = (x + 1).min(n - 1);
+                let ym = y.saturating_sub(1);
+                let yp = (y + 1).min(n - 1);
+                let c = (self.vel2[y * n + xp][1]
+                    - self.vel2[y * n + xm][1]
+                    - self.vel2[yp * n + x][0]
+                    + self.vel2[ym * n + x][0])
+                    * inv2h;
+                self.div[y * n + x] = c;
+            }
+        }
+        let decay = (-cfg.damp * dt).exp();
+        for y in 0..n {
+            let uv_y = (y as f64 + 0.5) / n as f64;
+            for x in 0..n {
+                let uv_x = (x as f64 + 0.5) / n as f64;
+                let (wx, wz) = self.world_of(self.window, uv_x, uv_y);
+                let idx = y * n + x;
+                let mut vx = self.vel2[idx][0];
+                let mut vz = self.vel2[idx][1];
+
+                if cfg.vorticity != 0.0 {
+                    let xm = x.saturating_sub(1);
+                    let xp = (x + 1).min(n - 1);
+                    let ym = y.saturating_sub(1);
+                    let yp = (y + 1).min(n - 1);
+                    let gx = self.div[y * n + xp].abs() - self.div[y * n + xm].abs();
+                    let gy = self.div[yp * n + x].abs() - self.div[ym * n + x].abs();
+                    let gl = (gx * gx + gy * gy).sqrt() + 1e-5;
+                    let nx = gx / gl;
+                    let ny = gy / gl;
+                    let c = self.div[idx];
+                    vx += cfg.vorticity * cell * ny * c * dt;
+                    vz += cfg.vorticity * cell * (-nx) * c * dt;
+                }
+                if cfg.swirl != 0.0 {
+                    let e1 = eddy2(wx * 2.2 + self.clock * 0.7, wz * 2.2 - self.clock * 0.5);
+                    let e2 = eddy2(
+                        wx * 5.1 - self.clock * 0.9 + 17.0,
+                        wz * 5.1 - self.clock * 1.1 + 17.0,
+                    );
+                    vx += cfg.swirl * (e1[0] + 0.7 * e2[0]) * dt;
+                    vz += cfg.swirl * (e1[1] + 0.7 * e2[1]) * dt;
+                }
+                vx *= decay;
+                vz *= decay;
+
+                for (k, vent) in vents.iter().enumerate() {
+                    let abx = vent.bx - vent.ax;
+                    let abz = vent.bz - vent.az;
+                    let ab2 = (abx * abx + abz * abz).max(1e-6);
+                    let s = (((wx - vent.ax) * abx + (wz - vent.az) * abz) / ab2).clamp(0.0, 1.0);
+                    let dx = wx - vent.ax - abx * s;
+                    let dz = wz - vent.az - abz * s;
+                    let r2 = (vent.radius * vent.radius).max(1e-6);
+                    let w = vent.push * (-(dx * dx + dz * dz) / r2).exp();
+                    let gust =
+                        0.6 + 0.8 * noise2(wx * 8.0 + k as f64 * 7.3, wz * 8.0 + k as f64 * 7.3);
+                    vx += (vent.vx * gust - vx) * w;
+                    vz += (vent.vz * gust - vz) * w;
+                }
+
+                let sp = (vx * vx + vz * vz).sqrt();
+                if sp > cfg.max_speed && sp > 1e-6 {
+                    let k = cfg.max_speed / sp;
+                    vx *= k;
+                    vz *= k;
+                }
+
+                if let Some(col) = Self::collider_at(cols, wx, wz) {
+                    vx = col.vx;
+                    vz = col.vz;
+                }
+                self.vel_hat[idx] = if vx.is_finite() && vz.is_finite() {
+                    [vx, vz]
+                } else {
+                    [0.0, 0.0]
+                };
+            }
+        }
+    }
+
+    fn project_hat_to_vel(&mut self, jacobi: usize, cols: &[ActiveCollider]) {
+        let n = self.vel_n;
+        let h = self.size_m / n as f64;
+        let inv2h = 1.0 / (2.0 * h);
+
+        let win = self.window;
+        let size_m = self.size_m;
+        let vel_hat = &self.vel_hat;
+        let sample_s = |x: isize, y: isize| -> [f64; 2] {
+            let cx = x.clamp(0, n as isize - 1) as usize;
+            let cy = y.clamp(0, n as isize - 1) as usize;
+            let u = (cx as f64 + 0.5) / n as f64;
+            let v = (cy as f64 + 0.5) / n as f64;
+            let wx = win[0] + u * size_m;
+            let wz = win[1] + v * size_m;
+            if let Some(col) = Self::collider_at(cols, wx, wz) {
+                [col.vx, col.vz]
+            } else {
+                vel_hat[cy * n + cx]
+            }
+        };
+
+        // Pass 3: divergence
+        for y in 0..n {
+            for x in 0..n {
+                let l = sample_s(x as isize - 1, y as isize);
+                let r = sample_s(x as isize + 1, y as isize);
+                let d = sample_s(x as isize, y as isize - 1);
+                let u = sample_s(x as isize, y as isize + 1);
+                self.div[y * n + x] = (r[0] - l[0] + u[1] - d[1]) * inv2h;
+            }
+        }
+
+        // Precompute collider mask on vel grid so Jacobi + grad stay fast
+        let mut inside_col = vec![false; n * n];
+        for y in 0..n {
+            let uv_y = (y as f64 + 0.5) / n as f64;
+            for x in 0..n {
+                let uv_x = (x as f64 + 0.5) / n as f64;
+                let (wx, wz) = self.world_of(self.window, uv_x, uv_y);
+                inside_col[y * n + x] = Self::collider_at(cols, wx, wz).is_some();
+            }
+        }
+
+        // Pass 4: Jacobi pressure solve (force even step count so result lands cleanly in self.p)
+        let steps = jacobi.max(2) + (jacobi % 2);
+        let h2 = h * h;
+        for iter in 0..steps {
+            let (src, dst) = if iter % 2 == 0 {
+                (&self.p, &mut self.p2)
+            } else {
+                (&self.p2, &mut self.p)
+            };
+            for y in 0..n {
+                for x in 0..n {
+                    let idx = y * n + x;
+                    let here = src[idx];
+                    let sample_p = |nx: isize, ny: isize| -> f64 {
+                        if nx < 0 || ny < 0 || nx >= n as isize || ny >= n as isize {
+                            0.0
+                        } else {
+                            let ni = ny as usize * n + nx as usize;
+                            if inside_col[ni] { here } else { src[ni] }
+                        }
+                    };
+                    let pl = sample_p(x as isize - 1, y as isize);
+                    let pr = sample_p(x as isize + 1, y as isize);
+                    let pd = sample_p(x as isize, y as isize - 1);
+                    let pu = sample_p(x as isize, y as isize + 1);
+                    let val = (pl + pr + pd + pu - self.div[idx] * h2) * 0.25;
+                    dst[idx] = if val.is_finite() { val } else { 0.0 };
+                }
+            }
+        }
+
+        // Pass 5: Subtract pressure gradient and apply slip at colliders
+        for y in 0..n {
+            let uv_y = (y as f64 + 0.5) / n as f64;
+            for x in 0..n {
+                let uv_x = (x as f64 + 0.5) / n as f64;
+                let (wx, wz) = self.world_of(self.window, uv_x, uv_y);
+                let idx = y * n + x;
+                let here = self.p[idx];
+                let sample_p = |nx: isize, ny: isize| -> f64 {
+                    if nx < 0 || ny < 0 || nx >= n as isize || ny >= n as isize {
+                        0.0
+                    } else {
+                        let ni = ny as usize * n + nx as usize;
+                        if inside_col[ni] { here } else { self.p[ni] }
+                    }
+                };
+                let pl = sample_p(x as isize - 1, y as isize);
+                let pr = sample_p(x as isize + 1, y as isize);
+                let pd = sample_p(x as isize, y as isize - 1);
+                let pu = sample_p(x as isize, y as isize + 1);
+                let mut vx = self.vel_hat[idx][0] - (pr - pl) * inv2h;
+                let mut vz = self.vel_hat[idx][1] - (pu - pd) * inv2h;
+                for &col in cols {
+                    let ox = wx - col.x;
+                    let oz = wz - col.z;
+                    let r = (ox * ox + oz * oz).sqrt();
+                    if r < col.r {
+                        vx = col.vx;
+                        vz = col.vz;
+                    } else if r < col.r + 1.5 * h && r > 1e-6 {
+                        let nx = ox / r;
+                        let nz = oz / r;
+                        let vn = (vx - col.vx) * nx + (vz - col.vz) * nz;
+                        vx -= nx * vn;
+                        vz -= nz * vn;
+                    }
+                }
+                self.vel[idx] = if vx.is_finite() && vz.is_finite() {
+                    [vx, vz]
+                } else {
+                    [0.0, 0.0]
+                };
+            }
+        }
+    }
+
+    fn maccormack_advect_and_inject_gas(
+        &mut self,
+        cfg: &Fluid2dConfig,
+        dt: f64,
+        vents: &[ActiveVent],
+        cols: &[ActiveCollider],
+    ) {
+        let n = self.gas_n;
+        // Pass 0: backward advection -> gas_hat
+        for y in 0..n {
+            let v = (y as f64 + 0.5) / n as f64;
+            for x in 0..n {
+                let u = (x as f64 + 0.5) / n as f64;
+                let (wx, wz) = self.world_of(self.window, u, v);
+                let vel = self.gas_advect_vel(cols, wx, wz);
+                let (bu, bv) = self.uv_of(self.was_window, wx - vel[0] * dt, wz - vel[1] * dt);
+                self.gas_hat[y * n + x] = Self::sample_bilinear_zero(&self.gas, n, bu, bv);
+            }
+        }
+        // Pass 1: forward correction + clamping -> gas2
+        for y in 0..n {
+            let v = (y as f64 + 0.5) / n as f64;
+            for x in 0..n {
+                let u = (x as f64 + 0.5) / n as f64;
+                let (wx, wz) = self.world_of(self.window, u, v);
+                let vel = self.gas_advect_vel(cols, wx, wz);
+                let (su, sv) = self.uv_of(self.was_window, wx, wz);
+                let src_w = Self::sample_bilinear_zero(&self.gas, n, su, sv);
+                let hat = self.gas_hat[y * n + x];
+                let (fu, fv) = self.uv_of(self.window, wx + vel[0] * dt, wz + vel[1] * dt);
+                let there = Self::sample_bilinear_zero(&self.gas_hat, n, fu, fv);
+                let raw = [
+                    hat[0] + 0.5 * (src_w[0] - there[0]),
+                    hat[1] + 0.5 * (src_w[1] - there[1]),
+                ];
+                let (bu, bv) = self.uv_of(self.was_window, wx - vel[0] * dt, wz - vel[1] * dt);
+                let fx = (bu * n as f64 - 0.5).floor() as isize;
+                let fy = (bv * n as f64 - 0.5).floor() as isize;
+                let a = Self::texel_clamped(&self.gas, n, fx, fy);
+                let b = Self::texel_clamped(&self.gas, n, fx + 1, fy);
+                let c = Self::texel_clamped(&self.gas, n, fx, fy + 1);
+                let d = Self::texel_clamped(&self.gas, n, fx + 1, fy + 1);
+                let min0 = a[0].min(b[0]).min(c[0]).min(d[0]);
+                let min1 = a[1].min(b[1]).min(c[1]).min(d[1]);
+                let max0 = a[0].max(b[0]).max(c[0]).max(d[0]);
+                let max1 = a[1].max(b[1]).max(c[1]).max(d[1]);
+                self.gas2[y * n + x] = [
+                    raw[0].clamp(min0, max0).max(0.0),
+                    raw[1].clamp(min1, max1).max(0.0),
+                ];
+            }
+        }
+        // Pass 6: Inject fibrous ink along vents, thin, erode, clear collider, sink height -> gas
+        let thin_k = (-cfg.thin * dt).exp();
+        let sink_k = 1.0 - (-cfg.sink_rate * dt).exp();
+        for y in 0..n {
+            let uv_y = (y as f64 + 0.5) / n as f64;
+            for x in 0..n {
+                let uv_x = (x as f64 + 0.5) / n as f64;
+                let (wx, wz) = self.world_of(self.window, uv_x, uv_y);
+                let idx = y * n + x;
+                let mut gr = self.gas2[idx][0];
+                let mut gg = self.gas2[idx][1];
+                for vent in vents {
+                    if vent.dose <= 0.0 {
+                        continue;
+                    }
+                    let abx = vent.bx - vent.ax;
+                    let abz = vent.bz - vent.az;
+                    let ab2 = abx * abx + abz * abz;
+                    let s = if ab2 > 1e-6 {
+                        (((wx - vent.ax) * abx + (wz - vent.az) * abz) / ab2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let fx = wx - vent.ax - abx * s;
+                    let fz = wz - vent.az - abz * s;
+                    let r2 = (vent.radius * vent.radius).max(1e-6);
+                    let body = 1.0 - (fx * fx + fz * fz) / r2;
+                    if body <= 0.0 {
+                        continue;
+                    }
+                    let len = ab2.sqrt();
+                    let across = (abx * fz - abz * fx) / len.max(1e-4);
+                    let on = vent.along + s * len;
+                    let fibre = 0.6 * noise2(across * 21.0, on * 1.5)
+                        + 0.4 * noise2(across * 48.0 + 7.0, on * 4.3 + 3.0);
+                    let add = (1.0 - gr).max(0.0)
+                        * vent.dose
+                        * (body * 1.6).clamp(0.0, 1.0)
+                        * smoothstep(0.42, 0.60, fibre);
+                    let vh = vent.ha + (vent.hb - vent.ha) * s;
+                    gr += add;
+                    gg += add * vh;
+                }
+                let high = if gr > 1e-4 { gg / gr } else { cfg.settle_y };
+                let erode_term = if cfg.erode > 0.0 {
+                    cfg.erode
+                        * (0.2
+                            + 1.6
+                                * noise2(
+                                    wx * cfg.fray + self.clock * 0.6,
+                                    wz * cfg.fray + self.clock * 0.6,
+                                ))
+                        * dt
+                } else {
+                    0.0
+                };
+                let mut left = (gr * thin_k - erode_term).max(0.0);
+                if Self::collider_at(cols, wx, wz).is_some() {
+                    left = 0.0;
+                }
+                let rim = uv_x.min(1.0 - uv_x).min(uv_y).min(1.0 - uv_y);
+                left *= smoothstep(0.0, 0.03, rim);
+                let nh = (high + (cfg.settle_y - high) * sink_k).clamp(0.0, cfg.size_m);
+                self.gas[idx] = if left.is_finite() && nh.is_finite() {
+                    [left, left * nh]
+                } else {
+                    [0.0, 0.0]
+                };
+            }
+        }
+    }
+
+    fn step(
+        &mut self,
+        cfg: &Fluid2dConfig,
+        dt: f64,
+        center: [f64; 2],
+        vents: &[ActiveVent],
+        cols: &[ActiveCollider],
+    ) {
+        let cell = self.size_m / self.vel_n as f64;
+        self.was_window = self.window;
+        self.window = [
+            ((center[0] - self.size_m * 0.5) / cell).floor() * cell,
+            ((center[1] - self.size_m * 0.5) / cell).floor() * cell,
+        ];
+        self.clock += dt;
+        self.maccormack_advect_vel(dt);
+        self.apply_forces_into_hat(cfg, dt, vents, cols);
+        self.project_hat_to_vel(cfg.jacobi, cols);
+        self.maccormack_advect_and_inject_gas(cfg, dt, vents, cols);
+    }
+
+    fn snapshot(&self, floor_y: f64) -> Option<FluidFrameSnapshot> {
+        let mut max_r = 0.0f64;
+        for &[r, _] in &self.gas {
+            if r > max_r {
+                max_r = r;
+            }
+        }
+        if max_r < 1e-4 {
+            return None;
+        }
+        Some(FluidFrameSnapshot {
+            window_xz: [self.window[0] as f32, self.window[1] as f32],
+            size_m: self.size_m as f32,
+            floor_y: floor_y as f32,
+            gas_n: self.gas_n,
+            gas: self
+                .gas
+                .iter()
+                .map(|&[r, g]| [r as f32, g as f32])
+                .collect(),
+        })
+    }
+}
+
+pub fn build_sheet_mesh(
+    snap: &FluidFrameSnapshot,
+    rows: usize,
+    settle_y: f32,
+) -> (Vec<[f32; 5]>, Vec<u32>) {
+    let n = snap.gas_n;
+    let r = rows.max(2);
+    let mut verts = Vec::with_capacity((r + 1) * (r + 1));
+    let sample_lin = |u: f64, v: f64| -> [f64; 2] {
+        let nf = n as f64;
+        let tx = (u.clamp(0.0, 1.0) * nf - 0.5).clamp(0.0, nf - 1.0);
+        let ty = (v.clamp(0.0, 1.0) * nf - 0.5).clamp(0.0, nf - 1.0);
+        let x0 = tx.floor() as usize;
+        let y0 = ty.floor() as usize;
+        let x1 = (x0 + 1).min(n - 1);
+        let y1 = (y0 + 1).min(n - 1);
+        let fx = tx - x0 as f64;
+        let fy = ty - y0 as f64;
+        let c00 = snap.gas[y0 * n + x0];
+        let c10 = snap.gas[y0 * n + x1];
+        let c01 = snap.gas[y1 * n + x0];
+        let c11 = snap.gas[y1 * n + x1];
+        let r0 = f64::from(c00[0]) + (f64::from(c10[0]) - f64::from(c00[0])) * fx;
+        let r1 = f64::from(c01[0]) + (f64::from(c11[0]) - f64::from(c01[0])) * fx;
+        let g0 = f64::from(c00[1]) + (f64::from(c10[1]) - f64::from(c00[1])) * fx;
+        let g1 = f64::from(c01[1]) + (f64::from(c11[1]) - f64::from(c01[1])) * fx;
+        [r0 + (r1 - r0) * fy, g0 + (g1 - g0) * fy]
+    };
+    for y in 0..=r {
+        let v = y as f64 / r as f64;
+        for x in 0..=r {
+            let u = x as f64 / r as f64;
+            let mut sum_r = 0.0;
+            let mut sum_g = 0.0;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let s = sample_lin(u + dx as f64 * 0.008, v + dy as f64 * 0.008);
+                    sum_r += s[0];
+                    sum_g += s[1];
+                }
+            }
+            let h = if sum_r > 0.01 {
+                (sum_g / sum_r) as f32
+            } else {
+                settle_y
+            };
+            let wx = snap.window_xz[0] + (u as f32) * snap.size_m;
+            let wz = snap.window_xz[1] + (v as f32) * snap.size_m;
+            verts.push([wx, snap.floor_y + h, wz, u as f32, v as f32]);
+        }
+    }
+    let mut indices = Vec::with_capacity(r * r * 6);
+    for y in 0..r {
+        for x in 0..r {
+            let at = (y * (r + 1) + x) as u32;
+            let stride = (r + 1) as u32;
+            indices.extend_from_slice(&[
+                at,
+                at + stride,
+                at + 1,
+                at + 1,
+                at + stride,
+                at + stride + 1,
+            ]);
+        }
+    }
+    (verts, indices)
+}
+
+#[inline]
+pub fn sample_gas_bilinear(gas: &[[f32; 2]], n: usize, uv: [f64; 2]) -> [f64; 2] {
+    if gas.is_empty() || n == 0 {
+        return [0.0, 0.0];
+    }
+    let nf = n as f64;
+    let tx = (uv[0].clamp(0.0, 1.0) * nf - 0.5).clamp(0.0, nf - 1.0);
+    let ty = (uv[1].clamp(0.0, 1.0) * nf - 0.5).clamp(0.0, nf - 1.0);
+    let x0 = tx.floor() as usize;
+    let y0 = ty.floor() as usize;
+    let x1 = (x0 + 1).min(n - 1);
+    let y1 = (y0 + 1).min(n - 1);
+    let fx = tx - x0 as f64;
+    let fy = ty - y0 as f64;
+    let c00 = gas[y0 * n + x0];
+    let c10 = gas[y0 * n + x1];
+    let c01 = gas[y1 * n + x0];
+    let c11 = gas[y1 * n + x1];
+    let r0 = f64::from(c00[0]) + (f64::from(c10[0]) - f64::from(c00[0])) * fx;
+    let r1 = f64::from(c01[0]) + (f64::from(c11[0]) - f64::from(c01[0])) * fx;
+    let g0 = f64::from(c00[1]) + (f64::from(c10[1]) - f64::from(c00[1])) * fx;
+    let g1 = f64::from(c01[1]) + (f64::from(c11[1]) - f64::from(c01[1])) * fx;
+    [r0 + (r1 - r0) * fy, g0 + (g1 - g0) * fy]
+}
+
+#[inline]
+pub fn eval_wash_alpha(
+    gas_r: f64,
+    wx: f64,
+    wz: f64,
+    wash_steps: [f64; 3],
+    opacity: f64,
+    standing_clear: [f64; 2],
+    scene_world_y: Option<f64>,
+    floor_y: f64,
+) -> f64 {
+    let g = gas_r * (0.8 + 0.4 * noise2(wx * 24.0, wz * 24.0));
+    let mut a = (smoothstep(0.03, 0.30, g) * wash_steps[0]
+        + smoothstep(0.22, 0.38, g) * wash_steps[1]
+        + smoothstep(0.46, 0.60, g) * wash_steps[2])
+        * opacity;
+    if let Some(sy) = scene_world_y {
+        a *= 1.0 - smoothstep(standing_clear[0], standing_clear[1], sy - floor_y);
+    }
+    a.clamp(0.0, 1.0)
+}
+
+impl FluidSystem {
+    pub fn empty() -> Self {
+        Self { layers: Vec::new() }
+    }
+
+    pub fn parse(
+        j: &J,
+        resolve: &impl Fn(usize, Option<&str>) -> R<Option<usize>>,
+    ) -> R<Vec<Fluid2dConfig>> {
+        let items = j["vfx_fluid_2d"].list()?;
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let default_floor_y = j["floor_y"].opt_f(0.0)?;
+        let mut out = Vec::with_capacity(items.len());
+        for layer in items {
+            let mut cfg = Fluid2dConfig {
+                floor_y: layer["floor_y"].opt_f(default_floor_y)?,
+                ..Fluid2dConfig::default()
+            };
+            cfg.vel_n = layer["vel_n"].opt_u(64)?;
+            cfg.gas_n = layer["gas_n"].opt_u(128)?;
+            cfg.jacobi = layer["jacobi"].opt_u(12)?;
+            cfg.size_m = layer["size_m"].opt_f(8.0)?;
+            cfg.rows = layer["rows"].opt_u(32)?;
+            cfg.substeps = layer["substeps"].opt_u(2)?;
+            if !(16..=256).contains(&cfg.vel_n)
+                || !(32..=512).contains(&cfg.gas_n)
+                || !(2..=64).contains(&cfg.jacobi)
+                || !cfg.size_m.is_finite()
+                || !(1.0..=64.0).contains(&cfg.size_m)
+                || !(8..=128).contains(&cfg.rows)
+                || !(1..=8).contains(&cfg.substeps)
+            {
+                return fail("invalid vfx_fluid_2d grid parameters");
+            }
+            if layer["center"] != J::Null {
+                cfg.center = layer["center"].numbers::<2>()?;
+            }
+            if layer["follow_actor"] != J::Null {
+                cfg.follow_actor = Some(layer["follow_actor"].u()?);
+            }
+            cfg.vorticity = layer["vorticity"].opt_f(4.0)?;
+            cfg.swirl = layer["swirl"].opt_f(5.0)?;
+            cfg.damp = layer["damp"].opt_f(2.2)?;
+            cfg.max_speed = layer["max_speed"].opt_f(6.0)?;
+            cfg.thin = layer["thin"].opt_f(2.0)?;
+            cfg.erode = layer["erode"].opt_f(0.36)?;
+            cfg.fray = layer["fray"].opt_f(11.0)?;
+            cfg.settle_y = layer["settle_y"].opt_f(0.35)?;
+            cfg.sink_rate = layer["sink_rate"].opt_f(1.6)?;
+            cfg.opacity = layer["opacity"].opt_f(1.0)?;
+            if layer["color"] != J::Null {
+                cfg.color = layer["color"].numbers::<3>()?;
+            }
+            if layer["wash_steps"] != J::Null {
+                cfg.wash_steps = layer["wash_steps"].numbers::<3>()?;
+            }
+            if layer["standing_clear"] != J::Null {
+                cfg.standing_clear = layer["standing_clear"].numbers::<2>()?;
+                if cfg.standing_clear[1] <= cfg.standing_clear[0] {
+                    return fail("vfx_fluid_2d standing_clear[1] must exceed [0]");
+                }
+            }
+            if layer["color"]
+                .numbers::<3>()
+                .is_ok_and(|c| c.iter().any(|&v| v < 0.0))
+                || !(0.0..=1.0).contains(&cfg.opacity)
+            {
+                return fail("invalid vfx_fluid_2d color or opacity");
+            }
+            for vent in layer["vents"].list()? {
+                let has_static = vent["from"] != J::Null || vent["to"] != J::Null;
+                let has_attach = vent["attach"] != J::Null;
+                if has_static && has_attach {
+                    return fail("fluid vent cannot specify both static from/to and attach");
+                }
+                if !has_static && !has_attach {
+                    return fail("fluid vent requires static from/to or attach");
+                }
+                let (static_from, static_to, attach_actor, attach_bone, attach_offset) =
+                    if has_static {
+                        if vent["from"] == J::Null || vent["to"] == J::Null {
+                            return fail("static fluid vent requires both from and to");
+                        }
+                        (
+                            Some(V::from(vent["from"].numbers::<3>()?)),
+                            Some(V::from(vent["to"].numbers::<3>()?)),
+                            None,
+                            None,
+                            V::default(),
+                        )
+                    } else {
+                        let at = &vent["attach"];
+                        let actor = at["actor"].opt_u(0)?;
+                        let bone = resolve(actor, at["bone"].s().ok())?;
+                        let offset = if at["offset"] != J::Null {
+                            V::from(at["offset"].numbers::<3>()?)
+                        } else {
+                            V::default()
+                        };
+                        (None, None, Some(actor), bone, offset)
+                    };
+                let t0 = vent["t0"].opt_f(0.0)?;
+                let t1 = vent["t1"].opt_f(t0 + 0.15)?.max(t0);
+                let vel = if vent["vel"] != J::Null {
+                    Some(vent["vel"].numbers::<2>()?)
+                } else {
+                    None
+                };
+                let dose = vent["dose"].opt_f(0.85)?;
+                let radius = vent["radius"].opt_f(0.28)?;
+                let push = vent["push"].opt_f(0.85)?;
+                let height = if vent["height"] != J::Null {
+                    Some(vent["height"].f()?)
+                } else {
+                    None
+                };
+                cfg.vents.push(FluidVentSpec {
+                    static_from,
+                    static_to,
+                    attach_actor,
+                    attach_bone,
+                    attach_offset,
+                    t0,
+                    t1,
+                    vel,
+                    dose: dose.clamp(0.0, 2.0),
+                    radius: radius.max(0.02),
+                    push: push.clamp(0.0, 1.0),
+                    height,
+                });
+            }
+            if layer["colliders"] == J::Null {
+                if let Some(aid) = cfg.follow_actor {
+                    cfg.colliders.push(FluidColliderSpec {
+                        actor: aid,
+                        bone: resolve(aid, Some("hips")).ok().flatten(),
+                        radius: 0.36,
+                        rest_push: 0.8,
+                        max_speed: 4.0,
+                    });
+                }
+            } else {
+                for col in layer["colliders"].list()? {
+                    let actor = col["actor"].opt_u(0)?;
+                    let bone = if col["bone"] != J::Null {
+                        resolve(actor, col["bone"].s().ok())?
+                    } else {
+                        None
+                    };
+                    cfg.colliders.push(FluidColliderSpec {
+                        actor,
+                        bone,
+                        radius: col["radius"].opt_f(0.36)?.max(0.05),
+                        rest_push: col["rest_push"].opt_f(0.8)?,
+                        max_speed: col["max_speed"].opt_f(4.0)?,
+                    });
+                }
+            }
+            out.push(cfg);
+        }
+        Ok(out)
+    }
+
+    pub fn simulate(
+        configs: Vec<Fluid2dConfig>,
+        start: usize,
+        end: usize,
+        fps: f64,
+        clock: &Clock,
+        budget: &mut usize,
+        sample_world: impl Fn(usize, Option<usize>, V, f64) -> V,
+    ) -> R<Self> {
+        let mut layers = Vec::with_capacity(configs.len());
+        let n_frames = end - start + 1;
+        for cfg in configs {
+            let work_bytes = (cfg.vel_n * cfg.vel_n * 6 + cfg.gas_n * cfg.gas_n * 3) * 16;
+            *budget = budget
+                .checked_sub(work_bytes)
+                .ok_or("vfx_fluid_2d grid exceeds working memory estimate")?;
+            let mut init_center = cfg.center;
+            if let Some(aid) = cfg.follow_actor {
+                let t_start = clock.at(start as f64 / fps);
+                let p = sample_world(aid, None, V::default(), t_start);
+                init_center = [p.0, p.2];
+            }
+            let mut grid = FluidGrid::new(cfg.vel_n, cfg.gas_n, cfg.size_m, init_center);
+            let mut frames = Vec::with_capacity(n_frames);
+            let mut prev_t = clock.at(start as f64 / fps);
+            let mut alongs = vec![0.0f64; cfg.vents.len()];
+            let mut prev_cols: Vec<Option<V>> = vec![None; cfg.colliders.len()];
+            let mut prev_attach: Vec<Option<V>> = vec![None; cfg.vents.len()];
+
+            for f in start..=end {
+                crate::tick()?;
+                let cur_t = clock.at(f as f64 / fps);
+                let frame_dt = (cur_t - prev_t).max(0.0).min(1.0 / 15.0);
+                let sub = cfg.substeps.max(1);
+                let dt = if f == start {
+                    0.0
+                } else {
+                    frame_dt / sub as f64
+                };
+                for s_idx in 0..if f == start { 1 } else { sub } {
+                    let st = if f == start {
+                        cur_t
+                    } else {
+                        prev_t + frame_dt * (s_idx as f64 + 1.0) / sub as f64
+                    };
+                    let step_dt = if f == start { 1.0 / fps.max(30.0) } else { dt };
+                    let center = if let Some(aid) = cfg.follow_actor {
+                        let p = sample_world(aid, None, V::default(), st);
+                        [p.0, p.2]
+                    } else {
+                        cfg.center
+                    };
+
+                    let mut active_cols = Vec::with_capacity(cfg.colliders.len());
+                    for (ci, col) in cfg.colliders.iter().enumerate() {
+                        let pos = sample_world(col.actor, col.bone, V::default(), st);
+                        let (mut vx, mut vz) = if let Some(prev) = prev_cols[ci]
+                            && step_dt > 1e-6
+                        {
+                            ((pos.0 - prev.0) / step_dt, (pos.2 - prev.2) / step_dt)
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let sp = (vx * vx + vz * vz).sqrt();
+                        if sp > col.max_speed && sp > 1e-6 {
+                            vx *= col.max_speed / sp;
+                            vz *= col.max_speed / sp;
+                        }
+                        prev_cols[ci] = Some(pos);
+                        active_cols.push(ActiveCollider {
+                            x: pos.0,
+                            z: pos.2,
+                            r: col.radius,
+                            vx,
+                            vz,
+                            rest_push: col.rest_push,
+                        });
+                    }
+
+                    let mut active_vents = Vec::new();
+                    for (vi, vent) in cfg.vents.iter().enumerate() {
+                        if let Some(actor) = vent.attach_actor {
+                            let cur_p =
+                                sample_world(actor, vent.attach_bone, vent.attach_offset, st);
+                            let prev_p = prev_attach[vi].replace(cur_p).unwrap_or(cur_p);
+                            if st < vent.t0 - 1e-9 || st > vent.t1 + 1e-9 {
+                                continue;
+                            }
+                            let span = (vent.t1 - vent.t0).max(0.0);
+                            let share = if span > 1e-6 {
+                                (step_dt / span).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let (vx, vz) = if let Some(v) = vent.vel {
+                                (v[0], v[1])
+                            } else if step_dt > 1e-6 {
+                                (
+                                    ((cur_p.0 - prev_p.0) / step_dt).clamp(-6.0, 6.0),
+                                    ((cur_p.2 - prev_p.2) / step_dt).clamp(-6.0, 6.0),
+                                )
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            let ha = vent.height.unwrap_or((prev_p.1 - cfg.floor_y).max(0.05));
+                            let hb = vent.height.unwrap_or((cur_p.1 - cfg.floor_y).max(0.05));
+                            let seg_len = ((cur_p.0 - prev_p.0).powi(2)
+                                + (cur_p.2 - prev_p.2).powi(2))
+                            .sqrt();
+                            active_vents.push(ActiveVent {
+                                ax: prev_p.0,
+                                az: prev_p.2,
+                                bx: cur_p.0,
+                                bz: cur_p.2,
+                                vx,
+                                vz,
+                                push: vent.push * if span > 1e-6 { 0.45 } else { 1.0 },
+                                radius: vent.radius,
+                                dose: vent.dose * share,
+                                ha,
+                                hb,
+                                along: alongs[vi],
+                            });
+                            alongs[vi] += seg_len;
+                        } else if let (Some(fa), Some(fb)) = (vent.static_from, vent.static_to) {
+                            if st < vent.t0 - 1e-9 || st > vent.t1 + 1e-9 {
+                                continue;
+                            }
+                            let span = (vent.t1 - vent.t0).max(0.0);
+                            let share = if span > 1e-6 {
+                                (step_dt / span).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let dx = fb.0 - fa.0;
+                            let dz = fb.2 - fa.2;
+                            let len = (dx * dx + dz * dz).sqrt().max(1e-5);
+                            let (vx, vz) = vent
+                                .vel
+                                .map_or((dx / len * 4.0, dz / len * 4.0), |v| (v[0], v[1]));
+                            let ha = vent.height.unwrap_or((fa.1 - cfg.floor_y).max(0.05));
+                            let hb = vent.height.unwrap_or((fb.1 - cfg.floor_y).max(0.05));
+                            active_vents.push(ActiveVent {
+                                ax: fa.0,
+                                az: fa.2,
+                                bx: fb.0,
+                                bz: fb.2,
+                                vx,
+                                vz,
+                                push: vent.push * if span > 1e-6 { 0.45 } else { 1.0 },
+                                radius: vent.radius,
+                                dose: vent.dose * share,
+                                ha,
+                                hb,
+                                along: alongs[vi],
+                            });
+                            alongs[vi] += len * share;
+                        }
+                    }
+
+                    grid.step(&cfg, step_dt, center, &active_vents, &active_cols);
+                }
+                prev_t = cur_t;
+                let snap = grid.snapshot(cfg.floor_y);
+                if let Some(ref s) = snap {
+                    let bytes = s.gas.len() * std::mem::size_of::<[f32; 2]>();
+                    *budget = budget
+                        .checked_sub(bytes)
+                        .ok_or("vfx_fluid_2d snapshots exceed working memory estimate")?;
+                }
+                frames.push(snap);
+            }
+            let _ = PI;
+            layers.push(FluidLayer {
+                config: cfg,
+                frames,
+            });
+        }
+        Ok(Self { layers })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_reduces_divergence() {
+        let mut grid = FluidGrid::new(32, 64, 4.0, [0.0, 0.0]);
+        for y in 0..32 {
+            for x in 0..32 {
+                let u = (x as f64 - 15.5) / 6.0;
+                let v = (y as f64 - 15.5) / 6.0;
+                let g = (-u * u - v * v).exp();
+                grid.vel_hat[y * 32 + x] = [u * g * 4.0, v * g * 4.0];
+            }
+        }
+        let h = grid.size_m / 32.0;
+        let l2_div = |g: &[[f64; 2]]| -> f64 {
+            let mut s = 0.0f64;
+            for y in 1..31 {
+                for x in 1..31 {
+                    let d = ((g[y * 32 + x + 1][0] - g[y * 32 + x - 1][0])
+                        + (g[(y + 1) * 32 + x][1] - g[(y - 1) * 32 + x][1]))
+                        / (2.0 * h);
+                    s += d * d;
+                }
+            }
+            s.sqrt()
+        };
+        let before = l2_div(&grid.vel_hat);
+        grid.project_hat_to_vel(200, &[]);
+        let after = l2_div(&grid.vel);
+        assert!(
+            after < before * 0.1,
+            "divergence must drop >10x: before={before:.4}, after={after:.4}"
+        );
+    }
+
+    #[test]
+    fn maccormack_advection_preserves_mass_and_bounds() {
+        let cfg = Fluid2dConfig {
+            vel_n: 32,
+            gas_n: 64,
+            jacobi: 8,
+            size_m: 8.0,
+            vorticity: 0.0,
+            swirl: 0.0,
+            damp: 0.0,
+            thin: 0.0,
+            erode: 0.0,
+            ..Fluid2dConfig::default()
+        };
+        let mut grid = FluidGrid::new(32, 64, 8.0, [0.0, 0.0]);
+        for v in &mut grid.vel {
+            *v = [1.5, 0.5];
+        }
+        let mut initial_mass = 0.0;
+        let mut initial_max = 0.0f64;
+        for y in 0..64 {
+            for x in 0..64 {
+                let dx = (x as f64 - 24.0) / 6.0;
+                let dy = (y as f64 - 28.0) / 6.0;
+                let val = (-dx * dx - dy * dy).exp();
+                grid.gas[y * 64 + x] = [val, val * 0.4];
+                initial_mass += val;
+                initial_max = initial_max.max(val);
+            }
+        }
+        for _ in 0..8 {
+            grid.maccormack_advect_and_inject_gas(&cfg, 1.0 / 60.0, &[], &[]);
+        }
+        let mut final_mass = 0.0;
+        let mut final_min = f64::INFINITY;
+        let mut final_max = f64::NEG_INFINITY;
+        for &[r, g] in &grid.gas {
+            assert!(r.is_finite() && g.is_finite());
+            final_mass += r;
+            final_min = final_min.min(r);
+            final_max = final_max.max(r);
+        }
+        let rel_err = (final_mass - initial_mass).abs() / initial_mass.max(1e-9);
+        assert!(
+            rel_err < 0.03,
+            "mass drift too large: initial={initial_mass:.4}, final={final_mass:.4}, rel={rel_err:.4}"
+        );
+        assert!(final_min >= 0.0, "negative density: {final_min}");
+        assert!(
+            final_max <= initial_max + 1e-5,
+            "overshoot above initial peak: {final_max} > {initial_max}"
+        );
+    }
+
+    #[test]
+    fn collider_disc_excludes_gas_and_deflects_flow() {
+        let cfg = Fluid2dConfig {
+            vel_n: 32,
+            gas_n: 64,
+            size_m: 4.0,
+            thin: 0.0,
+            erode: 0.0,
+            ..Fluid2dConfig::default()
+        };
+        let mut grid = FluidGrid::new(32, 64, 4.0, [0.0, 0.0]);
+        for cell in &mut grid.gas {
+            *cell = [0.8, 0.3];
+        }
+        let cols = [ActiveCollider {
+            x: 0.0,
+            z: 0.0,
+            r: 0.5,
+            vx: 1.0,
+            vz: 0.0,
+            rest_push: 0.8,
+        }];
+        grid.step(&cfg, 1.0 / 60.0, [0.0, 0.0], &[], &cols);
+        for y in 0..64 {
+            for x in 0..64 {
+                let u = (x as f64 + 0.5) / 64.0;
+                let v = (y as f64 + 0.5) / 64.0;
+                let (wx, wz) = grid.world_of(grid.window, u, v);
+                if wx * wx + wz * wz < 0.45 * 0.45 {
+                    assert_eq!(grid.gas[y * 64 + x][0], 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fluid_simulation_is_bit_exact_deterministic() {
+        let make = || {
+            let j = crate::json::parse(
+                br#"{
+                    "vfx_fluid_2d":[{
+                        "vel_n":32,"gas_n":64,"size_m":6.0,
+                        "vents":[{"from":[-1.0,0.5,0.0],"to":[1.0,0.5,0.4],"t0":0.0,"t1":0.2,"dose":0.9}]
+                    }]
+                }"#,
+            )
+            .unwrap();
+            let cfgs = FluidSystem::parse(&j, &|_, _| Ok(None)).unwrap();
+            let clock = Clock::new(&J::Null).unwrap();
+            let mut b = 128 << 20;
+            FluidSystem::simulate(cfgs, 0, 8, 30.0, &clock, &mut b, |_, _, _, _| V::default())
+                .unwrap()
+        };
+        let a = make();
+        let b = make();
+        let fa = a.layers[0].frames[4].as_ref().unwrap();
+        let fb = b.layers[0].frames[4].as_ref().unwrap();
+        assert_eq!(fa.gas, fb.gas);
+    }
+}

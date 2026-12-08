@@ -79,6 +79,7 @@ pub(super) fn proxy(mesh: &Mesh, target: usize) -> Mesh {
         triangles: faces,
         uv: vec![],
         normals: vec![],
+        colors: vec![],
         material: None,
         double_sided: mesh.double_sided,
     }

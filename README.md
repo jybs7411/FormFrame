@@ -3,14 +3,19 @@
 [![CI](https://github.com/sungkue/FormFrame/actions/workflows/ci.yml/badge.svg)](https://github.com/sungkue/FormFrame/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D6?style=flat-square)](#requirements)
 [![Rust](https://img.shields.io/badge/Rust-2024%20(0%20external%20crates)-DEA584?style=flat-square)](#build--test)
-[![GPU](https://img.shields.io/badge/GPU%20VRAM-0%20bytes-2EA44F?style=flat-square)](#why-formframe)
+[![GPU](https://img.shields.io/badge/CPU%20Default-0%25%20VRAM%20%7C%20Optional%20OpenGL%20GPU%20(5.5%C3%97)-2EA44F?style=flat-square)](#why-formframe)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 **Zero-dependency pure-Rust headless 3D CLI for AI agents and automated game/video pipelines — Windows, macOS (Apple Silicon & Intel), and Linux.**
 
-One JSON interface with **37 operations** covering procedural modeling (bundled **Forma v0.4.4**), **auto-rigging & geodesic voxel skinning (`rig`)**, skin-aware retopology & texture baking, multi-view & skeleton-free silhouette motion capture, **transactional `undo`, token-lean `motion_diff`, and on-demand 2×2 `motion-sheet` trajectory inspection**, 120 Hz secondary physics, **declarative cinematic camera rig & renderless `framing-qa`**, deterministic HDR/AgX CPU rendering + **optional zero-crate OpenGL 4.3/3.3+ GPU acceleration (`--renderer gpu|auto`)**, universal game VFX (`vfx_trails`, `vfx_particles`, `ghost_trail`, `impact_frames`, `hitstops`, `trigger`), visual readability QA, multi-shot cutscene editing (`edit`), audio beat detection, and parallel DAG batch execution with SHA-256 caching.
+One JSON interface with **37 operations** covering procedural modeling (bundled **Forma v0.4.4**), **auto-rigging & geodesic voxel skinning (`rig`)**, skin-aware retopology & texture baking, multi-view & skeleton-free silhouette motion capture, **reference-free creative motion QA (`popping_spans`, CoM `drift_spans` → executable `clip-edit` / `game-timing` `suggested_patches`), transactional `undo`, token-lean `motion_diff`, and on-demand 2×2 `motion-sheet`**, 120 Hz secondary physics, **declarative cinematic camera rig & renderless `framing-qa`**, deterministic HDR/AgX CPU rendering + **optional zero-crate OpenGL 4.3/3.3+ GPU acceleration (`--renderer gpu|auto`)**, **NPR sumi-e ink wash shaders & dry-brush outlines**, universal game VFX (`vfx_trails`, `vfx_particles`, `ghost_trail`, `impact_frames`, `hitstops`, `trigger`), visual readability QA, multi-shot cutscene editing (`edit`), audio beat detection, and parallel DAG batch execution with SHA-256 caching.
 
 > **Docs & Guides**: **English** | [한국어 (README.ko.md)](README.ko.md) | [AI Agent Quickstart & 13 Recipes (AGENTS.md)](AGENTS.md) | [Architecture & macOS Matrix (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) | [Contributing (CONTRIBUTING.md)](CONTRIBUTING.md)
+
+| **PBR + AgX HDR + VFX Clash** | **Sumi-e NPR (`ink_wash_drama` + `ghost_trail`)** | **Silhouette ↔ 3D Rigged Motion Comparison** |
+| :---: | :---: | :---: |
+| ![FormFrame PBR AgX clash with blade ribbons, ghost trail, sparks, lightning, and shockwave](docs/showcase-pbr.jpg) | ![FormFrame Sumi-e NPR ink wash drama with dry-brush outlines, ink slash ribbon, ghost trail, and ink puffs](docs/showcase-npr-ink.jpg) | ![FormFrame synchronized silhouette mask and 3D rigged PBR motion comparison](docs/showcase-mocap-compare.gif) |
+| *Directional shadows, bloom, bone-attached ribbons & OpenGL GPU / CPU parity* | *`look_preset: "ink_wash_drama"`, `outline.dry_brush`, `ink_puff` & `ghost_trail`* | *Zero-crate silhouette extraction synced with 120 Hz spring scarf & blade trails* |
 
 ---
 
@@ -41,7 +46,7 @@ echo '{"op":"inspect","model":"character.glb","compact":true}' | ./target/releas
 ### Run the Self-Contained Demos (Windows — No External Assets Needed)
 
 ```powershell
-# 1. Inspect the complete 34-op JSON schema
+# 1. Inspect the complete 37-op JSON schema
 .\bin\formframe.exe tool describe --json
 
 # 2. Procedural sword (Forma) -> Inspect -> AgX/HDR + Lightning/Ring VFX still PNG
@@ -54,12 +59,9 @@ echo '{"op":"inspect","model":"character.glb","compact":true}' | ./target/releas
 
 Outputs are saved with SHA-256 receipts under `results/quickstart/` and `results/cutscene_demo/`.
 
-![FormFrame procedural Forma sword with AgX, HDR bloom, point light, lightning bolt, and shockwave ring rendered on CPU with 0% GPU](docs/demo-vfx-sword.jpg)
-*Rendered directly by `examples/quickstart-forma-shot.json` in ~1.3s on CPU (0 bytes GPU VRAM, 60 MB peak RAM).*
-
 ---
 
-## 34 Operations Map
+## 37 Operations Map
 
 ### A. Procedural Modeling, Auto-Rigging, Retopology & Assembly (5)
 | `op` | Description | Key Options |
@@ -82,11 +84,11 @@ Outputs are saved with SHA-256 receipts under `results/quickstart/` and `results
 | `retarget` | 3D joint tracks → glTF/GLB retargeting (auto humanoid/quadruped, IK targets, apparel resolve, twist bones) | `mapping`, `timing`/`retime`, `bone_weights`, `clamp_limits`, `ik_targets`, `resolve_apparel`, `twist_bones`, `keep_static_bones` |
 | `align` | Video-PTS-accurate clip retiming | `source_clip`, `video`, `keys`, `keep_static_bones` |
 | `root-motion` | Root translation extraction (`extract`), in-place (`in_place`), or preserve (`keep`) | `source_clip`, `bone`, `mode`, `axes`, `keep_static_bones` |
-| `clip-edit` | Videoless **`keyposes` synthesis** (`anticipation`/`overshoot`/`settle` + weapon-tip IK), additive **`breathing`/`idle_sway`/`look_at`**, **120 Hz `bake_physics`** GLB export, deltas, hand presets, layers, mirror, loop, morphs, key compression | `source_clip` or `keyposes`, `frames`, `breathing`, `idle_sway`, `look_at`, `bake_physics`, `deltas`, `hand_poses`, `layer`, `mirror`, `loop_blend_frames`, `compress_tol_deg`, `morph_keys`, `keep_static_bones` |
+| `clip-edit` | Videoless **`keyposes` synthesis** (`anticipation`/`overshoot`/`settle` + weapon-tip IK), additive **`breathing`/`idle_sway`/`look_at`**, **120 Hz `bake_physics`** GLB export, **`smooth_spans`** (impact-protected Gaussian smoothing), **`retime`**, deltas, hand presets, layers, mirror, loop, morphs, key compression | `source_clip` or `keyposes`, `frames`, `retime`, `smooth_spans` (`bone`, `from_frame`, `to_frame`, `sigma`, `hit_protect_frames`), `breathing`, `idle_sway`, `look_at`, `bake_physics`, `deltas`, `hand_poses`, `layer`, `mirror`, `loop_blend_frames`, `compress_tol_deg`, `morph_keys`, `keep_static_bones` |
 | `calibrate-camera` | Auto-calibrate per-panel orthographic cameras (`scale`, center, `yaw`/`pitch`) from 3D rest silhouette | `video`, `cameras`, `clip`, `frame`, `video_frame`, `pyramid`, `bg_mode` (`bilinear`), `shadow_suppress`, `mask_video` |
 | `silhouette-fit` | **Skeleton-free video-to-3D motion capture** (`from_video`) + confidence-weighted `views2d` occlusion soft anchor + 3D Visual Hull IK seeding + 8-part ROI | `from_video`, `source_clip`, `init_clip`, `video_range`, `views2d`, `keypoint_weight`, `keypoint_confidence_min`, `use_hull`, `hull_res`, `auto_limits`, `bg_mode`, `shadow_suppress`, `pyramid`, `part_weights`, `fit_ik`, `fit_tail`, `auto_foot_lock`, `smooth_sigma`, `keep_static_bones` |
 
-### C. CPU/GPU Rendering, Universal VFX, Cutscene Editing & Visual Review (8)
+### C. CPU/GPU Rendering, Universal VFX, Cutscene Editing & Visual Review (9)
 | `op` | Description | Key Options |
 |---|---|---|
 | `start` | Orthographic 3-view (`side`/`q45`/`front`) reference sheets + `cameras.json` for I2V video generators | `cameras`, `width`, `size`, `appearance`, `look_preset`, `lighting`, `quality`, `ssr`, `ssgi`, `ao_strength`, `tonemap_mode`, `color_balance`, `vignette`, `grain`, `chromatic_aberration`, `sharpen`, `contact_shadows` |
@@ -99,13 +101,13 @@ Outputs are saved with SHA-256 receipts under `results/quickstart/` and `results
 | `reference` | Extract key reference frames and PTS timestamps from source video | `video`, `frames`, `columns`, `size` |
 | `overlay` | Render 2D keypoint detection overlay contact sheet | `video`, `views2d`, `edges`, `source_size`, `frames`, `min_confidence` |
 
-### D. Inspection, Quantitative QA, DAG Batch & Async Jobs (10)
+### D. Inspection, Quantitative QA, DAG Batch & Async Jobs (11)
 | `op` | Description | Key Options |
 |---|---|---|
 | `inspect` | Inspect glTF/GLB nodes, bones, **local `twist`/`flexion` axis hints (`limb_axes`)**, **BVH-accelerated `mesh_health` topology/UV diagnostics**, clips, meshes (`compact: true` emits `mesh_health_warnings` only on anomalies) | `model`, `compact` |
 | `framing-qa` | Fast renderless (<5ms) cinematic framing & spatial QA: screen coverage, headroom, `out_of_frame_spans` (head/limbs/weapon tips), `mesh_penetration_spans`, **180° Line-of-Action violations**, and actionable `suggested_patches` | `camera`/`camera_keys`/`cuts`, `weapon_tips`, `line_of_action`, `near_clearance`, `camera_out`, `track_space` |
 | `sample` | Extract 3D world-space bone positions at specified frames | `clip`, `bones`, `frames`, `fps` |
-| `score` | Physics QA + **`arc_metrics` (curvature/kinks/PCA planarity/spacing) + `dynamics` (jerk, CoM/lean, kinetic chain Δt, momentum `style_hint`)** + silhouette IoU + **`suggested_patches`** | `config`, `thresholds`, `markers`, `mass_preset`, `density_overrides`, `hitstops`, `impact_frames`, `impact_margin_frames`, `tracks`, `views2d`, `cameras`, `video`, `silhouette_size`, `bg_mode`, `shadow_suppress` |
+| `score` | Physics QA + **`arc_metrics` (curvature/kinks/PCA planarity/spacing) + `dynamics` (non-hit `popping_spans`, contact-vs-CoM `drift_spans`, jerk, kinetic chain Δt, momentum `style_hint`)** + silhouette IoU + **executable `clip-edit`/`game-timing` `suggested_patches`** | `config`, `thresholds`, `contacts`, `markers`, `mass_preset`, `density_overrides`, `hitstops`, `impact_frames`, `impact_margin_frames`, `tracks`, `views2d`, `cameras`, `video`, `silhouette_size`, `bg_mode`, `shadow_suppress` |
 | `diff` | Compare up to 15 clips against a baseline (bone rotation, marker trails, timing) | `clips`, `markers`, `fps` |
 | `undo` | **Zero-mesh-copy transactional rollback**: restore prior skeleton rest pose & animation channels via `steps` or `checkpoint_id` (`Arc`-shared static meshes + atomic `NaN`/quaternion/cycle guard) | `model`, `steps`, `checkpoint_id`, `output`, `in_place` |
 | `batch` | DAG-parallel multi-step pipeline with `@step_id` references, `only_if_pass`, per-step `async`, and SHA-256 caching | `root_dir`, `max_parallel` (`1..=256`), `actions` |
@@ -142,11 +144,11 @@ Outputs are saved with SHA-256 receipts under `results/quickstart/` and `results
 
 ### 4. Motion Dynamics, Long-Exposure Differential Geometry & Advisory Patches (`score`, `trails`, `inspect`)
 - **Mesh-Volume Mass/Inertia & Presets**: Automatically integrates skinned triangle volumes and rigid attached `assemble` props (with bounding-capsule fallback for open meshes), supporting `mass_preset` (`"unarmed"`, `"light_blade"`, `"heavy_weapon"`, `"quadruped_beast"`) and `density_overrides`.
-- **Differential Geometry (`arc_metrics`) & Physical `dynamics`**: Quantifies discrete curvature/torsion kinks (`kink_frames`), PCA best-fit swing planarity (`planarity_rms_m`), spacing ratio (`peak_to_median_spacing`, `uniformity_index`, `robotic_linear`), non-exempt jerk spikes, CoM ground support polygon & dash lean (`tan θ` vs `a/g`), proximal-to-distal kinetic chain lag (`Δt` ms), and advisory `style_hint` (`"snappy_light"` | `"balanced"` | `"heavy_follow_through_deficit"`).
-- **Game-Feel Exemption & No Silent Override**: Intentionally snappy `hitstops` and `impact_frames` (±`impact_margin_frames`) are automatically exempted from jerk/kink penalties; diagnostics never silently clamp or smooth motion and instead emit copy-ready `suggested_patches` (`clip-edit`, `game-timing`, `retarget`).
+- **Differential Geometry (`arc_metrics`) & Physical `dynamics`**: Quantifies discrete curvature/torsion kinks (`kink_frames`), PCA best-fit swing planarity (`planarity_rms_m`), spacing ratio (`peak_to_median_spacing`, `uniformity_index`, `robotic_linear`), **non-hit local angular-acceleration popping spans (`popping_spans`)**, **contact-vs-CoM support-polygon drift spans (`drift_spans` using explicit `contact-detect` spans or inferred foot contacts)**, dash lean (`tan θ` vs `a/g`), proximal-to-distal kinetic chain lag (`Δt` ms), and advisory `style_hint` (`"snappy_light"` | `"balanced"` | `"heavy_follow_through_deficit"`).
+- **Reference-Free Creative QA & Actionable Patches (`clip-edit`, `game-timing`)**: Even with **no reference video** (pure `keyposes` or procedural choreography), `score` and `motion_diff` emit copy-ready `clip-edit` (`smooth_spans` with impact protection + `deltas` on the upper-trunk `balance_bone` so planted feet stay locked) and `game-timing` pacing patches instead of no-op placeholders. Intentionally snappy `hitstops` and `impact_frames` (±`impact_margin_frames`) remain automatically exempted from popping/jerk/kink penalties with zero silent motion clamping.
 - **Bone Roll Clarity (`inspect`)**: Both `compact: true` (`key_bones`, `limb_axes`) and full `nodes[].axis_hints` expose local `twist` and `flexion` sign hints (`"+X"`..`"-Z"`).
 
-### 4. Elastic Multi-Core CPU Scheduler, High-Scale Daemon & Resource Controls
+### 5. Elastic Multi-Core CPU Scheduler, High-Scale Daemon & Resource Controls
 - **Elastic CPU Sharing**: A single active job automatically bursts across all configured threads; when `K` concurrent jobs or frames run simultaneously, each job dynamically scales down to its fair share (`total / K`) and yields excess workers mid-pass without starvation or over-subscription.
 - `--threads 1..=256|auto` (`FORMFRAME_THREADS`) & `--renders 1..=256|auto` (`FORMFRAME_RENDERS`)
 - `--renderer cpu|gpu|auto` (`FORMFRAME_RENDERER`, default `"cpu"`): forwarded to daemons by `--auto-start`, overridable per `shot` via `"renderer"` (reports active `"renderer"`, `"gpu_device"`, and `"renderer_fallback"` in `result`).
@@ -155,23 +157,23 @@ Outputs are saved with SHA-256 receipts under `results/quickstart/` and `results
 - `FORMFRAME_CACHE_TTL_S` (default `300` seconds, `0` to disable): automatically evicts idle cached models and trims working-set RAM back to Windows.
 - `--pipe NAME` (`FORMFRAME_PIPE`) for isolated daemon instances (Windows named pipe or Unix domain socket), `--standalone` for zero-daemon single-process runs, parallel `png_seq` staging, and `255..=512` concurrent connections.
 
-### 5. Auto-Rigging, Voxel Geodesic Skinning & Extreme-Angle QA (`rig`)
+### 6. Auto-Rigging, Voxel Geodesic Skinning & Extreme-Angle QA (`rig`)
 - **Automatic Skeleton & Consistent Bone Roll**: Extracts symmetry plane and medial axis from static glTF/GLB meshes (with optional 10–15 normalized/world `landmarks`) to construct `retarget`-ready `humanoid`, `quadruped`, or `custom` skeletons with aligned local axes and optional `twist_bones`, exported as standard glTF 2.0 LBS (`skins`, `inverseBindMatrices`, `JOINTS_0`/`WEIGHTS_0`) for Unity/Unreal parity.
 - **Voxel Geodesic Binding & Declarative `weight_edit`**: Uses BVH-verified interior voxel 26-neighbor Dijkstra distances to block cross-bleed across narrow inner-thigh/armpit gaps, plus JSON-controlled `isolate_branches`, topology-respecting `falloff_curve` (`sharpen`/`smooth`), and `max_influences: 4` normalization.
 - **In-Memory `rig_qa`**: Stress-tests articulated joints at extreme angles (±90°–120°) and 90° twist without modifying the output file, returning a 1-line summary plus `problem_joints` and `suggested_patches` for candy-wrapper collapse, contralateral limb pull, or weight spikes.
 
-### 6. Videoless Keypose Synthesis, Micro-Motion, 120 Hz GLB Physics Baking & Continuous Speed-Ramp
+### 7. Videoless Keypose Synthesis, Micro-Motion, 120 Hz GLB Physics Baking & Continuous Speed-Ramp
 - **Declarative `keyposes` (`clip-edit`)**: Synthesizes full-body clips directly from T-pose/static rigs using 3–5 JSON keyposes (`root_offset`, `root_rot_deg`, `torso_tilt_deg`, `bone_rot_deg`, and limb/weapon-tip `ik` with `tip_offset`) plus non-clamping action curves (`anticipation`, `overshoot`, `settle`, `ease`).
 - **Additive Ambient Micro-Motion (`clip-edit`)**: Non-destructive `breathing` (`loop_safe`), `idle_sway`, and damped `look_at` (`target`/`target_keys`/`target_actor` with neck-leads-head phase lag) layer organically onto any base clip.
 - **120 Hz `bake_physics` (`clip-edit`)**: Bakes `spring_chains`, `cloth_sway`, and `wind` into standard glTF 2.0 bone keyframes (with `compress_tol_deg` reduction and `warmup_s`) for exact Unity/Unreal Export Parity.
 - **Continuous Speed-Ramp (`shot.time_scale_keys`)**: Closed-form analytic time-warping (`1.0x -> 0.15x -> 1.25x` alongside `hitstops`) keeps skeletal animation, 120 Hz physics, VFX trails/particles, and camera keyframes synchronized on a single deterministic simulation timeline.
 
-### 7. Deformation-Loop Retopology, Sliver Purification & Mesh/UV Health QA (`retopo`, `inspect`)
+### 8. Deformation-Loop Retopology, Sliver Purification & Mesh/UV Health QA (`retopo`, `inspect`)
 - **Deformation Loop Alignment & Hard-Surface Creases (`retopo`)**: `align_joint_loops` biases `skin_aware` QEM to preserve circumferential bending rings around articulated joints under large flexion, while `crease_angle_deg` protects sharp dihedral edges and splits normals cleanly for distortion-free `bake-maps` tangent normals.
 - **Deterministic Sliver Purification (`purify_slivers`, `edge_flip_iters`)**: Post-QEM Delaunay max-min-angle Edge-Flips paired with alternating Taubin ($\lambda / \mu$) smoothing + closed-mesh signed-volume restoration eliminate high-aspect needle triangles while strictly locking UV seams, creases, boundaries, non-manifold edges, and skinning weights.
 - **BVH Mesh & UV Health Sensor (`inspect`, `retopo`)**: Quantifies non-manifold edges/vertices, open boundary loops, BVH-accelerated 3D triangle self-intersections, degenerate/bad-aspect triangles (`aspect > 10`), min-angle percentiles, Sander $L^2$/area UV stretch, and 2D-BVH UV island overlap (`mesh_health_before`, `mesh_health`, and warning-only `mesh_health_warnings` in `inspect` `compact: true`).
 
-### 8. AI Motion Self-Correction Loop (`undo`, `motion_diff`, `motion-sheet`)
+### 9. AI Motion Self-Correction Loop (`undo`, `motion_diff`, `motion-sheet`)
 - **Zero-Mesh-Copy Transactions & `undo`**: Every mutating motion operation (`clip-edit`, `retarget`, `align`, `root-motion`, `silhouette-fit`) records a lightweight rest-pose + animation-channel delta snapshot (`checkpoint_id`) without duplicating static meshes/textures, guards exports (including `rig`) against `NaN`/non-unit quaternions/bone cycles, and restores cleanly via `op: "undo"`.
 - **Character-Relative `motion_diff`**: Motion edits return a compact world-basis summary (`fwd`/`right`/`up` deltas, arc length, peak velocity/acc/jerk for up to 6 key bones) plus non-blocking advisory warnings (`ground_penetration`, `foot_sliding`, `balance_instability`, `self_collision_or_hyperextension`).
 - **On-Demand 2×2 `motion-sheet`**: Renders `[FRONT | RIGHT / TOP | ISO]` in a single fast CPU PNG (`800×800` default) with velocity-graded motion trails, frame tick dots, past/hero/future onion-skinning, `Y=0` floor grid, CoM plumb marker, and red anomaly rings.
@@ -188,7 +190,7 @@ cargo build --release --offline
 
 On Windows, copy `target\release\formframe.exe` to `bin\formframe.exe` (after stopping any running `formframe.exe` daemon) if you invoke `.\bin\formframe.exe` directly. On macOS/Linux, run `./target/release/formframe`.
 
-For module boundaries, the cross-platform 33-op compatibility matrix, and v0.2+ architecture proposals, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+For module boundaries, the cross-platform 37-op compatibility matrix, and v0.2+ architecture details, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 

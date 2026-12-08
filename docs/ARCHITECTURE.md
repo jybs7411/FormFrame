@@ -1,6 +1,6 @@
 # FormFrame Architecture, Cross-Platform Matrix & Refactoring Roadmap
 
-> Pure Rust (0 external Cargo crates, 0% GPU) — Windows x64, macOS (Apple Silicon & Intel), Linux.
+> Pure Rust (0 external Cargo crates, CPU 0% VRAM default + optional OpenGL 4.3/3.3+ GPU) — Windows x64, macOS (Apple Silicon & Intel), Linux.
 
 ---
 
@@ -8,7 +8,7 @@
 
 | Document | Audience | Scope |
 |---|---|---|
-| [README.md](../README.md) | Humans (English) | Overview, 33-op map, cross-platform quickstart, feature highlights |
+| [README.md](../README.md) | Humans (English) | Overview, 37-op map, cross-platform quickstart, feature highlights |
 | [README.ko.md](../README.ko.md) | Humans (한국어) | 전체 기능 설명, 렌더링·VFX·모션·배치 상세 가이드 |
 | [AGENTS.md](../AGENTS.md) | AI Agents | 30-second onboarding, resource controls, 13 copy-paste JSON recipes, error recovery |
 | [docs/ARCHITECTURE.md](ARCHITECTURE.md) | Maintainers & Contributors | Module boundaries, cross-platform matrix, refactoring audit, v0.2+ expansion design |
@@ -22,7 +22,7 @@
 
 ### A. Entry, Validation & Orchestration
 - `src/main.rs` — CLI entrypoint, runner flags (`--threads`, `--renders`, `--cpu-pct`, `--mem-mb`, `--pipe`, `--standalone`, `--pin`), direct `forma` forwarding, `tool describe` / `schema` dump.
-- `src/ops.rs` — 33-operation metadata table (`uses_render_slot`, `needs_forma_hash`, `needs_ffmpeg_hash`, `batch_product`, `writes_metrics_sidecar`) and manifest relative-path resolution.
+- `src/ops.rs` — 37-operation metadata table (`uses_render_slot`, `needs_forma_hash`, `needs_ffmpeg_hash`, `batch_product`, `writes_metrics_sidecar`) and manifest relative-path resolution.
 - `src/validate.rs` — Schema-driven request validation (`additionalProperties: false` via `OUT_DIR/job.schema.json`) and preflight input checks.
 - `src/server.rs` — Persistent local IPC daemon (Windows Named Pipe `\\.\pipe\formframe-v1` / Unix domain socket `/tmp/formframe-v1.sock` under macOS 104-byte `sun_path`), LRU glTF model cache + `FORMFRAME_CACHE_TTL_S` idle reaper, slot limiting.
 - `src/autostart.rs` — Detached daemon spawning + readiness synchronization (`CreateProcessW` + Win32 Event on Windows; `setsid` + marker file on Unix/macOS).
@@ -59,7 +59,7 @@
 
 | Capability | Windows x64 | macOS (Apple Silicon / Intel) | Linux (x64 / ARM64) | Notes |
 |---|---|---|---|---|
-| **Core 32 Ops (`shot`, `edit`, `bake-maps`, `retopo` `skin_aware`, `silhouette-fit`, `retarget`, `batch`, etc.)** | Full (CI verified: 19/19 suites) | Full (CI verified: 11/11 suites) | Full (unit tests verified) | Pure Rust CPU deterministic across platforms |
+| **Core 37 Ops (`shot`, `rig`, `edit`, `bake-maps`, `retopo` `skin_aware`, `silhouette-fit`, `framing-qa`, `motion-sheet`, `undo`, `retarget`, `batch`, etc.)** | Full + Optional OpenGL 4.3/3.3+ GPU (`WGL`) | Full (CI verified: 11/11 suites) | Full + Optional OpenGL (`EGL`) & unit tests | Pure Rust CPU deterministic across platforms |
 | **Procedural Modeling (`op: "forma"` & `retopo` `mode: "voxel"`)** | Full (`tools/forma/forma.exe` bundled) | External (`FORMFRAME_FORMA_BIN` or `forma` on `PATH`) | External (`FORMFRAME_FORMA_BIN` or `forma` on `PATH`) | Built cleanly from upstream Forma v0.4.4 (`GPL-3.0-or-later`) |
 | **Daemon IPC Transport** | Named Pipe (`\\.\pipe\formframe-v1`) | Unix Domain Socket (`/tmp/ff-*.sock`, `<104B` `sun_path`) | Unix Domain Socket (`/tmp/ff-*.sock`) | Identical 4-byte LE length-prefixed UTF-8 JSON framing |
 | **H.264 Encoding Priority** | `libx264` → `h264_mf` → `mpeg4` | `libx264` → `h264_videotoolbox` → `mpeg4` | `libx264` → `mpeg4` | Requires `ffmpeg`/`ffprobe` on `PATH` |

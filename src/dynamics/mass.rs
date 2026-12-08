@@ -659,6 +659,7 @@ mod tests {
                 node,
                 verts,
                 normals: vec![],
+                colors: vec![],
                 triangles: tris,
                 weights,
                 binds,

@@ -15,7 +15,7 @@ mod pipeline;
 mod shaders;
 
 pub(crate) use pipeline::{
-    GpuAerialFogConfig, GpuFilmConfig, GpuFrameInput, GpuFrameOutput, GpuGhostFrame,
+    GpuAerialFogConfig, GpuFilmConfig, GpuFluidDraw, GpuFrameInput, GpuFrameOutput, GpuGhostFrame,
     GpuGodRaysConfig, GpuImpactFlash, GpuImpactShock, GpuLightsConfig, GpuLocalLightConfig,
     GpuMeshFrame, GpuMeshStatic, GpuOutlineConfig, GpuSession, GpuShotSetup, GpuVfxQuad, probe,
 };

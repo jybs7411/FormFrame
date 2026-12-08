@@ -91,7 +91,7 @@ pub fn analyze(
     let rest = m.world(&m.rest);
     let mass_model = mass::estimate(m, &rest, preset, &overrides);
     let exempt = kinetics::build_exempt_frames(j, cfg, worlds.len(), fps)?;
-    let kin = kinetics::analyze_kinetics(m, cfg, worlds, fps, &mass_model, &exempt)?;
+    let kin = kinetics::analyze_kinetics(m, j, cfg, worlds, fps, &mass_model, &exempt)?;
 
     let mut effective_markers = markers.to_vec();
     if effective_markers.is_empty()
@@ -223,54 +223,162 @@ pub fn analyze(
         }
     }
 
-    if let Some(spike) = kin.jerk_spikes.first() {
-        let from_f = spike.frame.saturating_sub(2);
-        let to_f = (spike.frame + 2).min(n.saturating_sub(1));
-        patches.push(obj([
-            ("op", st("clip-edit")),
+    let end_f = n.saturating_sub(1);
+    let mut hit_protect_frames = Vec::new();
+    if let Ok(list) = j["impact_frames"].items() {
+        for v in list {
+            if let Ok(f) = v.u()
+                && f < n
+                && !hit_protect_frames.contains(&f)
+            {
+                hit_protect_frames.push(f);
+            }
+        }
+    }
+    for src in [j, cfg] {
+        if let Ok(hf) = src["hit_frame"].u()
+            && hf < n
+            && !hit_protect_frames.contains(&hf)
+        {
+            hit_protect_frames.push(hf);
+        }
+    }
+    if let Ok(hs_list) = j["hitstops"].items() {
+        for hs in hs_list {
+            if let (Ok(t0), Ok(dur)) = (hs["t"].f(), hs["duration_s"].f()) {
+                let mid = ((t0 + 0.5 * dur) * fps).round().max(0.0) as usize;
+                if mid < n && !hit_protect_frames.contains(&mid) {
+                    hit_protect_frames.push(mid);
+                }
+            }
+        }
+    }
+    let smooth_span_patch =
+        |bone: &str, from_f: usize, to_f: usize, peak_f: usize, issue: &str, why: String| -> J {
+            let mut sp = obj([
+                ("bone", st(bone)),
+                ("from_frame", num(from_f)),
+                ("to_frame", num(to_f)),
+                ("sigma", J::Num(1.4)),
+            ]);
+            if !hit_protect_frames.is_empty() {
+                sp["hit_protect_frames"] = arr(hit_protect_frames.iter().copied().map(num));
+                sp["hit_protect_margin"] = num(2);
+            }
+            obj([
+                ("op", st("clip-edit")),
+                ("issue", st(issue)),
+                ("bone", st(bone)),
+                ("span", arr([num(from_f), num(to_f)])),
+                ("peak_frame", num(peak_f)),
+                (
+                    "patch",
+                    obj([("interpolation", st("bezier")), ("smooth_spans", arr([sp]))]),
+                ),
+                ("reason", st(&why)),
+            ])
+        };
+    let round4 = |x: f64| -> f64 {
+        let r = (x * 10_000.0).round() / 10_000.0;
+        if r == 0.0 { 0.0 } else { r }
+    };
+    let timing_ease_patch = |anchor_f: usize, extra_frames: usize, issue: &str, why: String| -> J {
+        let src_hit = anchor_f.clamp(2, end_f - 2);
+        let src_tell = (src_hit - 1).clamp(1, src_hit - 1);
+        let tell_s = (src_tell as f64 / fps.max(1.0)).max(1.0 / fps.max(1.0));
+        let hit_s = ((src_hit + extra_frames / 2 + 1) as f64 / fps.max(1.0))
+            .max(tell_s + 2.0 / fps.max(1.0));
+        let rec_s = ((end_f - src_hit).max(2) + (extra_frames - extra_frames / 2 + 1)) as f64
+            / fps.max(1.0);
+        obj([
+            ("op", st("game-timing")),
+            ("issue", st(issue)),
+            ("frame", num(anchor_f)),
             (
                 "patch",
                 obj([
-                    ("compress_tol_deg", J::Num(0.8)),
+                    ("source_start", num(0)),
+                    ("source_tell", num(src_tell)),
+                    ("source_hit", num(src_hit)),
+                    ("source_end", num(end_f)),
+                    ("fps", J::Num(fps)),
                     (
-                        "deltas",
-                        arr([obj([
-                            ("bone", st(&spike.bone)),
-                            ("from_frame", num(from_f)),
-                            ("to_frame", num(to_f)),
-                            ("rot_deg", nums([0.0, 0.0, 0.0])),
-                            ("ease_in_f", num(2)),
-                            ("ease_out_f", num(2)),
-                        ])]),
+                        "timing",
+                        obj([
+                            ("tell_s", J::Num(round4(tell_s))),
+                            ("hit_s", J::Num(round4(hit_s))),
+                            ("recovery_s", J::Num(round4(rec_s))),
+                        ]),
                     ),
                 ]),
             ),
-            (
-                "reason",
-                st(&format!(
-                    "Non-exempt jerk spike on '{}' at frame {} ({:.1} m/s^3); smooth or key-compress window.",
-                    spike.bone, spike.frame, spike.linear_jerk_m_s3
-                )),
+            ("reason", st(&why)),
+        ])
+    };
+
+    for sp in kin.popping_spans.iter().take(2) {
+        let from_f = sp.from_frame.saturating_sub(2);
+        let to_f = (sp.to_frame + 2).min(end_f);
+        patches.push(smooth_span_patch(
+            &sp.bone,
+            from_f,
+            to_f,
+            sp.peak_frame,
+            "non_hit_angular_pop",
+            format!(
+                "Non-hit angular-acceleration pop on '{}' frames {}..{} (peak {:.0} deg/s^2, {:.1} deg @f{}); smooth span with bezier interpolation.",
+                sp.bone, sp.from_frame, sp.to_frame, sp.peak_angular_accel_deg_s2, sp.peak_delta_deg, sp.peak_frame
             ),
-        ]));
-        patches.push(obj([
-            ("op", st("retarget")),
-            (
-                "patch",
-                obj([
-                    ("rotation_sigma", J::Num(1.4)),
-                    ("hit_frame", num(kin.peak_momentum_frame)),
-                    ("hit_protect", num(2)),
-                ]),
+        ));
+        if sp.cause_hint == "abrupt_transition_timing" && end_f >= 6 {
+            patches.push(timing_ease_patch(
+                sp.peak_frame,
+                4,
+                "abrupt_transition_timing",
+                format!(
+                    "Abrupt transition timing on '{}' @f{}; expand ease spacing via game-timing + clip-edit.retime.",
+                    sp.bone, sp.peak_frame
+                ),
+            ));
+        }
+    }
+
+    if kin.popping_spans.is_empty()
+        && let Some(spike) = kin.jerk_spikes.first()
+    {
+        let from_f = spike.frame.saturating_sub(2);
+        let to_f = (spike.frame + 2).min(end_f);
+        patches.push(smooth_span_patch(
+            &spike.bone,
+            from_f,
+            to_f,
+            spike.frame,
+            "non_hit_jerk_spike",
+            format!(
+                "Non-exempt jerk spike on '{}' at frame {} ({:.1} m/s^3); smooth span.",
+                spike.bone, spike.frame, spike.linear_jerk_m_s3
             ),
-            (
-                "reason",
-                st(&format!(
-                    "Filter high-frequency popping near frame {} while protecting impact peak frame {}.",
-                    spike.frame, kin.peak_momentum_frame
-                )),
-            ),
-        ]));
+        ));
+        if j["tracks"] != J::Null || j["views2d"] != J::Null {
+            patches.push(obj([
+                ("op", st("retarget")),
+                (
+                    "patch",
+                    obj([
+                        ("rotation_sigma", J::Num(1.4)),
+                        ("hit_frame", num(kin.peak_momentum_frame)),
+                        ("hit_protect", num(2)),
+                    ]),
+                ),
+                (
+                    "reason",
+                    st(&format!(
+                        "Filter high-frequency popping near frame {} while protecting impact peak frame {}.",
+                        spike.frame, kin.peak_momentum_frame
+                    )),
+                ),
+            ]));
+        }
     }
 
     if kin.style_hint == "heavy_follow_through_deficit" {
@@ -360,40 +468,33 @@ pub fn analyze(
         ]));
     }
 
-    if !kin.tipping_frames.is_empty() || !kin.floating_frames.is_empty() {
-        let pelvis = m
-            .names
-            .iter()
-            .find(|n| {
-                let l = n.to_ascii_lowercase();
-                l.contains("pelvis") || l.contains("hips")
-            })
-            .map(String::as_str)
-            .unwrap_or_else(|| &m.names[0]);
-        let bad_f = kin
-            .tipping_frames
-            .first()
-            .map(|x| x.0)
-            .or_else(|| kin.floating_frames.first().copied())
-            .unwrap_or(0);
+    let pelvis_name = m
+        .names
+        .iter()
+        .find(|name| {
+            let l = name.to_ascii_lowercase();
+            l.contains("pelvis") || l.contains("hips")
+        })
+        .map(String::as_str)
+        .unwrap_or_else(|| &m.names[0]);
+
+    for sp in kin.drift_spans.iter().take(2) {
+        let trans = sp.recommended_trans.map(round4);
         patches.push(obj([
             ("op", st("clip-edit")),
+            ("issue", st("com_support_drift")),
+            ("span", arr([num(sp.from_frame), num(sp.to_frame)])),
+            ("peak_frame", num(sp.peak_frame)),
+            ("contact_source", st(sp.contact_source)),
             (
                 "patch",
                 obj([(
                     "deltas",
                     arr([obj([
-                        ("bone", st(pelvis)),
-                        ("from_frame", num(bad_f.saturating_sub(2))),
-                        ("to_frame", num((bad_f + 2).min(n.saturating_sub(1)))),
-                        (
-                            "trans",
-                            nums(if !kin.floating_frames.is_empty() {
-                                [0.0, -0.05, 0.0]
-                            } else {
-                                [0.0, 0.0, 0.0]
-                            }),
-                        ),
+                        ("bone", st(&sp.balance_bone)),
+                        ("from_frame", num(sp.from_frame)),
+                        ("to_frame", num(sp.to_frame)),
+                        ("trans", nums(trans)),
                         ("ease_in_f", num(2)),
                         ("ease_out_f", num(2)),
                     ])]),
@@ -402,7 +503,60 @@ pub fn analyze(
             (
                 "reason",
                 st(&format!(
-                    "CoM support-polygon / floor contact anomaly around frame {bad_f}; adjust pelvis balance."
+                    "CoM drifted {:.3}m outside {} support polygon ({}) over frames {}..{} (peak @f{}); counter-shift '{}' over planted foot.",
+                    sp.max_margin_m,
+                    sp.contact_source,
+                    if sp.support_bones.is_empty() {
+                        "feet".to_string()
+                    } else {
+                        sp.support_bones.join("+")
+                    },
+                    sp.from_frame,
+                    sp.to_frame,
+                    sp.peak_frame,
+                    sp.balance_bone
+                )),
+            ),
+        ]));
+        if sp.phase_hint == "grounded_transition" && end_f >= 6 {
+            patches.push(timing_ease_patch(
+                sp.peak_frame,
+                4,
+                "com_weight_shift_timing",
+                format!(
+                    "Grounded CoM weight shift @f{} lacks settle time; extend transition pacing with game-timing.",
+                    sp.peak_frame
+                ),
+            ));
+        }
+    }
+
+    if !kin.floating_frames.is_empty() && kin.min_floating_clearance_m > 0.01 {
+        let bad_f = kin.floating_frames[0];
+        let drop_m = -round4(kin.min_floating_clearance_m.clamp(0.01, 1.0));
+        patches.push(obj([
+            ("op", st("clip-edit")),
+            ("issue", st("floating_root")),
+            ("frame", num(bad_f)),
+            (
+                "patch",
+                obj([(
+                    "deltas",
+                    arr([obj([
+                        ("bone", st(pelvis_name)),
+                        ("from_frame", num(bad_f.saturating_sub(2))),
+                        ("to_frame", num((bad_f + 2).min(end_f))),
+                        ("trans", nums([0.0, drop_m, 0.0])),
+                        ("ease_in_f", num(2)),
+                        ("ease_out_f", num(2)),
+                    ])]),
+                )]),
+            ),
+            (
+                "reason",
+                st(&format!(
+                    "Character floats {:.3}m above floor around frame {bad_f}; ground '{pelvis_name}'.",
+                    kin.min_floating_clearance_m
                 )),
             ),
         ]));

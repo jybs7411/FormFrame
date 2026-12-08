@@ -74,14 +74,17 @@ pub(crate) const GL_LINEAR: GLenum = 0x2601;
 pub(crate) const GL_LINEAR_MIPMAP_LINEAR: GLenum = 0x2703;
 pub(crate) const GL_REPEAT: GLenum = 0x2901;
 pub(crate) const GL_CLAMP_TO_EDGE: GLenum = 0x812F;
+pub(crate) const GL_CLAMP_TO_BORDER: GLenum = 0x812D;
 pub(crate) const GL_MIRRORED_REPEAT: GLenum = 0x8370;
 
 pub(crate) const GL_DEPTH_COMPONENT: GLenum = 0x1902;
 pub(crate) const GL_RED: GLenum = 0x1903;
+pub(crate) const GL_RG: GLenum = 0x8227;
 pub(crate) const GL_RGB: GLenum = 0x1907;
 pub(crate) const GL_RGBA: GLenum = 0x1908;
 pub(crate) const GL_R8: GLenum = 0x8229;
 pub(crate) const GL_R32F: GLenum = 0x822E;
+pub(crate) const GL_RG32F: GLenum = 0x8230;
 pub(crate) const GL_RGB8: GLenum = 0x8051;
 pub(crate) const GL_RGBA8: GLenum = 0x8058;
 pub(crate) const GL_RGBA16F: GLenum = 0x881A;
@@ -152,6 +155,7 @@ pub(crate) struct Gl {
         unsafe extern "system" fn(GLuint, GLint, GLenum, GLboolean, GLsizei, *const c_void),
     vertex_attrib_i_pointer:
         unsafe extern "system" fn(GLuint, GLint, GLenum, GLsizei, *const c_void),
+    vertex_attrib_4f: unsafe extern "system" fn(GLuint, GLfloat, GLfloat, GLfloat, GLfloat),
     enable_vertex_attrib_array: unsafe extern "system" fn(GLuint),
     create_shader: unsafe extern "system" fn(GLenum) -> GLuint,
     delete_shader: unsafe extern "system" fn(GLuint),
@@ -243,6 +247,7 @@ pub(crate) struct Gl {
     read_pixels:
         unsafe extern "system" fn(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, *mut c_void),
     uniform_cache: RefCell<HashMap<(GLuint, &'static str), GLint>>,
+    dyn_uniform_cache: RefCell<HashMap<(GLuint, String), GLint>>,
 }
 
 impl Gl {
@@ -292,6 +297,7 @@ impl Gl {
                 bind_vertex_array: sym(&mut get_proc, "glBindVertexArray")?,
                 vertex_attrib_pointer: sym(&mut get_proc, "glVertexAttribPointer")?,
                 vertex_attrib_i_pointer: sym(&mut get_proc, "glVertexAttribIPointer")?,
+                vertex_attrib_4f: sym(&mut get_proc, "glVertexAttrib4f")?,
                 enable_vertex_attrib_array: sym(&mut get_proc, "glEnableVertexAttribArray")?,
                 create_shader: sym(&mut get_proc, "glCreateShader")?,
                 delete_shader: sym(&mut get_proc, "glDeleteShader")?,
@@ -339,6 +345,7 @@ impl Gl {
                 read_buffer: sym(&mut get_proc, "glReadBuffer")?,
                 read_pixels: sym(&mut get_proc, "glReadPixels")?,
                 uniform_cache: RefCell::new(HashMap::new()),
+                dyn_uniform_cache: RefCell::new(HashMap::new()),
             })
         }
     }
@@ -505,6 +512,9 @@ impl Gl {
             (self.vertex_attrib_i_pointer)(idx, size, GL_INT, stride, offset as *const c_void);
         }
     }
+    pub(crate) fn vertex_attrib_4f(&self, idx: GLuint, v: [GLfloat; 4]) {
+        unsafe { (self.vertex_attrib_4f)(idx, v[0], v[1], v[2], v[3]) };
+    }
 
     pub(crate) fn compile_program(&self, vs_src: &str, fs_src: &str) -> Result<GLuint, String> {
         let vs = self.compile_shader(GL_VERTEX_SHADER, vs_src)?;
@@ -563,6 +573,10 @@ impl Gl {
     }
     pub(crate) fn delete_program(&self, id: GLuint) {
         if id != 0 {
+            self.uniform_cache.borrow_mut().retain(|&(p, _), _| p != id);
+            self.dyn_uniform_cache
+                .borrow_mut()
+                .retain(|&(p, _), _| p != id);
             unsafe { (self.delete_program)(id) };
         }
     }
@@ -649,6 +663,39 @@ impl Gl {
         let loc = self.uniform_loc(prog, name);
         if loc >= 0 {
             unsafe { (self.uniform_matrix_4fv)(loc, 1, GL_FALSE, m.as_ptr()) };
+        }
+    }
+    pub(crate) fn set_custom_uniform(&self, prog: GLuint, name: &str, vals: &[f32]) {
+        let loc = {
+            let cache = self.dyn_uniform_cache.borrow();
+            cache
+                .iter()
+                .find(|((p, k), _)| *p == prog && k == name)
+                .map(|(_, &l)| l)
+        };
+        let loc = match loc {
+            Some(l) => l,
+            None => {
+                let l = CString::new(name)
+                    .map(|c| unsafe { (self.get_uniform_location)(prog, c.as_ptr()) })
+                    .unwrap_or(-1);
+                self.dyn_uniform_cache
+                    .borrow_mut()
+                    .insert((prog, name.to_string()), l);
+                l
+            }
+        };
+        if loc < 0 {
+            return;
+        }
+        unsafe {
+            match vals.len() {
+                1 => (self.uniform_1f)(loc, vals[0]),
+                2 => (self.uniform_2f)(loc, vals[0], vals[1]),
+                3 => (self.uniform_3f)(loc, vals[0], vals[1], vals[2]),
+                4 => (self.uniform_4f)(loc, vals[0], vals[1], vals[2], vals[3]),
+                _ => {}
+            }
         }
     }
 

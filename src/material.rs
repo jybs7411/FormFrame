@@ -1,8 +1,11 @@
 use crate::render_types::{Environment, Lights, LocalLight, Style};
 use crate::{R, fail, json::*, math::V, model::Model};
 mod procedural;
+pub(crate) use procedural::{
+    CustomBlend, CustomShaderSpec, CustomUniformVal, GpuFinishDesc, fbm,
+    validate_custom_uniform_name,
+};
 use procedural::{Finish, Rule};
-pub(crate) use procedural::{GpuFinishDesc, fbm};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -110,18 +113,368 @@ struct Map {
 struct Paint {
     finish: Option<Finish>,
     blend: bool,
+    unlit: bool,
     factor: [f64; 4],
     legacy: [f64; 4],
     maps: [Option<Map>; 5],
     uv: Vec<Vec<[f64; 2]>>,
+    uv0_index: Option<usize>,
     cut: f64,
     metallic: f64,
     rough: f64,
     emission: [f64; 3],
     scale: f64,
     strength: f64,
+    erosion_image: Option<usize>,
+    erosion: f64,
+    erosion_softness: f64,
+    edge_color: Option<[f64; 3]>,
+    edge_width: f64,
+    alpha_bands: Option<[f64; 3]>,
+    depth_bias_m: f64,
+    back_image: Option<usize>,
+    custom_shader_idx: Option<usize>,
+    custom_tex_images: [Option<usize>; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct FrameMatMod {
+    pub visible: bool,
+    pub opacity: f64,
+    pub alpha_cutoff: Option<f64>,
+    pub uv_offset: [f64; 2],
+    pub uv_scale: [f64; 2],
+    pub color: Option<[f64; 3]>,
+    pub emissive: Option<[f64; 3]>,
+    pub erosion: Option<f64>,
+    pub unlit: Option<bool>,
+    pub custom_uniforms: BTreeMap<String, CustomUniformVal>,
+}
+
+impl Default for FrameMatMod {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            opacity: 1.0,
+            alpha_cutoff: None,
+            uv_offset: [0.0, 0.0],
+            uv_scale: [1.0, 1.0],
+            color: None,
+            emissive: None,
+            erosion: None,
+            unlit: None,
+            custom_uniforms: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MatKeyState {
+    frame: usize,
+    curve: J,
+    visible: bool,
+    opacity: f64,
+    alpha_cutoff: Option<f64>,
+    uv_offset: [f64; 2],
+    uv_scale: [f64; 2],
+    color: Option<[f64; 3]>,
+    emissive: Option<[f64; 3]>,
+    erosion: Option<f64>,
+    uniforms: BTreeMap<String, CustomUniformVal>,
+}
+
+impl Default for MatKeyState {
+    fn default() -> Self {
+        Self {
+            frame: 0,
+            curve: J::Null,
+            visible: true,
+            opacity: 1.0,
+            alpha_cutoff: None,
+            uv_offset: [0.0, 0.0],
+            uv_scale: [1.0, 1.0],
+            color: None,
+            emissive: None,
+            erosion: None,
+            uniforms: BTreeMap::new(),
+        }
+    }
+}
+
+struct MatKeyTrack {
+    keys: Vec<MatKeyState>,
+    meshes: Vec<bool>,
+}
+
+pub struct MaterialKeys {
+    tracks: Vec<MatKeyTrack>,
+    mesh_may_blend: Vec<bool>,
+}
+
+impl MaterialKeys {
+    pub fn empty(mesh_count: usize) -> Self {
+        Self {
+            tracks: Vec::new(),
+            mesh_may_blend: vec![false; mesh_count],
+        }
+    }
+
+    pub fn parse(j: &J, m: &Model) -> R<Self> {
+        let items = j["material_keys"].list()?;
+        if items.is_empty() {
+            return Ok(Self::empty(m.meshes.len()));
+        }
+        let mut by_pattern: BTreeMap<String, Vec<MatKeyState>> = BTreeMap::new();
+        let mut order: Vec<String> = Vec::new();
+        for group in items {
+            let pat = group["match"].s()?.to_lowercase();
+            if pat.is_empty() {
+                return fail("empty material_keys match");
+            }
+            let key_items = group["keys"].items()?;
+            if key_items.is_empty() {
+                return fail("material_keys keys cannot be empty");
+            }
+            let list = by_pattern.entry(pat.clone()).or_insert_with(|| {
+                order.push(pat);
+                Vec::new()
+            });
+            for entry in key_items {
+                let frame = entry["frame"].u()?;
+                if entry["curve"] != J::Null {
+                    crate::timeline::ease(&entry["curve"], 0.5)?;
+                }
+                if let Some(prev) = list.last()
+                    && prev.frame >= frame
+                {
+                    return fail("material_keys frames must increase per match");
+                }
+                let mut st = list.last().cloned().unwrap_or_default();
+                st.frame = frame;
+                st.curve = entry["curve"].clone();
+                if entry["visible"] != J::Null {
+                    st.visible = entry["visible"].flag()?;
+                }
+                if entry["opacity"] != J::Null {
+                    let op = entry["opacity"].f()?;
+                    if !op.is_finite() || !(0.0..=1.0).contains(&op) {
+                        return fail("material_keys opacity must be in 0..=1");
+                    }
+                    st.opacity = op;
+                }
+                if entry["alpha_cutoff"] != J::Null {
+                    let c = entry["alpha_cutoff"].f()?;
+                    if !c.is_finite() || !(0.0..=1.0).contains(&c) {
+                        return fail("material_keys alpha_cutoff must be in 0..=1");
+                    }
+                    st.alpha_cutoff = Some(c);
+                }
+                if entry["uv_offset"] != J::Null {
+                    let v = entry["uv_offset"].numbers::<2>()?;
+                    if v.iter().any(|x| !x.is_finite()) {
+                        return fail("material_keys uv_offset must be finite");
+                    }
+                    st.uv_offset = v;
+                }
+                if entry["uv_scale"] != J::Null {
+                    let v = entry["uv_scale"].numbers::<2>()?;
+                    if v.iter().any(|x| !x.is_finite()) {
+                        return fail("material_keys uv_scale must be finite");
+                    }
+                    st.uv_scale = v;
+                }
+                if entry["color"] != J::Null {
+                    let v = entry["color"].numbers::<3>()?;
+                    if v.iter().any(|&x| !x.is_finite() || x < 0.0) {
+                        return fail("material_keys color must be nonnegative");
+                    }
+                    st.color = Some(v);
+                }
+                if entry["emissive"] != J::Null {
+                    let v = entry["emissive"].numbers::<3>()?;
+                    if v.iter().any(|&x| !x.is_finite() || x < 0.0) {
+                        return fail("material_keys emissive must be nonnegative");
+                    }
+                    st.emissive = Some(v);
+                }
+                if entry["erosion"] != J::Null {
+                    let x = entry["erosion"].f()?;
+                    if !x.is_finite() || !(0.0..=1.0).contains(&x) {
+                        return fail("material_keys erosion must be in 0..=1");
+                    }
+                    st.erosion = Some(x);
+                }
+                if entry["uniforms"] != J::Null {
+                    for (uname, uval) in entry["uniforms"].obj()? {
+                        validate_custom_uniform_name(uname)?;
+                        st.uniforms
+                            .insert(uname.clone(), CustomUniformVal::parse(uval)?);
+                    }
+                }
+                list.push(st);
+            }
+        }
+
+        let nodes = m.doc["nodes"].list()?;
+        let doc_meshes = m.doc["meshes"].list()?;
+        let doc_mats = m.doc["materials"].list()?;
+        let mut tracks = Vec::with_capacity(order.len());
+        let mut mesh_may_blend = vec![false; m.meshes.len()];
+        for pat in order {
+            let keys = by_pattern.remove(&pat).unwrap();
+            let mut matched = vec![false; m.meshes.len()];
+            for (mid, mesh) in m.meshes.iter().enumerate() {
+                let mat_name = mesh
+                    .material
+                    .and_then(|i| doc_mats.get(i))
+                    .and_then(|v| v["name"].s().ok())
+                    .unwrap_or("");
+                let node_name = m.names.get(mesh.node).map(String::as_str).unwrap_or("");
+                let mesh_name = nodes
+                    .get(mesh.node)
+                    .and_then(|n| n["mesh"].u().ok())
+                    .and_then(|i| doc_meshes.get(i))
+                    .and_then(|mm| mm["name"].s().ok())
+                    .unwrap_or("");
+                if [mat_name, node_name, mesh_name]
+                    .iter()
+                    .any(|n| procedural::matches(&pat, &n.to_lowercase()))
+                {
+                    matched[mid] = true;
+                    if keys
+                        .iter()
+                        .any(|k| k.opacity < 0.9999 || k.erosion.is_some_and(|e| e > 0.0))
+                    {
+                        mesh_may_blend[mid] = true;
+                    }
+                }
+            }
+            tracks.push(MatKeyTrack {
+                keys,
+                meshes: matched,
+            });
+        }
+        Ok(Self {
+            tracks,
+            mesh_may_blend,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+
+    pub fn may_blend(&self, mid: usize) -> bool {
+        self.mesh_may_blend.get(mid).copied().unwrap_or(false)
+    }
+
+    pub fn evaluate(&self, mid: usize, eval_frame: f64) -> FrameMatMod {
+        let mut out = FrameMatMod::default();
+        if self.tracks.is_empty() {
+            return out;
+        }
+        for tr in &self.tracks {
+            if !tr.meshes.get(mid).copied().unwrap_or(false) || tr.keys.is_empty() {
+                continue;
+            }
+            let next = tr.keys.partition_point(|k| (k.frame as f64) <= eval_frame);
+            if next == 0 {
+                let k0 = &tr.keys[0];
+                out.visible = k0.visible;
+                out.opacity = k0.opacity;
+                out.alpha_cutoff = k0.alpha_cutoff;
+                out.uv_offset = k0.uv_offset;
+                out.uv_scale = k0.uv_scale;
+                out.color = k0.color;
+                out.emissive = k0.emissive;
+                out.erosion = k0.erosion;
+                out.custom_uniforms = k0.uniforms.clone();
+            } else if next >= tr.keys.len() {
+                let kl = tr.keys.last().unwrap();
+                out.visible = kl.visible;
+                out.opacity = kl.opacity;
+                out.alpha_cutoff = kl.alpha_cutoff;
+                out.uv_offset = kl.uv_offset;
+                out.uv_scale = kl.uv_scale;
+                out.color = kl.color;
+                out.emissive = kl.emissive;
+                out.erosion = kl.erosion;
+                out.custom_uniforms = kl.uniforms.clone();
+            } else {
+                let a = &tr.keys[next - 1];
+                let b = &tr.keys[next];
+                let span = (b.frame - a.frame).max(1) as f64;
+                let raw_t = ((eval_frame - a.frame as f64) / span).clamp(0.0, 1.0);
+                let u = crate::timeline::ease(&a.curve, raw_t).unwrap_or(raw_t);
+                let lerp_f = |x: f64, y: f64| x + (y - x) * u;
+                let lerp2 = |x: [f64; 2], y: [f64; 2]| [lerp_f(x[0], y[0]), lerp_f(x[1], y[1])];
+                let lerp3 = |x: [f64; 3], y: [f64; 3]| {
+                    [lerp_f(x[0], y[0]), lerp_f(x[1], y[1]), lerp_f(x[2], y[2])]
+                };
+                out.visible = if u >= 1.0 { b.visible } else { a.visible };
+                out.opacity = lerp_f(a.opacity, b.opacity);
+                out.uv_offset = lerp2(a.uv_offset, b.uv_offset);
+                out.uv_scale = lerp2(a.uv_scale, b.uv_scale);
+                out.alpha_cutoff = match (a.alpha_cutoff, b.alpha_cutoff) {
+                    (Some(x), Some(y)) => Some(lerp_f(x, y)),
+                    (Some(x), None) => Some(x),
+                    (None, Some(y)) => Some(lerp_f(0.0, y)),
+                    (None, None) => None,
+                };
+                out.color = match (a.color, b.color) {
+                    (Some(x), Some(y)) => Some(lerp3(x, y)),
+                    (Some(x), None) => Some(x),
+                    (None, Some(y)) => (u >= 1.0).then_some(y),
+                    (None, None) => None,
+                };
+                out.emissive = match (a.emissive, b.emissive) {
+                    (Some(x), Some(y)) => Some(lerp3(x, y)),
+                    (Some(x), None) => Some(x),
+                    (None, Some(y)) => Some(lerp3([0.0; 3], y)),
+                    (None, None) => None,
+                };
+                out.erosion = match (a.erosion, b.erosion) {
+                    (Some(x), Some(y)) => Some(lerp_f(x, y)),
+                    (Some(x), None) => Some(lerp_f(x, 0.0)),
+                    (None, Some(y)) => Some(lerp_f(0.0, y)),
+                    (None, None) => None,
+                };
+                for (name, va) in &a.uniforms {
+                    let val = if let Some(vb) = b.uniforms.get(name) {
+                        va.lerp(vb, u)
+                            .unwrap_or_else(|| if u >= 1.0 { vb.clone() } else { va.clone() })
+                    } else {
+                        va.clone()
+                    };
+                    out.custom_uniforms.insert(name.clone(), val);
+                }
+                for (name, vb) in &b.uniforms {
+                    if !a.uniforms.contains_key(name) && u >= 1.0 {
+                        out.custom_uniforms.insert(name.clone(), vb.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 impl Texture {
+    pub(crate) fn decode_png(path: &std::path::Path, limit: usize, budget: &mut usize) -> R<Self> {
+        let scratch = 2 * (4 * limit * limit + 1024);
+        let available = budget
+            .checked_sub(scratch)
+            .ok_or("VFX texture exceeds working memory estimate")?;
+        let bytes = crate::buffers::read_file(path, available.min(64 << 20) as u64)?;
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+            || bytes.get(12..16) != Some(b"IHDR")
+            || bytes.len() < 33
+        {
+            return fail("VFX texture must be a PNG");
+        }
+        let tex = Self::decode(&bytes, limit)?;
+        *budget -= tex.rgba.len();
+        Ok(tex)
+    }
     pub(crate) fn sprite(path: &std::path::Path, limit: usize, budget: &mut usize) -> R<Self> {
         let scratch = 2 * (4 * limit * limit + 1024);
         let available = budget
@@ -217,7 +570,7 @@ pub(crate) fn decode(x: f64) -> f64 {
         ((x + 0.055) / 1.055).powf(2.4)
     }
 }
-fn encode(x: f64) -> f64 {
+pub(crate) fn encode(x: f64) -> f64 {
     if x <= 0.0031308 {
         12.92 * x
     } else {
@@ -466,6 +819,7 @@ pub struct Surface {
     pub n: V,
     pub dielectric: f64,
     sheen: f64,
+    pub unlit: bool,
     pub npr: NprStyle,
 }
 impl Surface {
@@ -479,6 +833,7 @@ impl Surface {
             n: V(0., 0., 1.),
             dielectric: 0.04,
             sheen: 0.,
+            unlit: false,
             npr: NprStyle::default(),
         }
     }
@@ -496,6 +851,9 @@ impl Surface {
         local_shadows: &[Option<crate::shadow::LocalShadow>],
         environment: &Environment,
     ) -> [f32; 3] {
+        if self.unlit {
+            return std::array::from_fn(|i| (self.base[i] + self.emission[i]) as f32);
+        }
         let nv = n.dot(eye).clamp(0.001, 1.);
         let mut nl = n.dot(key).max(0.);
         if style.shading == "toon" || style.lighting == "toon" {
@@ -709,17 +1067,34 @@ pub(crate) struct GpuPaintDesc {
     pub rough: f64,
     pub emission: [f64; 3],
     pub cut: f64,
-    pub blend: bool,
+    pub unlit: bool,
     pub scale: f64,
     pub strength: f64,
     pub maps: [Option<GpuMapDesc>; 5],
+    pub erosion_image: Option<usize>,
+    pub erosion: f64,
+    pub erosion_softness: f64,
+    pub edge_color: Option<[f64; 3]>,
+    pub edge_width: f64,
+    pub alpha_bands: Option<[f64; 3]>,
+    pub depth_bias_m: f64,
+    pub back_image: Option<usize>,
+    pub custom_shader_idx: Option<usize>,
+    pub custom_tex_images: [Option<usize>; 4],
     pub finish: Option<GpuFinishDesc>,
 }
 pub struct Materials {
     paints: Vec<Paint>,
     images: BTreeMap<usize, Texture>,
+    custom_shaders: Vec<CustomShaderSpec>,
 }
 impl Materials {
+    pub fn has_custom_shaders(&self) -> bool {
+        !self.custom_shaders.is_empty()
+    }
+    pub(crate) fn custom_shaders(&self) -> &[CustomShaderSpec] {
+        &self.custom_shaders
+    }
     pub(crate) fn paint_desc(&self, id: usize) -> GpuPaintDesc {
         let p = &self.paints[id];
         GpuPaintDesc {
@@ -729,7 +1104,7 @@ impl Materials {
             rough: p.rough,
             emission: p.emission,
             cut: p.cut,
-            blend: p.blend,
+            unlit: p.unlit,
             scale: p.scale,
             strength: p.strength,
             maps: p.maps.map(|m| {
@@ -739,6 +1114,16 @@ impl Materials {
                     uv: m.uv,
                 })
             }),
+            erosion_image: p.erosion_image,
+            erosion: p.erosion,
+            erosion_softness: p.erosion_softness,
+            edge_color: p.edge_color,
+            edge_width: p.edge_width,
+            alpha_bands: p.alpha_bands,
+            depth_bias_m: p.depth_bias_m,
+            back_image: p.back_image,
+            custom_shader_idx: p.custom_shader_idx,
+            custom_tex_images: p.custom_tex_images,
             finish: p.finish.as_ref().map(Finish::gpu_desc),
         }
     }
@@ -759,15 +1144,21 @@ impl Materials {
         false
     }
     pub fn load(m: &Model, j: &J) -> R<Self> {
-        Self::load_budget(m, j, 64 << 20)
+        Self::load_budget_opts(m, j, 64 << 20, false)
     }
     pub fn load_budget(m: &Model, j: &J, remaining: usize) -> R<Self> {
+        Self::load_budget_opts(m, j, remaining, false)
+    }
+    pub fn load_budget_opts(m: &Model, j: &J, remaining: usize, need_uv0: bool) -> R<Self> {
         let limit = j["texture_max"].opt_u(512)?;
         crate::validate::texture_limit(limit)?;
         let mut bytes_used = 0;
         let mut images = BTreeMap::new();
         let mut sources = BTreeMap::new();
+        let mut extra_paths: BTreeMap<String, usize> = BTreeMap::new();
+        let mut next_extra_id = m.doc["images"].list()?.len();
         let mut paints = vec![];
+        let mut custom_shaders: Vec<CustomShaderSpec> = Vec::new();
         let rules = Rule::parse(j)?;
         for mesh in &m.meshes {
             let mat = if let Some(id) = mesh.material {
@@ -796,6 +1187,33 @@ impl Materials {
                 || j["exposure"] != J::Null
                 || j["tonemap"] == J::Bool(true)
                 || matches!(j["quality"].s(), Ok("balanced" | "high"));
+            let finish = if rules.is_empty() {
+                None
+            } else {
+                let mesh_name = m.doc["nodes"]
+                    .items()?
+                    .get(mesh.node)
+                    .and_then(|n| n["mesh"].u().ok())
+                    .and_then(|i| m.doc["meshes"].items().ok()?.get(i))
+                    .and_then(|m| m["name"].s().ok())
+                    .unwrap_or("");
+                Finish::matched(
+                    &rules,
+                    [
+                        mat["name"].s().unwrap_or(""),
+                        &m.names[mesh.node],
+                        mesh_name,
+                    ],
+                )?
+            };
+            let wants_uv0 = need_uv0
+                || finish.as_ref().is_some_and(|f| {
+                    f.erosion_map.is_some() || f.back_texture.is_some() || f.custom_shader.is_some()
+                });
+            if wants_uv0 && let Some(&(_, acc)) = mesh.uv.iter().find(|p| p.0 == 0) {
+                uv.push(m.uv(acc, mesh.verts.len())?);
+                sets.push(0);
+            }
             for (slot, info) in [
                 &pbr["baseColorTexture"],
                 &mat["normalTexture"],
@@ -867,41 +1285,79 @@ impl Materials {
                     uv: index,
                 });
             }
+            let uv0_index = sets.iter().position(|&x| x == 0);
+            let mut register_extra = |path_opt: Option<&str>| -> R<Option<usize>> {
+                let Some(path_str) = path_opt else {
+                    return Ok(None);
+                };
+                if let Some(&eid) = extra_paths.get(path_str) {
+                    return Ok(Some(eid));
+                }
+                let eid = next_extra_id;
+                next_extra_id += 1;
+                extra_paths.insert(path_str.to_owned(), eid);
+                Ok(Some(eid))
+            };
+            let erosion_image =
+                register_extra(finish.as_ref().and_then(|f| f.erosion_map.as_deref()))?;
+            let back_image =
+                register_extra(finish.as_ref().and_then(|f| f.back_texture.as_deref()))?;
+            let mut custom_tex_images = [None; 4];
+            let custom_shader_idx =
+                if let Some(cs) = finish.as_ref().and_then(|f| f.custom_shader.as_ref()) {
+                    for (slot, tp) in cs.textures.iter().enumerate() {
+                        custom_tex_images[slot] = register_extra(tp.as_deref())?;
+                    }
+                    let sidx = custom_shaders.len();
+                    custom_shaders.push(cs.clone());
+                    Some(sidx)
+                } else {
+                    None
+                };
             let cut = match mat["alphaMode"].s().unwrap_or("OPAQUE") {
                 "MASK" => mat["alphaCutoff"].opt_f(0.5)?,
                 _ => 0.,
             };
+            let gltf_unlit = mat["extensions"]["KHR_materials_unlit"] != J::Null;
+            let unlit = finish.as_ref().and_then(|f| f.unlit).unwrap_or(gltf_unlit);
+            let cs_blend =
+                custom_shader_idx.is_some_and(|si| custom_shaders[si].blend != CustomBlend::Opaque);
+            let blend =
+                mat["alphaMode"].s().ok() == Some("BLEND") || erosion_image.is_some() || cs_blend;
+            let erosion = finish.as_ref().and_then(|f| f.erosion).unwrap_or(0.0);
+            let erosion_softness = finish
+                .as_ref()
+                .and_then(|f| f.erosion_softness)
+                .unwrap_or(0.08);
+            let edge_color = finish.as_ref().and_then(|f| f.edge_color);
+            let edge_width = finish.as_ref().and_then(|f| f.edge_width).unwrap_or(0.12);
+            let alpha_bands = finish.as_ref().and_then(|f| f.alpha_bands);
+            let depth_bias_m = finish.as_ref().and_then(|f| f.depth_bias_m).unwrap_or(0.0);
             paints.push(Paint {
-                finish: if rules.is_empty() {
-                    None
-                } else {
-                    let mesh_name = m.doc["nodes"]
-                        .items()?
-                        .get(mesh.node)
-                        .and_then(|n| n["mesh"].u().ok())
-                        .and_then(|i| m.doc["meshes"].items().ok()?.get(i))
-                        .and_then(|m| m["name"].s().ok())
-                        .unwrap_or("");
-                    Finish::matched(
-                        &rules,
-                        [
-                            mat["name"].s().unwrap_or(""),
-                            &m.names[mesh.node],
-                            mesh_name,
-                        ],
-                    )?
-                },
-                blend: mat["alphaMode"].s().ok() == Some("BLEND"),
+                finish,
+                blend,
+                unlit,
                 factor,
                 legacy,
                 maps,
                 scale: mat["normalTexture"]["scale"].opt_f(1.)?,
                 strength: mat["occlusionTexture"]["strength"].opt_f(1.)?,
                 uv,
+                uv0_index,
                 cut,
                 metallic: pbr["metallicFactor"].opt_f(1.)?,
                 rough: pbr["roughnessFactor"].opt_f(1.)?,
                 emission: mat["emissiveFactor"].numbers().unwrap_or([0.; 3]),
+                erosion_image,
+                erosion,
+                erosion_softness,
+                edge_color,
+                edge_width,
+                alpha_bands,
+                depth_bias_m,
+                back_image,
+                custom_shader_idx,
+                custom_tex_images,
             })
         }
         let sources = sources.into_iter().collect::<Vec<_>>();
@@ -928,7 +1384,17 @@ impl Materials {
             )?;
             cursor += count;
         }
-        Ok(Self { paints, images })
+        let mut extra_budget = remaining.saturating_sub(bytes_used);
+        for (path_str, eid) in extra_paths {
+            let tex =
+                Texture::decode_png(std::path::Path::new(&path_str), limit, &mut extra_budget)?;
+            images.insert(eid, tex);
+        }
+        Ok(Self {
+            paints,
+            images,
+            custom_shaders,
+        })
     }
     pub fn lit(&self, id: usize, c: [u8; 3], highlight: f64) -> [u8; 3] {
         let m = &self.paints[id];
@@ -953,15 +1419,85 @@ impl Materials {
     pub fn count(&self) -> usize {
         self.images.len()
     }
+    #[allow(dead_code)]
     pub fn pixel(&self, id: usize, tri: [usize; 3], v: f64, q: f64, shade: f64) -> Option<[u8; 3]> {
         self.pixel_rgba(id, tri, v, q, shade).map(|(rgb, _)| rgb)
     }
     pub fn is_blend(&self, id: usize) -> bool {
         self.paints[id].blend
     }
+    pub fn depth_bias_m(&self, id: usize) -> f64 {
+        self.paints.get(id).map_or(0.0, |p| p.depth_bias_m)
+    }
+    pub fn is_unlit(&self, id: usize) -> bool {
+        self.paints.get(id).is_some_and(|p| p.unlit)
+    }
+    #[allow(dead_code)]
     pub fn surface_alpha(&self, id: usize, tri: [usize; 3], v: f64, q: f64) -> f64 {
+        self.surface_alpha_eval(id, tri, v, q, &FrameMatMod::default(), [1.0; 4], true)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn surface_alpha_eval(
+        &self,
+        id: usize,
+        tri: [usize; 3],
+        v: f64,
+        q: f64,
+        mm: &FrameMatMod,
+        vcol: [f32; 4],
+        front_facing: bool,
+    ) -> f64 {
         let p = &self.paints[id];
-        (self.sample(p, 0, tri, v, q, false)[3] * p.factor[3]).clamp(0., 1.)
+        let base_a = if !front_facing && let Some(back_id) = p.back_image {
+            self.sample_uv0_xform(
+                p,
+                back_id,
+                [33071; 2],
+                tri,
+                v,
+                q,
+                false,
+                mm.uv_offset,
+                mm.uv_scale,
+            )[3]
+        } else {
+            self.sample_xform(p, 0, tri, v, q, false, mm.uv_offset, mm.uv_scale)[3]
+        };
+        let mut alpha = base_a * p.factor[3] * f64::from(vcol[3]) * mm.opacity;
+        if let Some(er_id) = p.erosion_image {
+            let h = self.sample_uv0_xform(
+                p,
+                er_id,
+                [10497; 2],
+                tri,
+                v,
+                q,
+                false,
+                mm.uv_offset,
+                mm.uv_scale,
+            )[0];
+            let eff_er = mm.erosion.unwrap_or(p.erosion);
+            let soft = p.erosion_softness.max(1e-4);
+            let th = eff_er * (1.0 + 2.0 * soft) - soft;
+            let s = ((h - (th - soft)) / (2.0 * soft)).clamp(0.0, 1.0);
+            let cut = s * s * (3.0 - 2.0 * s);
+            if cut < 0.004 {
+                return 0.0;
+            }
+            alpha *= cut;
+        }
+        if let Some(bands) = p.alpha_bands {
+            let smooth = |e0: f64, e1: f64, x: f64| {
+                let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let a_in = alpha.clamp(0.0, 1.0);
+            let s0 = smooth(0.01, 0.11, a_in);
+            let s1 = smooth(0.31, 0.41, a_in);
+            let s2 = smooth(0.63, 0.73, a_in);
+            alpha = bands[0] * s0 + (bands[1] - bands[0]) * s1 + (bands[2] - bands[1]) * s2;
+        }
+        alpha.clamp(0., 1.)
     }
     pub fn pixel_rgba(
         &self,
@@ -971,16 +1507,104 @@ impl Materials {
         q: f64,
         shade: f64,
     ) -> Option<([u8; 3], f64)> {
+        self.pixel_rgba_eval(
+            id,
+            tri,
+            v,
+            q,
+            shade,
+            &FrameMatMod::default(),
+            [1.0; 4],
+            true,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn pixel_rgba_eval(
+        &self,
+        id: usize,
+        tri: [usize; 3],
+        v: f64,
+        q: f64,
+        shade: f64,
+        mm: &FrameMatMod,
+        vcol: [f32; 4],
+        front_facing: bool,
+    ) -> Option<([u8; 3], f64)> {
         let p = &self.paints[id];
-        let c = self.sample(p, 0, tri, v, q, false);
-        if c[3] * p.factor[3] < p.cut {
+        let c = if !front_facing && let Some(back_id) = p.back_image {
+            self.sample_uv0_xform(
+                p,
+                back_id,
+                [33071; 2],
+                tri,
+                v,
+                q,
+                false,
+                mm.uv_offset,
+                mm.uv_scale,
+            )
+        } else {
+            self.sample_xform(p, 0, tri, v, q, false, mm.uv_offset, mm.uv_scale)
+        };
+        let mut alpha = c[3] * p.factor[3] * f64::from(vcol[3]) * mm.opacity;
+        let mut eb = 0.0;
+        if let Some(er_id) = p.erosion_image {
+            let h = self.sample_uv0_xform(
+                p,
+                er_id,
+                [10497; 2],
+                tri,
+                v,
+                q,
+                false,
+                mm.uv_offset,
+                mm.uv_scale,
+            )[0];
+            let eff_er = mm.erosion.unwrap_or(p.erosion);
+            let soft = p.erosion_softness.max(1e-4);
+            let th = eff_er * (1.0 + 2.0 * soft) - soft;
+            let s = ((h - (th - soft)) / (2.0 * soft)).clamp(0.0, 1.0);
+            let cut = s * s * (3.0 - 2.0 * s);
+            if cut < 0.004 {
+                return None;
+            }
+            alpha *= cut;
+            if p.edge_color.is_some() && p.edge_width > 0.0 {
+                let t = ((h - th) / p.edge_width).clamp(0.0, 1.0);
+                eb = 1.0 - t * t * (3.0 - 2.0 * t);
+            }
+        }
+        if let Some(bands) = p.alpha_bands {
+            let smooth = |e0: f64, e1: f64, x: f64| {
+                let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let a_in = alpha.clamp(0.0, 1.0);
+            let s0 = smooth(0.01, 0.11, a_in);
+            let s1 = smooth(0.31, 0.41, a_in);
+            let s2 = smooth(0.63, 0.73, a_in);
+            alpha = (bands[0] * s0 + (bands[1] - bands[0]) * s1 + (bands[2] - bands[1]) * s2)
+                .clamp(0.0, 1.0);
+        }
+        let cut_thr = mm.alpha_cutoff.unwrap_or(p.cut);
+        if alpha < cut_thr {
             return None;
         }
+        let mut rgb: [f64; 3] = std::array::from_fn(|i| {
+            let base = mm.color.map_or(c[i] * p.legacy[i], |mc| encode(mc[i]));
+            base * f64::from(vcol[i])
+        });
+        if let Some(ec) = p.edge_color
+            && eb > 0.0
+        {
+            for i in 0..3 {
+                let e_srgb = encode(ec[i]);
+                rgb[i] += (e_srgb - rgb[i]) * eb;
+            }
+        }
         Some((
-            std::array::from_fn(|i| {
-                (shade * c[i] * 255. * p.legacy[i]).round().clamp(0., 255.) as u8
-            }),
-            (c[3] * p.factor[3]).clamp(0., 1.),
+            std::array::from_fn(|i| (shade * rgb[i] * 255.).round().clamp(0., 255.) as u8),
+            alpha.clamp(0., 1.),
         ))
     }
     fn sample(
@@ -992,22 +1616,125 @@ impl Materials {
         q: f64,
         srgb: bool,
     ) -> [f64; 4] {
+        self.sample_xform(p, slot, tri, v, q, srgb, [0.0, 0.0], [1.0, 1.0])
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn sample_xform(
+        &self,
+        p: &Paint,
+        slot: usize,
+        tri: [usize; 3],
+        v: f64,
+        q: f64,
+        srgb: bool,
+        uv_offset: [f64; 2],
+        uv_scale: [f64; 2],
+    ) -> [f64; 4] {
         let Some(map) = p.maps[slot] else {
             return [1.; 4];
         };
         let [a, b, c] = tri.map(|i| p.uv[map.uv][i]);
-        self.images[&map.image].sample(
-            std::array::from_fn(|i| a[i] + (b[i] - a[i]) * v + (c[i] - a[i]) * q),
-            map.wrap,
-            srgb,
-        )
+        let uv = std::array::from_fn(|i| {
+            (a[i] + (b[i] - a[i]) * v + (c[i] - a[i]) * q) * uv_scale[i] + uv_offset[i]
+        });
+        self.images[&map.image].sample(uv, map.wrap, srgb)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn sample_uv0_xform(
+        &self,
+        p: &Paint,
+        image_id: usize,
+        wrap: [usize; 2],
+        tri: [usize; 3],
+        v: f64,
+        q: f64,
+        srgb: bool,
+        uv_offset: [f64; 2],
+        uv_scale: [f64; 2],
+    ) -> [f64; 4] {
+        let Some(uv_idx) = p.uv0_index else {
+            return [1.0; 4];
+        };
+        let [a, b, c] = tri.map(|i| p.uv[uv_idx][i]);
+        let uv = std::array::from_fn(|i| {
+            (a[i] + (b[i] - a[i]) * v + (c[i] - a[i]) * q) * uv_scale[i] + uv_offset[i]
+        });
+        self.images[&image_id].sample(uv, wrap, srgb)
     }
     pub fn alpha_test(&self, id: usize) -> bool {
-        self.paints[id].cut > 0.
+        let p = &self.paints[id];
+        p.cut > 0. || p.erosion_image.is_some()
     }
     pub fn opaque(&self, id: usize, tri: [usize; 3], v: f64, q: f64) -> bool {
+        self.opaque_eval(id, tri, v, q, &FrameMatMod::default(), [1.0; 4], true)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn opaque_eval(
+        &self,
+        id: usize,
+        tri: [usize; 3],
+        v: f64,
+        q: f64,
+        mm: &FrameMatMod,
+        vcol: [f32; 4],
+        front_facing: bool,
+    ) -> bool {
         let p = &self.paints[id];
-        p.cut == 0. || self.sample(p, 0, tri, v, q, false)[3] * p.factor[3] >= p.cut
+        let cut_thr = mm.alpha_cutoff.unwrap_or(p.cut);
+        if cut_thr <= 0.0 && p.erosion_image.is_none() {
+            return true;
+        }
+        let base_a = if !front_facing && let Some(back_id) = p.back_image {
+            self.sample_uv0_xform(
+                p,
+                back_id,
+                [33071; 2],
+                tri,
+                v,
+                q,
+                false,
+                mm.uv_offset,
+                mm.uv_scale,
+            )[3]
+        } else {
+            self.sample_xform(p, 0, tri, v, q, false, mm.uv_offset, mm.uv_scale)[3]
+        };
+        let mut alpha = base_a * p.factor[3] * f64::from(vcol[3]) * mm.opacity;
+        if let Some(er_id) = p.erosion_image {
+            let h = self.sample_uv0_xform(
+                p,
+                er_id,
+                [10497; 2],
+                tri,
+                v,
+                q,
+                false,
+                mm.uv_offset,
+                mm.uv_scale,
+            )[0];
+            let eff_er = mm.erosion.unwrap_or(p.erosion);
+            let soft = p.erosion_softness.max(1e-4);
+            let th = eff_er * (1.0 + 2.0 * soft) - soft;
+            let s = ((h - (th - soft)) / (2.0 * soft)).clamp(0.0, 1.0);
+            let cut = s * s * (3.0 - 2.0 * s);
+            if cut < 0.004 {
+                return false;
+            }
+            alpha *= cut;
+        }
+        if let Some(bands) = p.alpha_bands {
+            let smooth = |e0: f64, e1: f64, x: f64| {
+                let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let a_in = alpha.clamp(0.0, 1.0);
+            let s0 = smooth(0.01, 0.11, a_in);
+            let s1 = smooth(0.31, 0.41, a_in);
+            let s2 = smooth(0.63, 0.73, a_in);
+            alpha = (bands[0] * s0 + (bands[1] - bands[0]) * s1 + (bands[2] - bands[1]) * s2)
+                .clamp(0.0, 1.0);
+        }
+        cut_thr <= 0.0 || alpha >= cut_thr
     }
     pub fn emits(&self, id: usize) -> bool {
         let p = &self.paints[id];
@@ -1040,14 +1767,84 @@ impl Materials {
         Some(((e * t - f * v) * (1. / det), (f * u - e * s) * (1. / det)))
     }
     pub fn surface(&self, id: usize, tri: [usize; 3], v: f64, q: f64) -> Option<Surface> {
+        self.surface_eval(id, tri, v, q, &FrameMatMod::default(), [1.0; 4], true)
+            .map(|(s, _, _)| s)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn surface_eval(
+        &self,
+        id: usize,
+        tri: [usize; 3],
+        v: f64,
+        q: f64,
+        mm: &FrameMatMod,
+        vcol: [f32; 4],
+        front_facing: bool,
+    ) -> Option<(Surface, f64, f64)> {
         let p = &self.paints[id];
-        let base = self.sample(p, 0, tri, v, q, true);
-        if base[3] * p.factor[3] < p.cut {
+        let base = if !front_facing && let Some(back_id) = p.back_image {
+            self.sample_uv0_xform(
+                p,
+                back_id,
+                [33071; 2],
+                tri,
+                v,
+                q,
+                true,
+                mm.uv_offset,
+                mm.uv_scale,
+            )
+        } else {
+            self.sample_xform(p, 0, tri, v, q, true, mm.uv_offset, mm.uv_scale)
+        };
+        let mut alpha = base[3] * p.factor[3] * f64::from(vcol[3]) * mm.opacity;
+        let surf_base = std::array::from_fn(|i| base[i] * p.factor[i]);
+        let mut eb = 0.0;
+        if let Some(er_id) = p.erosion_image {
+            let h = self.sample_uv0_xform(
+                p,
+                er_id,
+                [10497; 2],
+                tri,
+                v,
+                q,
+                false,
+                mm.uv_offset,
+                mm.uv_scale,
+            )[0];
+            let eff_er = mm.erosion.unwrap_or(p.erosion);
+            let soft = p.erosion_softness.max(1e-4);
+            let th = eff_er * (1.0 + 2.0 * soft) - soft;
+            let s = ((h - (th - soft)) / (2.0 * soft)).clamp(0.0, 1.0);
+            let cut = s * s * (3.0 - 2.0 * s);
+            if cut < 0.004 {
+                return None;
+            }
+            alpha *= cut;
+            if p.edge_color.is_some() && p.edge_width > 0.0 {
+                let t = ((h - th) / p.edge_width).clamp(0.0, 1.0);
+                eb = 1.0 - t * t * (3.0 - 2.0 * t);
+            }
+        }
+        if let Some(bands) = p.alpha_bands {
+            let smooth = |e0: f64, e1: f64, x: f64| {
+                let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let a_in = alpha.clamp(0.0, 1.0);
+            let s0 = smooth(0.01, 0.11, a_in);
+            let s1 = smooth(0.31, 0.41, a_in);
+            let s2 = smooth(0.63, 0.73, a_in);
+            alpha = (bands[0] * s0 + (bands[1] - bands[0]) * s1 + (bands[2] - bands[1]) * s2)
+                .clamp(0.0, 1.0);
+        }
+        let cut_thr = mm.alpha_cutoff.unwrap_or(p.cut);
+        if cut_thr > 0.0 && alpha < cut_thr {
             return None;
         }
-        let mr = self.sample(p, 2, tri, v, q, false);
+        let mr = self.sample_xform(p, 2, tri, v, q, false, mm.uv_offset, mm.uv_scale);
         let n = if p.maps[1].is_some() {
-            let c = self.sample(p, 1, tri, v, q, false);
+            let c = self.sample_xform(p, 1, tri, v, q, false, mm.uv_offset, mm.uv_scale);
             V(
                 (2. * c[0] - 1.) * p.scale,
                 (2. * c[1] - 1.) * p.scale,
@@ -1056,17 +1853,56 @@ impl Materials {
         } else {
             V(0., 0., 1.)
         };
-        Some(Surface {
-            base: std::array::from_fn(|i| base[i] * p.factor[i]),
-            rough: mr[1] * p.rough,
-            metal: mr[2] * p.metallic,
-            emission: self.emission(id, tri, v, q),
-            ao: 1. + p.strength * (self.sample(p, 3, tri, v, q, false)[0] - 1.),
-            n,
-            dielectric: 0.04,
-            sheen: 0.,
-            npr: NprStyle::default(),
-        })
+        let emission = if let Some(rgb) = p.finish.as_ref().and_then(|f| f.emission) {
+            rgb
+        } else {
+            let rgb = self.sample_xform(p, 4, tri, v, q, true, mm.uv_offset, mm.uv_scale);
+            std::array::from_fn(|i| rgb[i] * p.emission[i])
+        };
+        Some((
+            Surface {
+                base: surf_base,
+                rough: mr[1] * p.rough,
+                metal: mr[2] * p.metallic,
+                emission,
+                ao: 1.
+                    + p.strength
+                        * (self.sample_xform(p, 3, tri, v, q, false, mm.uv_offset, mm.uv_scale)[0]
+                            - 1.),
+                n,
+                dielectric: 0.04,
+                sheen: 0.,
+                unlit: mm.unlit.unwrap_or(p.unlit),
+                npr: NprStyle::default(),
+            },
+            alpha.clamp(0.0, 1.0),
+            eb,
+        ))
+    }
+    pub fn finalize_surface(
+        &self,
+        id: usize,
+        mm: &FrameMatMod,
+        vcol: [f32; 4],
+        eb: f64,
+        surface: &mut Surface,
+    ) {
+        if let Some(mc) = mm.color {
+            surface.base = mc;
+        }
+        if let Some(me) = mm.emissive {
+            surface.emission = me;
+        }
+        for i in 0..3 {
+            surface.base[i] *= f64::from(vcol[i]);
+        }
+        if let Some(ec) = self.paints[id].edge_color
+            && eb > 0.0
+        {
+            for (c, &e) in surface.base.iter_mut().zip(&ec) {
+                *c += (e - *c) * eb;
+            }
+        }
     }
 }
 

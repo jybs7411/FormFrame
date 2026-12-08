@@ -10,6 +10,7 @@ mod constraints;
 mod dynamics;
 mod edit;
 mod film;
+mod fluid2d;
 mod forma;
 mod framing;
 mod gpu;

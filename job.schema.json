@@ -466,6 +466,9 @@
         "floor_y": {
           "type": "number"
         },
+        "floor_color": {
+          "$ref": "#/$defs/film_linear_rgb"
+        },
         "meters_per_unit": {
           "type": "number"
         },
@@ -843,6 +846,9 @@
         },
         "floor_y": {
           "type": "number"
+        },
+        "floor_color": {
+          "$ref": "#/$defs/film_linear_rgb"
         },
         "background": {
           "$ref": "#/$defs/panel_background"
@@ -1807,6 +1813,36 @@
         },
         "floor_y": {
           "type": "number"
+        },
+        "retime": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "array",
+            "items": { "type": "number", "minimum": 0 },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "smooth_spans": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "properties": {
+              "bone": { "type": "string" },
+              "from_frame": { "type": "integer", "minimum": 0 },
+              "to_frame": { "type": "integer", "minimum": 0 },
+              "sigma": { "type": "number", "minimum": 0.1, "maximum": 12 },
+              "hit_protect_frames": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 0 }
+              },
+              "hit_protect_margin": { "type": "integer", "minimum": 0, "maximum": 10 }
+            },
+            "required": ["from_frame", "to_frame"],
+            "additionalProperties": false
+          }
         }
       },
       "required": [
@@ -2254,6 +2290,9 @@
         },
         "floor_y": {
           "type": "number"
+        },
+        "floor_color": {
+          "$ref": "#/$defs/film_linear_rgb"
         },
         "background": {
           "$ref": "#/$defs/panel_background"
@@ -2731,6 +2770,9 @@
         "floor_y": {
           "type": "number"
         },
+        "floor_color": {
+          "$ref": "#/$defs/film_linear_rgb"
+        },
         "background": {
           "$ref": "#/$defs/panel_background"
         },
@@ -3128,6 +3170,12 @@
           "minimum": 0,
           "maximum": 10,
           "default": 2
+        },
+        "contacts": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "object" }
+          ]
         },
         "async": {
           "type": "boolean"
@@ -3621,6 +3669,12 @@
         },
         "near_clearance": { "type": "number", "minimum": 0, "maximum": 5 },
         "framing_margin": { "type": "number", "minimum": 0, "maximum": 0.45 },
+        "contacts": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "object" }
+          ]
+        },
         "line_of_action": {
           "type": "array",
           "items": {
@@ -5577,6 +5631,9 @@
         "floor_y": {
           "type": "number"
         },
+        "floor_color": {
+          "$ref": "#/$defs/film_linear_rgb"
+        },
         "background": {
           "$ref": "#/$defs/film_background"
         },
@@ -5954,10 +6011,25 @@
                 },
                 "minItems": 3,
                 "maxItems": 3
+              },
+              "material_keys": {
+                "$ref": "#/$defs/material_keys"
+              },
+              "mesh_sequence": {
+                "$ref": "#/$defs/mesh_sequence"
               }
             },
-            "required": [
-              "model"
+            "anyOf": [
+              {
+                "required": [
+                  "model"
+                ]
+              },
+              {
+                "required": [
+                  "mesh_sequence"
+                ]
+              }
             ],
             "additionalProperties": false
           },
@@ -6409,6 +6481,12 @@
             "$ref": "#/$defs/material_override"
           }
         },
+        "material_keys": {
+          "$ref": "#/$defs/material_keys"
+        },
+        "mesh_sequence": {
+          "$ref": "#/$defs/mesh_sequence"
+        },
         "beats": {
           "type": "array",
           "items": {
@@ -6782,6 +6860,13 @@
           },
           "minItems": 0
         },
+        "vfx_fluid_2d": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/vfx_fluid_2d"
+          },
+          "minItems": 0
+        },
         "ghost_trail": {
           "type": "array",
           "items": {
@@ -6862,6 +6947,11 @@
         {
           "required": [
             "model"
+          ]
+        },
+        {
+          "required": [
+            "mesh_sequence"
           ]
         },
         {
@@ -8851,10 +8941,455 @@
         },
         "sss_wrap": {
           "$ref": "#/$defs/npr_sss_wrap"
+        },
+        "unlit": {
+          "type": "boolean"
+        },
+        "erosion_map": {
+          "type": "string",
+          "minLength": 1
+        },
+        "erosion": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "erosion_softness": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "edge_color": {
+          "$ref": "#/$defs/film_linear_rgb"
+        },
+        "edge_width": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "alpha_bands": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "depth_bias_m": {
+          "type": "number",
+          "minimum": -2,
+          "maximum": 2
+        },
+        "back_texture": {
+          "type": "string",
+          "minLength": 1
+        },
+        "custom_shader": {
+          "$ref": "#/$defs/custom_shader"
         }
       },
       "required": [
         "match"
+      ],
+      "additionalProperties": false
+    },
+    "material_key": {
+      "type": "object",
+      "properties": {
+        "frame": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "visible": {
+          "type": "boolean"
+        },
+        "opacity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "alpha_cutoff": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "uv_offset": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "uv_scale": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "color": {
+          "$ref": "#/$defs/film_linear_rgb"
+        },
+        "emissive": {
+          "$ref": "#/$defs/film_linear_rgb"
+        },
+        "erosion": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "uniforms": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 2,
+                "maxItems": 4
+              }
+            ]
+          }
+        },
+        "curve": {
+          "$ref": "#/$defs/curve"
+        }
+      },
+      "required": [
+        "frame"
+      ],
+      "additionalProperties": false
+    },
+    "material_keys": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "match": {
+            "type": "string",
+            "minLength": 1
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/material_key"
+            },
+            "minItems": 1
+          }
+        },
+        "required": [
+          "match",
+          "keys"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "custom_shader": {
+      "type": "object",
+      "properties": {
+        "glsl": {
+          "type": "string",
+          "minLength": 1
+        },
+        "blend": {
+          "type": "string",
+          "enum": [
+            "opaque",
+            "alpha",
+            "add"
+          ]
+        },
+        "depth_write": {
+          "type": "boolean"
+        },
+        "uniforms": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 2,
+                "maxItems": 4
+              }
+            ]
+          }
+        },
+        "textures": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "maxItems": 4
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          ]
+        }
+      },
+      "required": [
+        "glsl"
+      ],
+      "additionalProperties": false
+    },
+    "vfx_fluid_2d": {
+      "type": "object",
+      "properties": {
+        "vel_n": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 256
+        },
+        "gas_n": {
+          "type": "integer",
+          "minimum": 32,
+          "maximum": 512
+        },
+        "jacobi": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 64
+        },
+        "size_m": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "center": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "follow_actor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "floor_y": {
+          "type": "number"
+        },
+        "rows": {
+          "type": "integer",
+          "minimum": 8,
+          "maximum": 128
+        },
+        "substeps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        },
+        "vorticity": {
+          "type": "number"
+        },
+        "swirl": {
+          "type": "number"
+        },
+        "damp": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_speed": {
+          "type": "number",
+          "minimum": 0
+        },
+        "thin": {
+          "type": "number",
+          "minimum": 0
+        },
+        "erode": {
+          "type": "number",
+          "minimum": 0
+        },
+        "fray": {
+          "type": "number",
+          "minimum": 0
+        },
+        "settle_y": {
+          "type": "number"
+        },
+        "sink_rate": {
+          "type": "number"
+        },
+        "color": {
+          "$ref": "#/$defs/film_linear_rgb"
+        },
+        "opacity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "wash_steps": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "standing_clear": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "vents": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "from": {
+                "$ref": "#/$defs/vec3"
+              },
+              "to": {
+                "$ref": "#/$defs/vec3"
+              },
+              "attach": {
+                "type": "object",
+                "properties": {
+                  "actor": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "bone": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "offset": {
+                    "$ref": "#/$defs/vec3"
+                  }
+                },
+                "additionalProperties": false
+              },
+              "t0": {
+                "type": "number"
+              },
+              "t1": {
+                "type": "number"
+              },
+              "vel": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 2,
+                "maxItems": 2
+              },
+              "dose": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 2
+              },
+              "radius": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "push": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "height": {
+                "type": "number"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "colliders": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "actor": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "bone": {
+                "type": "string",
+                "minLength": 1
+              },
+              "radius": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "rest_push": {
+                "type": "number",
+                "minimum": 0
+              },
+              "max_speed": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "mesh_sequence": {
+      "type": "object",
+      "properties": {
+        "pattern": {
+          "type": "string",
+          "minLength": 1
+        },
+        "start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fps": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "offset_frame": {
+          "type": "integer"
+        },
+        "mode": {
+          "enum": [
+            "hide",
+            "clamp",
+            "loop"
+          ],
+          "default": "hide"
+        }
+      },
+      "required": [
+        "pattern",
+        "start",
+        "end"
       ],
       "additionalProperties": false
     },
@@ -9192,7 +9727,8 @@
             "smoke",
             "ink_puff",
             "bolt",
-            "decal"
+            "decal",
+            "mesh"
           ]
         },
         "t0": {
@@ -9333,6 +9869,12 @@
           "maximum": 8,
           "default": 3
         },
+        "sub_branches": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4,
+          "default": 0
+        },
         "jitter": {
           "type": "number",
           "minimum": 0,
@@ -9344,6 +9886,80 @@
           "minimum": 0,
           "maximum": 120,
           "default": 24
+        },
+        "min_px_width": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 4,
+          "default": 0
+        },
+        "taper_over_life": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.95,
+          "default": 0
+        },
+        "sway_amp": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2,
+          "default": 0
+        },
+        "sway_hz": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 30,
+          "default": 2.5
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scale_range": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "spin_deg": {
+          "type": "number"
+        },
+        "floor_mode": {
+          "enum": [
+            "none",
+            "bounce",
+            "splat"
+          ],
+          "default": "none"
+        },
+        "floor_y": {
+          "type": "number"
+        },
+        "splat_scale": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "bounce": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.35
+        },
+        "align_velocity": {
+          "type": "boolean",
+          "default": true
+        },
+        "unlit": {
+          "type": "boolean",
+          "default": true
         },
         "rotation_deg": {
           "type": "number"

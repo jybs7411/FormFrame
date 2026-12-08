@@ -1,6 +1,6 @@
 use crate::{
     R,
-    dynamics::kinetics::{convex_hull_xz, point_to_hull_xz},
+    dynamics::kinetics::{convex_hull_xz, nearest_point_on_hull_xz, pick_balance_target},
     dynamics::mass::{MassPreset, estimate, is_weapon_or_prop_name},
     json::*,
     math::V,
@@ -618,9 +618,12 @@ pub fn analyze_clip(
         com_positions.push(com);
     }
 
+    let (balance_id, balance_name, mass_shift_gain) =
+        pick_balance_target(after_m, &mass_model, &after_m.order, &foot_nodes);
+
     let pad_r = (0.06 * char_height).clamp(0.05, 0.12);
     let mut support_polys = Vec::with_capacity(n);
-    let mut worst_bal: Option<(f64, usize, [f64; 3], bool)> = None;
+    let mut worst_bal: Option<(f64, usize, [f64; 3], bool, [f64; 3])> = None;
     for fi in 0..n {
         let mut pts_xz = Vec::new();
         for &fb in &foot_grounded_per_frame[fi] {
@@ -636,7 +639,7 @@ pub fn analyze_clip(
         };
         if !hull.is_empty() {
             let com_xz = (com_positions[fi].0, com_positions[fi].2);
-            let dist = point_to_hull_xz(com_xz, &hull);
+            let (near_x, near_z, dist) = nearest_point_on_hull_xz(com_xz, &hull);
             if dist > 0.12 {
                 let mut cx = 0.0;
                 let mut cz = 0.0;
@@ -651,14 +654,35 @@ pub fn analyze_clip(
                 } else {
                     0.0
                 };
-                if worst_bal.is_none_or(|(bd, _, _, _)| dist > bd) {
-                    worst_bal = Some((dist, frame_indices[fi], lean, com_speed < 0.5));
+                if worst_bal.is_none_or(|(bd, _, _, _, _)| dist > bd) {
+                    let inward = V(cx * inv - com_xz.0, 0.0, cz * inv - com_xz.1);
+                    let nudge = if inward.len() > 1e-6 {
+                        inward.unit() * 0.02
+                    } else {
+                        V::default()
+                    };
+                    let shift_w =
+                        (V(near_x - com_xz.0, 0.0, near_z - com_xz.1) + nudge) * mass_shift_gain;
+                    let shift_local = after_m
+                        .parent
+                        .get(balance_id)
+                        .and_then(|p| *p)
+                        .map_or(shift_w, |par| after_worlds[fi][par].inv_dir(shift_w));
+                    worst_bal = Some((
+                        dist,
+                        frame_indices[fi],
+                        lean,
+                        com_speed < 0.5,
+                        shift_local.a().map(round4),
+                    ));
                 }
             }
         }
         support_polys.push(hull);
     }
-    if let Some((offset_m, f, lean, is_static)) = worst_bal {
+    let mut suggested_patches = Vec::new();
+    let last_frame = total_frames.saturating_sub(1);
+    if let Some((offset_m, f, lean, is_static, trans_local)) = worst_bal {
         warnings.push(obj([
             ("type", st("balance_instability")),
             ("offset_m", J::Num(round2(offset_m))),
@@ -674,6 +698,32 @@ pub fn analyze_clip(
                 } else {
                     "dynamic_leap_or_dash"
                 }),
+            ),
+        ]));
+        suggested_patches.push(obj([
+            ("op", st("clip-edit")),
+            ("issue", st("com_support_drift")),
+            ("frame", num(f)),
+            (
+                "patch",
+                obj([(
+                    "deltas",
+                    arr([obj([
+                        ("bone", st(&balance_name)),
+                        ("from_frame", num(f.saturating_sub(2))),
+                        ("to_frame", num((f + 2).min(last_frame))),
+                        ("trans", nums(trans_local)),
+                        ("ease_in_f", num(2)),
+                        ("ease_out_f", num(2)),
+                    ])]),
+                )]),
+            ),
+            (
+                "reason",
+                st(&format!(
+                    "CoM outside foot support by {:.2}m at frame {f}; shift '{balance_name}'.",
+                    offset_m
+                )),
             ),
         ]));
     }
@@ -784,6 +834,32 @@ pub fn analyze_clip(
             ("jump_deg", J::Num(round2(deg))),
             ("frame", num(f)),
         ]));
+        suggested_patches.push(obj([
+            ("op", st("clip-edit")),
+            ("issue", st("non_hit_angular_pop")),
+            ("frame", num(f)),
+            (
+                "patch",
+                obj([
+                    ("interpolation", st("bezier")),
+                    (
+                        "smooth_spans",
+                        arr([obj([
+                            ("bone", st(&name)),
+                            ("from_frame", num(f.saturating_sub(2))),
+                            ("to_frame", num((f + 2).min(last_frame))),
+                            ("sigma", J::Num(1.4)),
+                        ])]),
+                    ),
+                ]),
+            ),
+            (
+                "reason",
+                st(&format!(
+                    "Quaternion/angular snap ({deg:.1} deg) on '{name}' at frame {f}; smooth span."
+                )),
+            ),
+        ]));
     } else if let Some((ba, bb, pen, f)) = worst_col {
         warnings.push(obj([
             ("type", st("self_collision_or_hyperextension")),
@@ -858,6 +934,10 @@ pub fn analyze_clip(
     ]);
     if !warnings.is_empty() {
         diff_json["warnings"] = arr(warnings.clone());
+    }
+    if !suggested_patches.is_empty() {
+        suggested_patches.truncate(3);
+        diff_json["suggested_patches"] = arr(suggested_patches);
     }
 
     Ok(MotionAnalysis {

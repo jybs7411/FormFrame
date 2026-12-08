@@ -6,7 +6,10 @@ use crate::{
     math::*,
     model::{Model, World, side},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 #[derive(Clone, Debug)]
 pub struct JerkSpike {
@@ -15,6 +18,33 @@ pub struct JerkSpike {
     pub bone: String,
     pub linear_jerk_m_s3: f64,
     pub angular_accel_deg_s2: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PoppingSpan {
+    pub bone: String,
+    pub from_frame: usize,
+    pub to_frame: usize,
+    pub peak_frame: usize,
+    pub peak_time_s: f64,
+    pub peak_angular_accel_deg_s2: f64,
+    pub peak_delta_deg: f64,
+    pub cause_hint: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub struct ComDriftSpan {
+    pub from_frame: usize,
+    pub to_frame: usize,
+    pub peak_frame: usize,
+    pub max_margin_m: f64,
+    pub mean_margin_m: f64,
+    pub peak_drift_world_xz: [f64; 2],
+    pub balance_bone: String,
+    pub recommended_trans: [f64; 3],
+    pub support_bones: Vec<String>,
+    pub contact_source: &'static str,
+    pub phase_hint: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -33,11 +63,16 @@ pub struct KineticsReport {
     pub max_linear_speed_m_s: f64,
     pub max_linear_accel_m_s2: f64,
     pub max_angular_speed_deg_s: f64,
+    pub max_local_angular_accel_deg_s2: f64,
     pub max_linear_jerk_m_s3: f64,
     pub max_non_exempt_jerk_m_s3: f64,
     pub jerk_spikes: Vec<JerkSpike>,
+    pub popping_spans: Vec<PoppingSpan>,
     pub floating_frames: Vec<usize>,
+    pub min_floating_clearance_m: f64,
     pub tipping_frames: Vec<(usize, f64)>,
+    pub contact_source: &'static str,
+    pub drift_spans: Vec<ComDriftSpan>,
     pub dash_lean_active_frames: usize,
     pub dash_expected_lean_deg: f64,
     pub dash_actual_lean_deg: f64,
@@ -131,27 +166,97 @@ pub(crate) fn convex_hull_xz(mut pts: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
     lower
 }
 
-fn dist_to_segment_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+fn nearest_on_segment_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> (f64, f64, f64) {
     let dx = b.0 - a.0;
     let dy = b.1 - a.1;
     let len_sq = dx * dx + dy * dy;
     if len_sq < 1e-14 {
-        return (p.0 - a.0).hypot(p.1 - a.1);
+        return (a.0, a.1, (p.0 - a.0).hypot(p.1 - a.1));
     }
     let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len_sq).clamp(0.0, 1.0);
     let qx = a.0 + t * dx;
     let qy = a.1 + t * dy;
-    (p.0 - qx).hypot(p.1 - qy)
+    (qx, qy, (p.0 - qx).hypot(p.1 - qy))
 }
 
-pub(crate) fn point_to_hull_xz(p: (f64, f64), hull: &[(f64, f64)]) -> f64 {
+/// Closest XZ point on convex hull and outside Euclidean distance (`0.0` when inside).
+pub(crate) fn pick_balance_target(
+    m: &Model,
+    mass_model: &MassModel,
+    tracked: &[usize],
+    foot_ids: &[usize],
+) -> (usize, String, f64) {
+    let pelvis_node = tracked
+        .iter()
+        .copied()
+        .find(|&b| {
+            let s = m.names[b].to_ascii_lowercase();
+            s.contains("pelvis") || s.contains("hips")
+        })
+        .or_else(|| tracked.first().copied())
+        .unwrap_or(0);
+    let foot_ancestors: BTreeSet<usize> = foot_ids
+        .iter()
+        .copied()
+        .flat_map(|fid| std::iter::successors(Some(fid), |&x| m.parent.get(x).copied().flatten()))
+        .collect();
+    let balance_node = m
+        .order
+        .iter()
+        .copied()
+        .find(|&id| {
+            if foot_ancestors.contains(&id) {
+                return false;
+            }
+            let s = m.names[id].to_ascii_lowercase();
+            s.contains("spine") || s.contains("chest") || s.contains("torso")
+        })
+        .unwrap_or(pelvis_node);
+    let balance_name = if balance_node < m.names.len() && !m.names[balance_node].is_empty() {
+        m.names[balance_node].clone()
+    } else {
+        format!("#{balance_node}")
+    };
+    let in_balance_subtree = |mut id: usize| -> bool {
+        loop {
+            if id == balance_node {
+                return true;
+            }
+            match m.parent.get(id).copied().flatten() {
+                Some(p) => id = p,
+                None => return false,
+            }
+        }
+    };
+    let total_m = mass_model.total_mass_kg.max(1e-6);
+    let upper_mass_kg: f64 = if !mass_model.bones.is_empty() {
+        mass_model
+            .bones
+            .iter()
+            .filter(|(b, _)| in_balance_subtree(**b))
+            .map(|(_, bm)| bm.mass_kg)
+            .sum()
+    } else {
+        let sub_cnt = tracked.iter().filter(|&&b| in_balance_subtree(b)).count() as f64;
+        total_m * (sub_cnt / tracked.len().max(1) as f64)
+    };
+    let gain = (total_m / upper_mass_kg.max(0.15 * total_m)).clamp(1.0, 4.0);
+    (balance_node, balance_name, gain)
+}
+
+pub(crate) fn nearest_point_on_hull_xz(p: (f64, f64), hull: &[(f64, f64)]) -> (f64, f64, f64) {
     match hull.len() {
-        0 => f64::INFINITY,
-        1 => (p.0 - hull[0].0).hypot(p.1 - hull[0].1),
-        2 => dist_to_segment_2d(p, hull[0], hull[1]),
+        0 => (p.0, p.1, f64::INFINITY),
+        1 => (
+            hull[0].0,
+            hull[0].1,
+            (p.0 - hull[0].0).hypot(p.1 - hull[0].1),
+        ),
+        2 => nearest_on_segment_2d(p, hull[0], hull[1]),
         _ => {
             let mut inside = true;
             let mut min_d = f64::INFINITY;
+            let mut best_q = p;
             for i in 0..hull.len() {
                 let a = hull[i];
                 let b = hull[(i + 1) % hull.len()];
@@ -159,9 +264,17 @@ pub(crate) fn point_to_hull_xz(p: (f64, f64), hull: &[(f64, f64)]) -> f64 {
                 if cross < -1e-9 {
                     inside = false;
                 }
-                min_d = min_d.min(dist_to_segment_2d(p, a, b));
+                let (qx, qy, d) = nearest_on_segment_2d(p, a, b);
+                if d < min_d {
+                    min_d = d;
+                    best_q = (qx, qy);
+                }
             }
-            if inside { 0.0 } else { min_d }
+            if inside {
+                (p.0, p.1, 0.0)
+            } else {
+                (best_q.0, best_q.1, min_d)
+            }
         }
     }
 }
@@ -302,8 +415,272 @@ fn discover_chains(m: &Model, tracked: &[usize]) -> Vec<(String, Vec<usize>)> {
     out
 }
 
+fn resolve_contact_bone(m: &Model, key: &str, tracked: &[usize]) -> Option<usize> {
+    if let Ok(id) = m.id(key) {
+        return Some(id);
+    }
+    let low = key.to_ascii_lowercase();
+    let want_side = match low.as_str() {
+        "l" | "left" => Some(true),
+        "r" | "right" => Some(false),
+        _ => side(key),
+    };
+    let is_foot_name = |name: &str| {
+        let s = name.to_ascii_lowercase();
+        ["foot", "ankle", "toe", "paw"]
+            .iter()
+            .any(|t| s.contains(t))
+    };
+    let mut best = None;
+    for &id in tracked.iter().chain(m.order.iter()) {
+        if !is_foot_name(&m.names[id]) {
+            continue;
+        }
+        let s = m.names[id].to_ascii_lowercase();
+        if (s == low || s.contains(&low))
+            && (want_side.is_none() || side(&m.names[id]) == want_side)
+        {
+            return Some(id);
+        }
+        if best.is_none() && want_side.is_some() && side(&m.names[id]) == want_side {
+            best = Some(id);
+        }
+    }
+    best
+}
+
+fn parse_contact_entry(val: &J, n: usize) -> R<Option<Vec<bool>>> {
+    let Ok(items) = val.items() else {
+        return Ok(None);
+    };
+    if items.is_empty() {
+        return Ok(Some(vec![false; n]));
+    }
+    if items[0].flag().is_ok() {
+        let flags: Vec<bool> = items.iter().map(J::flag).collect::<R<_>>()?;
+        return Ok((flags.len() == n).then_some(flags));
+    }
+    if items[0].items().is_ok() {
+        let mut flags = vec![false; n];
+        for span in items {
+            let [a, b] = crate::timeline::pair(span)?;
+            if a < n {
+                for f in a..=b.min(n - 1) {
+                    flags[f] = true;
+                }
+            }
+        }
+        return Ok(Some(flags));
+    }
+    Ok(None)
+}
+
+fn parse_explicit_contacts(
+    m: &Model,
+    j: &J,
+    cfg: &J,
+    n: usize,
+    tracked: &[usize],
+) -> R<(Vec<(usize, Vec<bool>)>, &'static str)> {
+    let mut by_bone: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
+    let merge_mask = |by_bone: &mut BTreeMap<usize, Vec<bool>>, bone_id: usize, mask: Vec<bool>| {
+        by_bone
+            .entry(bone_id)
+            .and_modify(|prev| {
+                for (dst, src) in prev.iter_mut().zip(&mask) {
+                    *dst |= *src;
+                }
+            })
+            .or_insert(mask);
+    };
+
+    if j["contacts"] != J::Null {
+        let doc = if let Ok(path) = j["contacts"].s() {
+            crate::read_json(Path::new(path))?
+        } else {
+            j["contacts"].clone()
+        };
+        let mut parsed_any_container = false;
+        for key in ["contact_spans", "contacts"] {
+            if let Ok(map) = doc[key].obj() {
+                parsed_any_container = true;
+                for (name, val) in map {
+                    if let Some(id) = resolve_contact_bone(m, name, tracked)
+                        && let Some(mask) = parse_contact_entry(val, n)?
+                    {
+                        merge_mask(&mut by_bone, id, mask);
+                    }
+                }
+            }
+        }
+        if !parsed_any_container && let Ok(map) = doc.obj() {
+            for (name, val) in map {
+                if let Some(id) = resolve_contact_bone(m, name, tracked)
+                    && let Some(mask) = parse_contact_entry(val, n)?
+                {
+                    merge_mask(&mut by_bone, id, mask);
+                }
+            }
+        }
+    }
+
+    if by_bone.is_empty() {
+        for foot in cfg["feet"].list()? {
+            if let Ok(name) = foot["bone"].s()
+                && let Some(id) = resolve_contact_bone(m, name, tracked)
+                && foot["contacts"] != J::Null
+                && let Some(mask) = parse_contact_entry(&foot["contacts"], n)?
+            {
+                merge_mask(&mut by_bone, id, mask);
+            }
+        }
+    }
+
+    if by_bone.is_empty() {
+        Ok((Vec::new(), "inferred"))
+    } else {
+        Ok((by_bone.into_iter().collect(), "contact_detect"))
+    }
+}
+
+fn detect_popping_spans(
+    m: &Model,
+    worlds: &[World],
+    tracked: &[usize],
+    fps: f64,
+    exempt: &BTreeSet<usize>,
+) -> (f64, Vec<PoppingSpan>) {
+    let n = worlds.len();
+    if n < 3 {
+        return (0.0, Vec::new());
+    }
+    let dt = 1.0 / fps.max(1.0);
+    let mut per_bone: Vec<(usize, Vec<f64>, Vec<f64>, Vec<f64>, Vec<V>)> =
+        Vec::with_capacity(tracked.len());
+    let mut active_alphas = Vec::new();
+    let mut max_local_alpha = 0.0_f64;
+
+    for &b in tracked {
+        let mut lqs = Vec::with_capacity(n);
+        let mut prev_q: Option<Q> = None;
+        for w in worlds {
+            let q = m.parent[b].map_or(Q::default(), |p| w[p].decomp().q.inv()) * w[b].decomp().q;
+            let q = if let Some(pq) = prev_q
+                && q.dot(pq) < 0.0
+            {
+                Q(-q.0, -q.1)
+            } else {
+                q
+            }
+            .unit();
+            prev_q = Some(q);
+            lqs.push(q);
+        }
+        let mut ws = vec![V::default(); n];
+        for f in 1..n {
+            let dq = lqs[f - 1].inv() * lqs[f];
+            let dq = if dq.1 < 0.0 { Q(-dq.0, -dq.1) } else { dq }.unit();
+            let sin_half = dq.0.len();
+            let ang = 2.0 * sin_half.atan2(dq.1);
+            if sin_half > 1e-10 {
+                ws[f] = dq.0 * (ang / (sin_half * dt));
+            }
+        }
+        ws[0] = ws[1];
+
+        let mut alphas = vec![0.0_f64; n];
+        let mut step_jumps = vec![0.0_f64; n];
+        for f in 1..n.saturating_sub(1) {
+            let d0 = (ws[f] - ws[f - 1]).len();
+            let d1 = (ws[f + 1] - ws[f]).len();
+            let step_jump_deg = (d0.max(d1) * dt).to_degrees();
+            let al_deg_s2 = (d0.max(d1) * fps).to_degrees();
+            alphas[f] = al_deg_s2;
+            step_jumps[f] = step_jump_deg;
+            if !exempt.contains(&f) {
+                max_local_alpha = max_local_alpha.max(al_deg_s2);
+                if ws[f].len().to_degrees() > 20.0 {
+                    active_alphas.push(al_deg_s2);
+                }
+            }
+        }
+        let om_deg: Vec<f64> = ws.iter().map(|v| v.len().to_degrees()).collect();
+        per_bone.push((b, alphas, step_jumps, om_deg, ws));
+    }
+
+    let median_alpha = if active_alphas.is_empty() {
+        0.0
+    } else {
+        active_alphas.sort_by(f64::total_cmp);
+        active_alphas[active_alphas.len() / 2]
+    };
+    let pop_thresh = 4500.0_f64.max(3.5 * median_alpha).min(24000.0);
+
+    let mut spans = Vec::new();
+    for (b, alphas, step_jumps, om_deg, ws) in per_bone {
+        let flagged: Vec<usize> = (1..n.saturating_sub(1))
+            .filter(|&f| !exempt.contains(&f) && alphas[f] > pop_thresh && step_jumps[f] >= 10.0)
+            .collect();
+        if flagged.is_empty() {
+            continue;
+        }
+        let mut groups: Vec<(usize, usize)> = Vec::new();
+        for f in flagged {
+            if let Some(last) = groups.last_mut()
+                && f <= last.1 + 2
+            {
+                last.1 = f;
+            } else {
+                groups.push((f, f));
+            }
+        }
+        for (lo, hi) in groups {
+            let mut peak_frame_val = lo;
+            let mut peak_al = 0.0_f64;
+            let mut peak_step = 0.0_f64;
+            for f in lo..=hi {
+                if alphas[f] > peak_al {
+                    peak_al = alphas[f];
+                    peak_frame_val = f;
+                }
+                peak_step = peak_step.max(step_jumps[f]);
+            }
+            let peak_f = peak_frame_val;
+            let prev_w = ws[peak_f];
+            let next_w = ws[(peak_f + 1).min(n - 1)];
+            let reverses = prev_w.len() > 1e-4
+                && next_w.len() > 1e-4
+                && prev_w.unit().dot(next_w.unit()) < -0.25;
+            let max_om = om_deg.iter().copied().fold(0.0_f64, f64::max);
+            let cause_hint = if !reverses && (hi - lo + 1) <= 3 && max_om >= 120.0 {
+                "abrupt_transition_timing"
+            } else {
+                "isolated_pop"
+            };
+            spans.push(PoppingSpan {
+                bone: m.names[b].clone(),
+                from_frame: lo,
+                to_frame: hi,
+                peak_frame: peak_f,
+                peak_time_s: peak_f as f64 / fps,
+                peak_angular_accel_deg_s2: peak_al,
+                peak_delta_deg: peak_step,
+                cause_hint,
+            });
+        }
+    }
+    spans.sort_by(|a, b| {
+        b.peak_angular_accel_deg_s2
+            .total_cmp(&a.peak_angular_accel_deg_s2)
+            .then(a.peak_frame.cmp(&b.peak_frame))
+    });
+    spans.truncate(6);
+    (max_local_alpha, spans)
+}
+
 pub fn analyze_kinetics(
     m: &Model,
+    j: &J,
     cfg: &J,
     worlds: &[World],
     fps: f64,
@@ -466,6 +843,8 @@ pub fn analyze_kinetics(
             .then(a.frame.cmp(&b.frame))
     });
     jerk_spikes.truncate(8);
+    let (max_local_angular_accel_deg_s2, popping_spans) =
+        detect_popping_spans(m, worlds, &tracked, fps, exempt);
 
     // CoM trajectory, support polygon, floating/tipping & dash lean
     let total_m = mass_model.total_mass_kg.max(1e-6);
@@ -515,23 +894,8 @@ pub fn analyze_kinetics(
     let height = (y_hi - y_lo).max(0.5);
     let floor_y = cfg["floor_y"].opt_f(y_lo)?;
 
-    // Collect explicit contact masks from cfg["feet"] or auto-detect foot bones
-    let mut foot_masks: Vec<(usize, Vec<bool>)> = Vec::new();
-    for foot in cfg["feet"].list()? {
-        if let Ok(name) = foot["bone"].s()
-            && let Ok(id) = m.id(name)
-            && foot["contacts"] != J::Null
-        {
-            let flags: Vec<bool> = foot["contacts"]
-                .items()?
-                .iter()
-                .map(J::flag)
-                .collect::<R<_>>()?;
-            if flags.len() == n {
-                foot_masks.push((id, flags));
-            }
-        }
-    }
+    // Collect explicit contact masks from j["contacts"] or cfg["feet"], else auto-detect foot bones
+    let (foot_masks, contact_source) = parse_explicit_contacts(m, j, cfg, n, &tracked)?;
     let foot_candidates: Vec<usize> = if foot_masks.is_empty() {
         tracked
             .iter()
@@ -564,8 +928,27 @@ pub fn analyze_kinetics(
         })
         .or_else(|| tracked.last().copied());
 
+    let all_feet: Vec<usize> = foot_masks
+        .iter()
+        .map(|(id, _)| *id)
+        .chain(foot_candidates.iter().copied())
+        .collect();
+    let (balance_node, balance_bone_name, mass_shift_gain) =
+        pick_balance_target(m, mass_model, &tracked, &all_feet);
+
+    struct RawDriftPoint {
+        frame: usize,
+        margin_m: f64,
+        drift_xz: [f64; 2],
+        balance_trans: [f64; 3],
+        support_bones: Vec<String>,
+        is_static: bool,
+    }
+
     let mut floating_frames = Vec::new();
+    let mut min_floating_clearance_m = f64::INFINITY;
     let mut tipping_frames = Vec::new();
+    let mut drift_points: Vec<RawDriftPoint> = Vec::new();
     let mut dash_lean_active_frames = 0usize;
     let mut sum_expected_lean = 0.0;
     let mut sum_actual_lean = 0.0;
@@ -573,6 +956,7 @@ pub fn analyze_kinetics(
 
     for (f, w) in worlds.iter().enumerate() {
         let mut contacts = Vec::new();
+        let mut contact_names: BTreeSet<String> = BTreeSet::new();
         let mut lowest_y = f64::INFINITY;
         for &b in &tracked {
             lowest_y = lowest_y.min(w[b].1.1);
@@ -581,6 +965,7 @@ pub fn analyze_kinetics(
             for (id, mask) in &foot_masks {
                 if mask[f] {
                     contacts.push((w[*id].1.0, w[*id].1.2));
+                    contact_names.insert(m.names[*id].clone());
                 }
             }
         } else {
@@ -589,33 +974,62 @@ pub fn analyze_kinetics(
                 let sp = vel.get(&id).map_or(0.0, |v| v[f].len());
                 if (p.1 - floor_y) <= 0.08 * height && sp <= 0.55 {
                     contacts.push((p.0, p.2));
+                    contact_names.insert(m.names[id].clone());
                 }
             }
         }
 
         let a_horiz = V(com_acc[f].0, 0.0, com_acc[f].2);
         let a_horiz_mag = a_horiz.len();
-        let is_slow = com_vel[f].len() < 0.35 && a_horiz_mag < 1.5;
+        let com_speed = com_vel[f].len();
+        let is_slow = com_speed < 0.35 && a_horiz_mag < 1.5;
+        let is_grounded_eval = com_speed < 0.85 && a_horiz_mag < 2.2;
 
-        if !exempt.contains(&f)
-            && is_slow
-            && (!foot_masks.is_empty() || !foot_candidates.is_empty())
-        {
+        if !exempt.contains(&f) && (!foot_masks.is_empty() || !foot_candidates.is_empty()) {
             if contacts.is_empty() {
-                if (lowest_y - floor_y) > 0.08 * height && floating_frames.len() < 8 {
-                    floating_frames.push(f);
+                let clearance = lowest_y - floor_y;
+                if is_slow && clearance > 0.08 * height {
+                    if floating_frames.len() < 8 {
+                        floating_frames.push(f);
+                    }
+                    min_floating_clearance_m = min_floating_clearance_m.min(clearance);
                 }
-            } else {
+            } else if is_grounded_eval {
                 let hull = convex_hull_xz(contacts.clone());
-                let raw_dist = point_to_hull_xz((coms[f].0, coms[f].2), &hull);
+                let (cx, cz, raw_dist) = nearest_point_on_hull_xz((coms[f].0, coms[f].2), &hull);
                 let pad = if hull.len() == 1 {
                     0.08 * height
                 } else {
                     0.04 * height
                 };
                 let margin = (raw_dist - pad).max(0.0);
-                if margin > 0.12 * height {
+                if is_slow && margin > 0.12 * height {
                     tipping_frames.push((f, margin));
+                }
+                if margin > 0.10 * height {
+                    let hx_avg = hull.iter().map(|c| c.0).sum::<f64>() / hull.len() as f64;
+                    let hz_avg = hull.iter().map(|c| c.1).sum::<f64>() / hull.len() as f64;
+                    let inward = V(hx_avg - coms[f].0, 0.0, hz_avg - coms[f].2);
+                    let nudge = if inward.len() > 1e-6 {
+                        inward.unit() * 0.02
+                    } else {
+                        V::default()
+                    };
+                    let shift_w =
+                        (V(cx - coms[f].0, 0.0, cz - coms[f].2) + nudge) * mass_shift_gain;
+                    let shift_local = m
+                        .parent
+                        .get(balance_node)
+                        .and_then(|p| *p)
+                        .map_or(shift_w, |par| w[par].inv_dir(shift_w));
+                    drift_points.push(RawDriftPoint {
+                        frame: f,
+                        margin_m: margin,
+                        drift_xz: [coms[f].0 - cx, coms[f].2 - cz],
+                        balance_trans: shift_local.a(),
+                        support_bones: contact_names.into_iter().collect(),
+                        is_static: is_slow,
+                    });
                 }
             }
         }
@@ -644,6 +1058,59 @@ pub fn analyze_kinetics(
     }
     tipping_frames.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     tipping_frames.truncate(8);
+
+    let mut drift_groups: Vec<Vec<RawDriftPoint>> = Vec::new();
+    for pt in drift_points {
+        if let Some(last) = drift_groups.last_mut()
+            && pt.frame <= last.last().unwrap().frame + 2
+        {
+            last.push(pt);
+        } else {
+            drift_groups.push(vec![pt]);
+        }
+    }
+    let mut drift_spans: Vec<ComDriftSpan> = drift_groups
+        .into_iter()
+        .map(|grp| {
+            let from_frame = grp.first().unwrap().frame;
+            let to_frame = grp.last().unwrap().frame;
+            let mean_margin_m = grp.iter().map(|p| p.margin_m).sum::<f64>() / grp.len() as f64;
+            let peak = grp
+                .iter()
+                .max_by(|a, b| {
+                    a.margin_m
+                        .total_cmp(&b.margin_m)
+                        .then(b.frame.cmp(&a.frame))
+                })
+                .unwrap();
+            ComDriftSpan {
+                from_frame,
+                to_frame,
+                peak_frame: peak.frame,
+                max_margin_m: peak.margin_m,
+                mean_margin_m,
+                peak_drift_world_xz: peak.drift_xz,
+                balance_bone: balance_bone_name.clone(),
+                recommended_trans: peak.balance_trans,
+                support_bones: peak.support_bones.clone(),
+                contact_source,
+                phase_hint: if peak.is_static {
+                    "static_stance"
+                } else {
+                    "grounded_transition"
+                },
+            }
+        })
+        .collect();
+    drift_spans.sort_by(|a, b| {
+        b.max_margin_m
+            .total_cmp(&a.max_margin_m)
+            .then(a.peak_frame.cmp(&b.peak_frame))
+    });
+    drift_spans.truncate(6);
+    if !min_floating_clearance_m.is_finite() {
+        min_floating_clearance_m = 0.0;
+    }
 
     // Kinetic chain delay analysis
     let mut kinetic_chains = Vec::new();
@@ -798,11 +1265,16 @@ pub fn analyze_kinetics(
         max_linear_speed_m_s: max_lin_speed,
         max_linear_accel_m_s2: max_lin_accel,
         max_angular_speed_deg_s: max_ang_speed,
+        max_local_angular_accel_deg_s2,
         max_linear_jerk_m_s3: max_lin_jerk,
         max_non_exempt_jerk_m_s3: max_non_exempt_jerk,
         jerk_spikes,
+        popping_spans,
         floating_frames,
+        min_floating_clearance_m,
         tipping_frames,
+        contact_source,
+        drift_spans,
         dash_lean_active_frames,
         dash_expected_lean_deg: if dash_lean_active_frames > 0 {
             sum_expected_lean / dash_lean_active_frames as f64
@@ -844,12 +1316,17 @@ impl KineticsReport {
                 "max_angular_speed_deg_s",
                 J::Num(self.max_angular_speed_deg_s),
             ),
+            (
+                "max_local_angular_accel_deg_s2",
+                J::Num(self.max_local_angular_accel_deg_s2),
+            ),
             ("max_linear_jerk_m_s3", J::Num(self.max_linear_jerk_m_s3)),
             (
                 "max_non_exempt_jerk_m_s3",
                 J::Num(self.max_non_exempt_jerk_m_s3),
             ),
             ("jerk_spike_count", num(self.jerk_spikes.len())),
+            ("popping_span_count", num(self.popping_spans.len())),
         ]);
         if !self.jerk_spikes.is_empty() {
             kin["jerk_spikes"] = arr(self.jerk_spikes.iter().map(|s| {
@@ -862,10 +1339,29 @@ impl KineticsReport {
                 ])
             }));
         }
+        if !self.popping_spans.is_empty() {
+            kin["popping_spans"] = arr(self.popping_spans.iter().map(|s| {
+                obj([
+                    ("bone", st(&s.bone)),
+                    ("from_frame", num(s.from_frame)),
+                    ("to_frame", num(s.to_frame)),
+                    ("peak_frame", num(s.peak_frame)),
+                    ("peak_time_s", J::Num(s.peak_time_s)),
+                    (
+                        "peak_angular_accel_deg_s2",
+                        J::Num(s.peak_angular_accel_deg_s2),
+                    ),
+                    ("peak_delta_deg", J::Num(s.peak_delta_deg)),
+                    ("cause_hint", st(s.cause_hint)),
+                ])
+            }));
+        }
 
         let mut com = obj([
             ("floating_count", num(self.floating_frames.len())),
             ("tipping_count", num(self.tipping_frames.len())),
+            ("contact_source", st(self.contact_source)),
+            ("drift_span_count", num(self.drift_spans.len())),
         ]);
         if !self.floating_frames.is_empty() {
             com["floating_frames"] = arr(self.floating_frames.iter().copied().map(num));
@@ -875,6 +1371,23 @@ impl KineticsReport {
                 .tipping_frames
                 .iter()
                 .map(|&(f, d)| obj([("frame", num(f)), ("support_margin_m", J::Num(d))])));
+        }
+        if !self.drift_spans.is_empty() {
+            com["drift_spans"] = arr(self.drift_spans.iter().map(|d| {
+                obj([
+                    ("from_frame", num(d.from_frame)),
+                    ("to_frame", num(d.to_frame)),
+                    ("peak_frame", num(d.peak_frame)),
+                    ("max_margin_m", J::Num(d.max_margin_m)),
+                    ("mean_margin_m", J::Num(d.mean_margin_m)),
+                    ("peak_drift_world_xz", nums(d.peak_drift_world_xz)),
+                    ("balance_bone", st(&d.balance_bone)),
+                    ("recommended_trans", nums(d.recommended_trans)),
+                    ("support_bones", arr(d.support_bones.iter().map(|s| st(s)))),
+                    ("contact_source", st(d.contact_source)),
+                    ("phase_hint", st(d.phase_hint)),
+                ])
+            }));
         }
         if self.dash_lean_active_frames > 0 {
             com["dash_lean"] = obj([
@@ -1028,6 +1541,7 @@ mod tests {
                 node: 5,
                 verts,
                 normals: vec![],
+                colors: vec![],
                 triangles: tris,
                 weights: vec![],
                 binds: vec![],
@@ -1066,12 +1580,13 @@ mod tests {
             .collect();
         let rest = m.world(&m.rest);
         let mm = crate::dynamics::mass::estimate(&m, &rest, MassPreset::Unarmed, &BTreeMap::new());
-        let rep = analyze_kinetics(&m, &J::Null, &worlds, fps, &mm, &BTreeSet::new()).unwrap();
+        let rep =
+            analyze_kinetics(&m, &J::Null, &J::Null, &worlds, fps, &mm, &BTreeSet::new()).unwrap();
         assert!(!rep.jerk_spikes.is_empty());
 
         let job = parse(br#"{"impact_frames":[15],"impact_margin_frames":2}"#).unwrap();
         let exempt = build_exempt_frames(&job, &J::Null, 30, fps).unwrap();
-        let ex_rep = analyze_kinetics(&m, &J::Null, &worlds, fps, &mm, &exempt).unwrap();
+        let ex_rep = analyze_kinetics(&m, &J::Null, &J::Null, &worlds, fps, &mm, &exempt).unwrap();
         assert!(ex_rep.jerk_spikes.is_empty());
     }
 
@@ -1096,7 +1611,8 @@ mod tests {
         let rest = m.world(&m.rest);
         let mm =
             crate::dynamics::mass::estimate(&m, &rest, MassPreset::HeavyWeapon, &BTreeMap::new());
-        let rep = analyze_kinetics(&m, &J::Null, &worlds, fps, &mm, &BTreeSet::new()).unwrap();
+        let rep =
+            analyze_kinetics(&m, &J::Null, &J::Null, &worlds, fps, &mm, &BTreeSet::new()).unwrap();
         assert_eq!(rep.style_hint, "heavy_follow_through_deficit");
     }
 
@@ -1121,9 +1637,26 @@ mod tests {
             .collect();
         let rest = m.world(&m.rest);
         let mm = crate::dynamics::mass::estimate(&m, &rest, MassPreset::Unarmed, &BTreeMap::new());
-        let stiff =
-            analyze_kinetics(&m, &J::Null, &stiff_worlds, fps, &mm, &BTreeSet::new()).unwrap();
-        let seq = analyze_kinetics(&m, &J::Null, &seq_worlds, fps, &mm, &BTreeSet::new()).unwrap();
+        let stiff = analyze_kinetics(
+            &m,
+            &J::Null,
+            &J::Null,
+            &stiff_worlds,
+            fps,
+            &mm,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let seq = analyze_kinetics(
+            &m,
+            &J::Null,
+            &J::Null,
+            &seq_worlds,
+            fps,
+            &mm,
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(stiff.kinetic_chains[0].pattern, "simultaneous_stiff");
         assert_eq!(seq.kinetic_chains[0].pattern, "sequential");
         assert!(

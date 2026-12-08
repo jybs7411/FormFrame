@@ -142,6 +142,7 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
         "views2d",
         "config",
         "thresholds",
+        "contacts",
         "timing",
         "root_dir",
         "audio",
@@ -179,14 +180,47 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
     {
         ta.insert("model".into(), absolute(&s)?);
     }
-    for key in ["vfx_trails", "vfx_particles"] {
+    for key in ["vfx_trails", "vfx_particles", "material_overrides"] {
         if let Some(J::Arr(configs)) = fields.get_mut(key) {
             for c in configs {
-                if let Ok(path) = c["texture"].s() {
-                    c["texture"] = absolute(path)?;
+                for pk in ["texture", "model", "erosion_map", "back_texture"] {
+                    if let Ok(path) = c[pk].s() {
+                        c[pk] = absolute(path)?;
+                    }
+                }
+                if let J::Obj(o) = c
+                    && let Some(J::Obj(cs)) = o.get_mut("custom_shader")
+                {
+                    if let Some(p) = cs.get("glsl").and_then(|v| v.s().ok()).map(str::to_owned) {
+                        cs.insert("glsl".into(), absolute(&p)?);
+                    }
+                    if let Some(tex_val) = cs.get_mut("textures") {
+                        match tex_val {
+                            J::Arr(arr) => {
+                                for item in arr {
+                                    if let Ok(p) = item.s().map(str::to_owned) {
+                                        *item = absolute(&p)?;
+                                    }
+                                }
+                            }
+                            J::Obj(map) => {
+                                for (_, item) in map.iter_mut() {
+                                    if let Ok(p) = item.s().map(str::to_owned) {
+                                        *item = absolute(&p)?;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
         }
+    }
+    if let Some(ms) = fields.get_mut("mesh_sequence")
+        && let Ok(pat) = ms["pattern"].s()
+    {
+        ms["pattern"] = absolute(pat)?;
     }
     for key in ["attach", "actors", "clips", "audio_tracks", "cuts"] {
         if let Some(J::Arr(cs)) = fields.get_mut(key) {
@@ -200,6 +234,12 @@ pub fn resolve(j: &mut J, dir: &Path) -> R<()> {
                     if let Ok(s) = c[k].s() {
                         c[k] = absolute(s)?
                     }
+                }
+                if let J::Obj(o) = c
+                    && let Some(ms) = o.get_mut("mesh_sequence")
+                    && let Ok(pat) = ms["pattern"].s()
+                {
+                    ms["pattern"] = absolute(pat)?;
                 }
             }
         }

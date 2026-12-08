@@ -25,13 +25,102 @@ use std::{
     },
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeqMode {
+    Hide,
+    Clamp,
+    Loop,
+}
+struct MeshSequenceData {
+    frames: Vec<(Arc<Model>, Option<Materials>)>,
+    fps: f64,
+    offset_frame: i64,
+    mode: SeqMode,
+}
+impl MeshSequenceData {
+    fn resolve_index(&self, eval_frame: f64, shot_fps: f64) -> Option<usize> {
+        let len = self.frames.len();
+        if len == 0 {
+            return None;
+        }
+        let seq_f = ((eval_frame - self.offset_frame as f64) * (self.fps / shot_fps.max(1e-6)))
+            .round() as isize;
+        match self.mode {
+            SeqMode::Hide => (seq_f >= 0 && (seq_f as usize) < len).then_some(seq_f as usize),
+            SeqMode::Clamp => Some(seq_f.clamp(0, (len - 1) as isize) as usize),
+            SeqMode::Loop => Some(seq_f.rem_euclid(len as isize) as usize),
+        }
+    }
+}
+pub(crate) fn expand_mesh_sequence(seq: &J) -> R<Vec<PathBuf>> {
+    let pat = seq["pattern"].s()?;
+    let start = seq["start"].u()?;
+    let end = seq["end"].u()?;
+    if end < start {
+        return fail("mesh_sequence end must be >= start");
+    }
+    if end - start > 2048 {
+        return fail("mesh_sequence cannot exceed 2049 frames");
+    }
+    let fmt_token = if let Some(pos) = pat.find("{:") {
+        let rest = &pat[pos + 2..];
+        let end_rel = rest
+            .find("d}")
+            .ok_or("mesh_sequence format specifier must end with d}")?;
+        let spec = &rest[..end_rel];
+        let zero_pad = spec.starts_with('0');
+        let digits = if zero_pad { &spec[1..] } else { spec };
+        let width: usize = digits
+            .parse()
+            .map_err(|_| "invalid width in mesh_sequence pattern")?;
+        if !(1..=12).contains(&width) {
+            return fail("mesh_sequence format width must be 1..=12");
+        }
+        Some((pos, pos + 2 + end_rel + 2, zero_pad, width))
+    } else {
+        None
+    };
+    let has_frame_kw = pat.contains("{frame}");
+    if fmt_token.is_none() && !has_frame_kw && end > start {
+        return fail("mesh_sequence pattern requires {frame} or {:0Nd} placeholder");
+    }
+    let mut out = Vec::with_capacity(end - start + 1);
+    for f in start..=end {
+        let rendered = if let Some((a, b, zp, w)) = fmt_token {
+            let mid = if zp {
+                format!("{f:0w$}")
+            } else {
+                format!("{f:w$}")
+            };
+            format!("{}{}{}", &pat[..a], mid, &pat[b..])
+        } else if has_frame_kw {
+            pat.replace("{frame}", &f.to_string())
+        } else {
+            pat.to_owned()
+        };
+        out.push(PathBuf::from(rendered));
+    }
+    Ok(out)
+}
 struct Actor {
     model: Arc<Model>,
     timeline: crate::shot_beats::Timeline,
     physics: crate::physics::Physics,
     snapshots: Vec<crate::physics::State>,
     paint: Option<Materials>,
+    mat_keys: crate::material::MaterialKeys,
+    sequence: Option<MeshSequenceData>,
     skeleton: Vec<(usize, Option<usize>)>,
+}
+fn interp_vcol(mesh: &crate::model::Mesh, tri: [usize; 3], bar: V) -> [f32; 4] {
+    if mesh.colors.len() != mesh.verts.len() {
+        return [1.0; 4];
+    }
+    let c0 = mesh.colors[tri[0]];
+    let c1 = mesh.colors[tri[1]];
+    let c2 = mesh.colors[tri[2]];
+    let (w0, w1, w2) = (bar.0 as f32, bar.1 as f32, bar.2 as f32);
+    std::array::from_fn(|k| c0[k] * w0 + c1[k] * w1 + c2[k] * w2)
 }
 #[derive(Clone, Copy)]
 struct Vertex {
@@ -222,6 +311,176 @@ impl Frame {
             }
         }
     }
+    fn draw_fluid_sheet(
+        &mut self,
+        layer: &crate::fluid2d::FluidLayer,
+        snap: &crate::fluid2d::FluidFrameSnapshot,
+        view: View,
+    ) {
+        let Some((_, rgb)) = self.images.iter_mut().find(|(name, _)| name == "rgb") else {
+            return;
+        };
+        let cfg = &layer.config;
+        let (verts, indices) =
+            crate::fluid2d::build_sheet_mesh(snap, cfg.rows, cfg.settle_y as f32);
+        if verts.is_empty() || indices.is_empty() {
+            return;
+        }
+        let ink = cfg.color;
+        let ink_enc = [
+            crate::material::encode(ink[0]) * 255.0,
+            crate::material::encode(ink[1]) * 255.0,
+            crate::material::encode(ink[2]) * 255.0,
+        ];
+        let edge = |p: V, q: V| p.0 * q.1 - p.1 * q.0;
+        let w_f = view.w as f64;
+        let h_f = view.h as f64;
+
+        for tri_idx in indices.chunks_exact(3) {
+            let vtx = [
+                verts[tri_idx[0] as usize],
+                verts[tri_idx[1] as usize],
+                verts[tri_idx[2] as usize],
+            ];
+            let corners =
+                vtx.map(|v| view.space(V(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]))));
+            let uvs = vtx.map(|v| V(f64::from(v[3]), f64::from(v[4]), 0.0));
+            let wpos = vtx.map(|v| V(f64::from(v[0]), f64::from(v[1]), f64::from(v[2])));
+            let mut clipped = [(V::default(), V::default(), V::default()); 6];
+            let mut n = 0;
+            for i in 0..3 {
+                let k = (i + 2) % 3;
+                if (corners[i].2 < NEAR) != (corners[k].2 < NEAR) {
+                    let f = (NEAR - corners[k].2) / (corners[i].2 - corners[k].2);
+                    clipped[n] = (
+                        corners[k].lerp(corners[i], f),
+                        uvs[k].lerp(uvs[i], f),
+                        wpos[k].lerp(wpos[i], f),
+                    );
+                    n += 1;
+                }
+                if corners[i].2 >= NEAR {
+                    clipped[n] = (corners[i], uvs[i], wpos[i]);
+                    n += 1;
+                }
+            }
+            for j in 1..n.saturating_sub(1) {
+                let tri = [clipped[0], clipped[j], clipped[j + 1]];
+                let [a, b, c] = tri.map(|(p, _, _)| view.project(p));
+                let area = edge(b - a, c - a);
+                if area.abs() < 1e-10 {
+                    continue;
+                }
+                let edges = [(b, c), (c, a), (a, b)]
+                    .map(|(l, r)| crate::material::includes_edge(r.0 - l.0, r.1 - l.1, area));
+                let y0 = a.1.min(b.1).min(c.1).floor().max(0.0) as usize;
+                let y1 = a.1.max(b.1).max(c.1).ceil().min(h_f) as usize;
+                let x0 = a.0.min(b.0).min(c.0).floor().max(0.0) as usize;
+                let x1 = a.0.max(b.0).max(c.0).ceil().min(w_f) as usize;
+                let depth = [a.2, b.2, c.2];
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let px = x as f64 + 0.5;
+                        let py = y as f64 + 0.5;
+                        let p = V(px, py, 0.0);
+                        let weights = [
+                            edge(b - p, c - p) / area,
+                            edge(c - p, a - p) / area,
+                            edge(a - p, b - p) / area,
+                        ];
+                        if weights
+                            .iter()
+                            .zip(edges)
+                            .any(|(&wt, inclusive)| wt < 0.0 || wt == 0.0 && !inclusive)
+                        {
+                            continue;
+                        }
+                        let d =
+                            depth[0] * weights[0] + depth[1] * weights[1] + depth[2] * weights[2];
+                        let iz = if view.ortho { 1.0 / d } else { d };
+                        let idx = y * view.w + x;
+                        let opaque = f64::from(self.z[idx].abs());
+                        if iz <= opaque {
+                            continue;
+                        }
+                        let (uv, wp) = if view.ortho {
+                            (
+                                tri[0].1 * weights[0]
+                                    + tri[1].1 * weights[1]
+                                    + tri[2].1 * weights[2],
+                                tri[0].2 * weights[0]
+                                    + tri[1].2 * weights[1]
+                                    + tri[2].2 * weights[2],
+                            )
+                        } else {
+                            let ws = [
+                                weights[0] * depth[0] / d,
+                                weights[1] * depth[1] / d,
+                                weights[2] * depth[2] / d,
+                            ];
+                            (
+                                tri[0].1 * ws[0] + tri[1].1 * ws[1] + tri[2].1 * ws[2],
+                                tri[0].2 * ws[0] + tri[1].2 * ws[1] + tri[2].2 * ws[2],
+                            )
+                        };
+                        let [gas_r, _] = crate::fluid2d::sample_gas_bilinear(
+                            &snap.gas,
+                            snap.gas_n,
+                            [uv.0, uv.1],
+                        );
+                        if gas_r <= 0.0 {
+                            continue;
+                        }
+                        let scene_y = if opaque > 0.0 {
+                            let sd = 1.0 / opaque;
+                            let sx = (px - w_f * 0.5) / view.focal;
+                            let sy = (h_f * 0.5 - py) / view.focal;
+                            let axis = view.right * sx + view.up * sy;
+                            let swp = if view.ortho {
+                                view.eye + axis - view.back * sd
+                            } else {
+                                view.eye + (axis - view.back) * sd
+                            };
+                            Some(swp.1)
+                        } else {
+                            None
+                        };
+                        let alpha = crate::fluid2d::eval_wash_alpha(
+                            gas_r,
+                            wp.0,
+                            wp.2,
+                            cfg.wash_steps,
+                            cfg.opacity,
+                            cfg.standing_clear,
+                            scene_y,
+                            f64::from(snap.floor_y),
+                        );
+                        if alpha <= 1e-6 {
+                            continue;
+                        }
+                        if !self.vfx_cover.is_empty() && self.hero_mask[idx] == 1 {
+                            self.vfx_cover[idx] = self.vfx_cover[idx]
+                                .saturating_add((alpha * 255.0).round().clamp(0.0, 255.0) as u8);
+                        }
+                        let dst = 1.0 - alpha;
+                        if let Some(pixel) = self.hdr.get_mut(idx) {
+                            for (k, ch) in pixel.iter_mut().enumerate() {
+                                *ch = (f64::from(*ch) * dst + ink[k] * alpha) as f32;
+                            }
+                        } else {
+                            for (k, enc) in ink_enc.iter().enumerate() {
+                                let channel = &mut rgb.rgb[3 * idx + k];
+                                *channel = (f64::from(*channel) * dst + enc * alpha)
+                                    .round()
+                                    .clamp(0.0, 255.0)
+                                    as u8;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     fn prepare_environment(&mut self, view: View, style: Style, film: &Film) {
         if !self.hdr.is_empty() {
             let rig = view
@@ -236,6 +495,7 @@ impl Frame {
         mesh: &crate::model::Mesh,
         triangles: &[[usize; 3]],
         paint: Option<&Materials>,
+        mat_mod: &crate::material::FrameMatMod,
         verts: &[V],
         ns: &[V],
         view: View,
@@ -253,6 +513,7 @@ impl Frame {
             mesh,
             triangles,
             paint,
+            mat_mod,
             verts,
             ns,
             view,
@@ -274,6 +535,7 @@ impl Frame {
         mesh: &crate::model::Mesh,
         triangles: &[[usize; 3]],
         paint: Option<&Materials>,
+        mat_mod: &crate::material::FrameMatMod,
         verts: &[V],
         ns: &[V],
         view: View,
@@ -290,7 +552,8 @@ impl Frame {
         let emitter =
             film.occludes() && !self.hdr.is_empty() && paint.is_some_and(|m| m.emits(mid));
         let replay = !self.emission.is_empty();
-        let blend = paint.is_some_and(|m| m.is_blend(mid));
+        let blend = paint.is_some_and(|m| m.is_blend(mid)) || mat_mod.opacity < 1.0;
+        let depth_bias_m = paint.map_or(0.0, |m| m.depth_bias_m(mid));
         let key = view.key();
         let id = (1 + node_offset + mesh.node).wrapping_mul(0x9e3779);
         let mask = [0, 8, 16].map(|s| (id >> s) as u8);
@@ -358,6 +621,7 @@ impl Frame {
                     a.1.min(b.1).min(c.1).floor().max(0.) as usize,
                     a.1.max(b.1).max(c.1).ceil().min(view.h as f64) as usize,
                 );
+                let front = area * winding < 0.0;
                 for y in ymin..ymax {
                     for x in xmin..xmax {
                         let d = V(x as f64 + 0.5 - a.0, y as f64 + 0.5 - a.1, 0.);
@@ -374,8 +638,13 @@ impl Frame {
                         {
                             continue;
                         }
-                        let depth = u * a.2 + v * b.2 + q * c.2;
-                        let iz = if view.ortho { 1. / depth } else { depth };
+                        let depth_v = u * a.2 + v * b.2 + q * c.2;
+                        let iz = if depth_bias_m == 0.0 {
+                            if view.ortho { 1. / depth_v } else { depth_v }
+                        } else {
+                            let cam_z = if view.ortho { depth_v } else { 1. / depth_v };
+                            1.0 / (cam_z - depth_bias_m).max(NEAR)
+                        };
                         let i = y * view.w + x;
                         // Negative depth marks the visible samples that contribute emission.
                         let depth = iz as f32;
@@ -393,11 +662,12 @@ impl Frame {
                             (clip[0].bary * (u * a.2)
                                 + clip[1].bary * (v * b.2)
                                 + clip[2].bary * (q * c.2))
-                                * (1. / iz)
+                                * (1. / depth_v)
                         };
+                        let vcol = interp_vcol(mesh, tri, bar);
                         if replay {
                             let m = paint.unwrap();
-                            if m.opaque(mid, tri, bar.1, bar.2) {
+                            if m.opaque_eval(mid, tri, bar.1, bar.2, mat_mod, vcol, front) {
                                 let j = (y / film.ss) * (view.w / film.ss) + x / film.ss;
                                 for (dst, c) in self.emission[j]
                                     .iter_mut()
@@ -410,7 +680,9 @@ impl Frame {
                             continue;
                         }
                         let alpha = if blend {
-                            paint.unwrap().surface_alpha(mid, tri, bar.1, bar.2)
+                            paint.map_or(mat_mod.opacity.clamp(0.0, 1.0), |m| {
+                                m.surface_alpha_eval(mid, tri, bar.1, bar.2, mat_mod, vcol, front)
+                            })
                         } else {
                             1.
                         };
@@ -426,13 +698,28 @@ impl Frame {
                         let mut ssr_sample = [255_u8, 0_u8];
                         let mut albedo_sample = [0_u8; 3];
                         let rgb = if film.pbr {
+                            let mut eb = 0.0;
                             let mut surface = if let Some(m) = paint {
-                                let Some(s) = m.surface(mid, tri, bar.1, bar.2) else {
+                                let Some((s, _, edge_b)) =
+                                    m.surface_eval(mid, tri, bar.1, bar.2, mat_mod, vcol, front)
+                                else {
                                     continue;
                                 };
+                                eb = edge_b;
                                 s
                             } else {
-                                Surface::clay()
+                                let mut s = Surface::clay();
+                                s.unlit = mat_mod.unlit.unwrap_or(false);
+                                if let Some(mc) = mat_mod.color {
+                                    s.base = mc;
+                                }
+                                if let Some(me) = mat_mod.emissive {
+                                    s.emission = me;
+                                }
+                                for k in 0..3 {
+                                    s.base[k] *= f64::from(vcol[k]);
+                                }
+                                s
                             };
                             let p = verts[tri[0]] * bar.0
                                 + verts[tri[1]] * bar.1
@@ -460,6 +747,9 @@ impl Frame {
                             }
                             if paint.is_some_and(|m| m.procedural(mid, p, &mut surface, &mut wn)) {
                                 normal = view.normal(wn);
+                            }
+                            if let Some(m) = paint {
+                                m.finalize_surface(mid, mat_mod, vcol, eb, &mut surface);
                             }
                             if let Some(env) = &self.environment {
                                 let shaded = surface.shade(
@@ -511,17 +801,32 @@ impl Frame {
                                     style.shading == "toon" || style.lighting == "toon",
                                 )
                                 .a();
+                            let unlit = mat_mod
+                                .unlit
+                                .unwrap_or_else(|| paint.is_some_and(|m| m.is_unlit(mid)));
                             let color = if let Some(m) = paint {
-                                let Some(c) = m.pixel(mid, tri, bar.1, bar.2, 1.) else {
+                                let Some((c, _)) = m.pixel_rgba_eval(
+                                    mid, tri, bar.1, bar.2, 1., mat_mod, vcol, front,
+                                ) else {
                                     continue;
                                 };
                                 c
                             } else {
-                                [223, 211, 185]
+                                std::array::from_fn(|k| {
+                                    let base =
+                                        mat_mod.color.map_or([223.0, 211.0, 185.0][k], |mc| {
+                                            crate::material::encode(mc[k]) * 255.0
+                                        });
+                                    (base * f64::from(vcol[k])).round().clamp(0.0, 255.0) as u8
+                                })
                             };
-                            std::array::from_fn(|i| {
-                                (color[i] as f64 * shade[i] * lights.exposure).round() as u8
-                            })
+                            if unlit {
+                                color
+                            } else {
+                                std::array::from_fn(|i| {
+                                    (color[i] as f64 * shade[i] * lights.exposure).round() as u8
+                                })
+                            }
                         } else {
                             let mut shade = style.light(lit);
                             if let Some(s) = shadow {
@@ -538,12 +843,30 @@ impl Frame {
                                 shade *= 1. - 0.22 * (1. - h / (0.12 * radius)).clamp(0., 1.)
                             }
                             if let Some(m) = paint {
-                                let Some(c) = m.pixel(mid, tri, bar.1, bar.2, shade.sqrt()) else {
+                                let unlit = mat_mod.unlit.unwrap_or_else(|| m.is_unlit(mid));
+                                let Some((c, _)) = m.pixel_rgba_eval(
+                                    mid,
+                                    tri,
+                                    bar.1,
+                                    bar.2,
+                                    if unlit { 1.0 } else { shade.sqrt() },
+                                    mat_mod,
+                                    vcol,
+                                    front,
+                                ) else {
                                     continue;
                                 };
-                                m.lit(mid, c, lit.2)
+                                if unlit { c } else { m.lit(mid, c, lit.2) }
                             } else {
-                                [223., 211., 185.].map(|c| (c * shade) as u8)
+                                std::array::from_fn(|k| {
+                                    let base =
+                                        mat_mod.color.map_or([223.0, 211.0, 185.0][k], |mc| {
+                                            crate::material::encode(mc[k]) * 255.0
+                                        });
+                                    (base * f64::from(vcol[k]) * shade)
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8
+                                })
                             }
                         };
                         if !blend && !self.normals.is_empty() {
@@ -643,7 +966,10 @@ impl Frame {
         let n_enc = n.a().map(|v| ((v * 0.5 + 0.5) * 255.).round() as u8);
         let key = view.key();
         let mut floor = Surface::clay();
-        floor.base = [0.11, 0.12, 0.13];
+        floor.base = film.floor_color.unwrap_or([0.11, 0.12, 0.13]);
+        let legacy_floor = film.floor_color.map_or([106., 109., 114.], |c| {
+            c.map(|v| crate::material::encode(v) * 255.)
+        });
 
         let w = view.w;
         let h = view.h;
@@ -781,7 +1107,7 @@ impl Frame {
                                     let bg = buf[i * 3 + k] as f64;
                                     buf[i * 3 + k] =
                                         (bg + fade
-                                            * ([106., 109., 114.][k]
+                                            * (legacy_floor[k]
                                                 * view.lights.map_or_else(
                                                     || (0.37 + 0.63 * lit) * film.exposure,
                                                     |l| {
@@ -1403,6 +1729,7 @@ impl Frame {
                     g.mesh,
                     &g.mesh.triangles,
                     g.paint,
+                    &g.mat_mod,
                     &g.positions,
                     &g.normals,
                     view,
@@ -1485,6 +1812,7 @@ impl Frame {
             basis: Option<(V, V)>,
             emitter: bool,
             alpha_test: bool,
+            front: bool,
             mask: [u8; 3],
             xmin: usize,
             xmax: usize,
@@ -1521,7 +1849,9 @@ impl Frame {
             let camera: Vec<_> = verts.iter().map(|&p| view.space(p)).collect();
             let emitter =
                 film.occludes() && !self.hdr.is_empty() && paint.is_some_and(|m| m.emits(mid));
-            let alpha_test = paint.is_some_and(|m| m.alpha_test(mid));
+            let alpha_test = paint.is_some_and(|m| {
+                m.alpha_test(mid) || g.mat_mod.alpha_cutoff.is_some_and(|c| c > 0.0)
+            });
             let id = (1 + g.offset + g.mesh.node).wrapping_mul(0x9e3779);
             let mask = [0, 8, 16].map(|s| (id >> s) as u8);
 
@@ -1598,6 +1928,7 @@ impl Frame {
                         basis,
                         emitter,
                         alpha_test,
+                        front: area * g.winding < 0.0,
                         mask,
                         xmin,
                         xmax,
@@ -1749,6 +2080,7 @@ impl Frame {
                 let ct = &clipped_ref[slot as usize];
                 let g = &geometry[ct.geom_idx];
                 let tri = g.mesh.triangles[ct.tri_idx];
+                let depth_bias_m = g.paint.map_or(0.0, |m| m.depth_bias_m(g.mid));
                 let [a, b, c] = ct.proj;
                 let area = edge(b - a, c - a);
                 let ca = c - a;
@@ -1767,7 +2099,12 @@ impl Frame {
                             continue;
                         }
                         let depth_v = u * a.2 + v * b.2 + q * c.2;
-                        let iz = if view.ortho { 1. / depth_v } else { depth_v };
+                        let iz = if depth_bias_m == 0.0 {
+                            if view.ortho { 1. / depth_v } else { depth_v }
+                        } else {
+                            let cam_z = if view.ortho { depth_v } else { 1. / depth_v };
+                            1.0 / (cam_z - depth_bias_m).max(NEAR)
+                        };
                         let li = row_off + x;
                         let depth = iz as f32;
                         if depth <= sw.z[li].abs() {
@@ -1779,12 +2116,16 @@ impl Frame {
                             (ct.bary_v[0] * (u * a.2)
                                 + ct.bary_v[1] * (v * b.2)
                                 + ct.bary_v[2] * (q * c.2))
-                                * (1. / iz)
+                                * (1. / depth_v)
                         };
                         if ct.alpha_test
-                            && g.paint.is_some_and(|m| !m.opaque(g.mid, tri, bar.1, bar.2))
+                            && let Some(m) = g.paint
                         {
-                            continue;
+                            let vcol = interp_vcol(g.mesh, tri, bar);
+                            if !m.opaque_eval(g.mid, tri, bar.1, bar.2, &g.mat_mod, vcol, ct.front)
+                            {
+                                continue;
+                            }
                         }
                         sw.z[li] = depth;
                         vis[li] = VisHit {
@@ -1821,14 +2162,30 @@ impl Frame {
                 let mut ssr_sample = [255_u8, 0_u8];
                 let mut albedo_sample = [0_u8; 3];
 
+                let vcol = interp_vcol(g.mesh, tri, bar);
                 let rgb = if film.pbr {
+                    let mut eb = 0.0;
                     let mut surface = if let Some(m) = paint {
-                        let Some(s) = m.surface(mid, tri, bar.1, bar.2) else {
+                        let Some((s, _, edge_b)) =
+                            m.surface_eval(mid, tri, bar.1, bar.2, &g.mat_mod, vcol, ct.front)
+                        else {
                             continue;
                         };
+                        eb = edge_b;
                         s
                     } else {
-                        Surface::clay()
+                        let mut s = Surface::clay();
+                        s.unlit = g.mat_mod.unlit.unwrap_or(false);
+                        if let Some(mc) = g.mat_mod.color {
+                            s.base = mc;
+                        }
+                        if let Some(me) = g.mat_mod.emissive {
+                            s.emission = me;
+                        }
+                        for k in 0..3 {
+                            s.base[k] *= f64::from(vcol[k]);
+                        }
+                        s
                     };
                     let p = verts[tri[0]] * bar.0 + verts[tri[1]] * bar.1 + verts[tri[2]] * bar.2;
                     let mut wn = view.world_normal(normal);
@@ -1854,6 +2211,9 @@ impl Frame {
                     }
                     if paint.is_some_and(|m| m.procedural(mid, p, &mut surface, &mut wn)) {
                         normal = view.normal(wn);
+                    }
+                    if let Some(m) = paint {
+                        m.finalize_surface(mid, &g.mat_mod, vcol, eb, &mut surface);
                     }
                     if let (Some(env), Some(hdr)) = (env_ref, sw.hdr.as_deref_mut()) {
                         hdr[li] = surface.shade(
@@ -1892,17 +2252,32 @@ impl Frame {
                             style.shading == "toon" || style.lighting == "toon",
                         )
                         .a();
+                    let unlit = g
+                        .mat_mod
+                        .unlit
+                        .unwrap_or_else(|| paint.is_some_and(|m| m.is_unlit(mid)));
                     let color = if let Some(m) = paint {
-                        let Some(c) = m.pixel(mid, tri, bar.1, bar.2, 1.) else {
+                        let Some((c, _)) = m.pixel_rgba_eval(
+                            mid, tri, bar.1, bar.2, 1., &g.mat_mod, vcol, ct.front,
+                        ) else {
                             continue;
                         };
                         c
                     } else {
-                        [223, 211, 185]
+                        std::array::from_fn(|k| {
+                            let base = g.mat_mod.color.map_or([223.0, 211.0, 185.0][k], |mc| {
+                                crate::material::encode(mc[k]) * 255.0
+                            });
+                            (base * f64::from(vcol[k])).round().clamp(0.0, 255.0) as u8
+                        })
                     };
-                    std::array::from_fn(|k| {
-                        (color[k] as f64 * shade[k] * lights.exposure).round() as u8
-                    })
+                    if unlit {
+                        color
+                    } else {
+                        std::array::from_fn(|k| {
+                            (color[k] as f64 * shade[k] * lights.exposure).round() as u8
+                        })
+                    }
                 } else {
                     let mut shade = style.light(lit);
                     if let Some(s) = shadow {
@@ -1918,12 +2293,29 @@ impl Frame {
                         shade *= 1. - 0.22 * (1. - h_pos / (0.12 * radius)).clamp(0., 1.);
                     }
                     if let Some(m) = paint {
-                        let Some(c) = m.pixel(mid, tri, bar.1, bar.2, shade.sqrt()) else {
+                        let unlit = g.mat_mod.unlit.unwrap_or_else(|| m.is_unlit(mid));
+                        let Some((c, _)) = m.pixel_rgba_eval(
+                            mid,
+                            tri,
+                            bar.1,
+                            bar.2,
+                            if unlit { 1.0 } else { shade.sqrt() },
+                            &g.mat_mod,
+                            vcol,
+                            ct.front,
+                        ) else {
                             continue;
                         };
-                        m.lit(mid, c, lit.2)
+                        if unlit { c } else { m.lit(mid, c, lit.2) }
                     } else {
-                        [223., 211., 185.].map(|c| (c * shade) as u8)
+                        std::array::from_fn(|k| {
+                            let base = g.mat_mod.color.map_or([223.0, 211.0, 185.0][k], |mc| {
+                                crate::material::encode(mc[k]) * 255.0
+                            });
+                            (base * f64::from(vcol[k]) * shade)
+                                .round()
+                                .clamp(0.0, 255.0) as u8
+                        })
                     }
                 };
 
@@ -2050,6 +2442,7 @@ impl Frame {
 struct Geometry<'a> {
     mesh: &'a crate::model::Mesh,
     paint: Option<&'a Materials>,
+    mat_mod: crate::material::FrameMatMod,
     positions: std::borrow::Cow<'a, [V]>,
     normals: Vec<V>,
     mid: usize,
@@ -2107,7 +2500,7 @@ fn draw(
         let run_task = |task: ShadowTask<'_>| match task {
             ShadowTask::Dir(map) => {
                 for g in geometry {
-                    if g.paint.is_some_and(|p| p.is_blend(g.mid)) {
+                    if g.paint.is_some_and(|p| p.is_blend(g.mid)) || g.mat_mod.opacity < 1.0 {
                         continue;
                     }
                     map.caster(&g.positions, &g.mesh.triangles, g.paint, g.mid);
@@ -2115,7 +2508,9 @@ fn draw(
             }
             ShadowTask::Local(face) => {
                 for g in geometry {
-                    if g.paint.is_some_and(|p| p.is_blend(g.mid) || p.emits(g.mid)) {
+                    if g.paint.is_some_and(|p| p.is_blend(g.mid) || p.emits(g.mid))
+                        || g.mat_mod.opacity < 1.0
+                    {
                         continue;
                     }
                     face.caster(&g.positions, &g.mesh.triangles, g.paint, g.mid);
@@ -2184,13 +2579,22 @@ fn draw(
     let mut blended = Vec::new();
     let mut blended_camera: Vec<Option<Vec<V>>> = vec![None; geometry.len()];
     for (index, g) in geometry.iter().enumerate() {
-        if g.paint.is_some_and(|p| p.is_blend(g.mid)) {
-            let cam_verts: Vec<V> = g.positions.iter().map(|&p| view.space(p)).collect();
+        if g.paint.is_some_and(|p| p.is_blend(g.mid)) || g.mat_mod.opacity < 1.0 {
+            let depth_bias_m = g.paint.map_or(0.0, |p| p.depth_bias_m(g.mid));
+            let cam_verts: Vec<V> = g
+                .positions
+                .iter()
+                .map(|&p| {
+                    let mut c = view.space(p);
+                    c.2 = (c.2 - depth_bias_m).max(NEAR);
+                    c
+                })
+                .collect();
             for (k, tri) in g.mesh.triangles.iter().enumerate() {
                 let depth = tri.iter().map(|&i| cam_verts[i].2).sum::<f64>();
                 blended.push((depth, index, k));
             }
-            blended_camera[index] = Some(cam_verts);
+            blended_camera[index] = Some(g.positions.iter().map(|&p| view.space(p)).collect());
         } else {
             opaque_indices.push(index);
         }
@@ -2217,6 +2621,7 @@ fn draw(
             g.mesh,
             &g.mesh.triangles[k..=k],
             g.paint,
+            &g.mat_mod,
             &g.positions,
             &g.normals,
             view,
@@ -2274,6 +2679,7 @@ pub fn panel(
         .map(|(mid, mesh)| Geometry {
             mesh,
             paint,
+            mat_mod: crate::material::FrameMatMod::default(),
             positions: std::borrow::Cow::Borrowed(&points[mid]),
             normals: mesh
                 .skin_normals(world)
@@ -2492,33 +2898,96 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             film.working_bytes(w, h, &render_names)
         };
     for a in std::iter::once(j)
-        .filter(|j| j["model"] != J::Null)
+        .filter(|j| j["model"] != J::Null || j["mesh_sequence"] != J::Null)
         .chain(j["actors"].list()?)
     {
-        let src = Path::new(a["model"].s()?);
-        let model = if zero && explicit_camera {
-            Arc::new(Model::rig(src)?)
+        let sequence = if a["mesh_sequence"] != J::Null {
+            let ms = &a["mesh_sequence"];
+            let paths = expand_mesh_sequence(ms)?;
+            let seq_fps = if ms["fps"] != J::Null {
+                crate::tracks::rate(&ms["fps"], fps)?
+            } else {
+                fps
+            };
+            let offset_frame = ms["offset_frame"].opt_f(0.0)?.round() as i64;
+            let mode = match ms["mode"].s().unwrap_or("hide") {
+                "hide" => SeqMode::Hide,
+                "clamp" => SeqMode::Clamp,
+                "loop" => SeqMode::Loop,
+                other => return fail(&format!("unknown mesh_sequence mode '{other}'")),
+            };
+            let need_mat_uv = a["material_keys"] != J::Null;
+            let mut frames = Vec::with_capacity(paths.len());
+            for (fi, p) in paths.iter().enumerate() {
+                let sm = if zero && explicit_camera && fi > 0 {
+                    continue;
+                } else if zero && explicit_camera {
+                    Arc::new(Model::rig(p)?)
+                } else {
+                    load(p)?
+                };
+                budget += sm.footprint();
+                if budget > mem_limit {
+                    return fail("mesh_sequence exceeds working memory estimate");
+                }
+                let sp = if !zero && j["appearance"].s().unwrap_or("material") == "material" {
+                    let mat = Materials::load_budget_opts(
+                        &sm,
+                        j,
+                        texture_budget.min(mem_limit - budget),
+                        need_mat_uv,
+                    )?;
+                    texture_budget = texture_budget.saturating_sub(mat.texture_bytes());
+                    budget += mat.footprint();
+                    if budget > mem_limit {
+                        return fail("mesh_sequence textures exceed working memory estimate");
+                    }
+                    Some(mat)
+                } else {
+                    None
+                };
+                frames.push((sm, sp));
+            }
+            Some(MeshSequenceData {
+                frames,
+                fps: seq_fps,
+                offset_frame,
+                mode,
+            })
         } else {
-            load(src)?
+            None
+        };
+        let has_explicit_model = a["model"] != J::Null;
+        let model = if has_explicit_model {
+            let src = Path::new(a["model"].s()?);
+            let m = if zero && explicit_camera {
+                Arc::new(Model::rig(src)?)
+            } else {
+                load(src)?
+            };
+            budget += m.footprint() + m.meshes.iter().map(|m| m.verts.len() * 96).sum::<usize>();
+            if budget > mem_limit {
+                return fail("shot exceeds working memory estimate");
+            }
+            m
+        } else {
+            sequence.as_ref().unwrap().frames[0].0.clone()
         };
         let timeline = crate::shot_beats::Timeline::new(a, &model)?;
         let physics = crate::physics::Physics::new(a, &model)?;
-        budget += model.footprint()
-            + model
-                .meshes
-                .iter()
-                .map(|m| m.verts.len() * 96)
-                .sum::<usize>();
-        if budget > mem_limit {
-            return fail("shot exceeds working memory estimate");
-        }
-        let paint = if !zero && j["appearance"].s().unwrap_or("material") == "material" {
-            {
-                let material =
-                    Materials::load_budget(&model, j, texture_budget.min(mem_limit - budget))?;
-                texture_budget -= material.texture_bytes();
-                Some(material)
-            }
+        let mat_keys = crate::material::MaterialKeys::parse(a, &model)?;
+        let paint = if has_explicit_model
+            && !zero
+            && j["appearance"].s().unwrap_or("material") == "material"
+        {
+            let material = Materials::load_budget_opts(
+                &model,
+                j,
+                texture_budget.min(mem_limit - budget),
+                !mat_keys.is_empty(),
+            )?;
+            texture_budget = texture_budget.saturating_sub(material.texture_bytes());
+            Some(material)
         } else {
             None
         };
@@ -2528,7 +2997,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                     .meshes
                     .iter()
                     .enumerate()
-                    .filter(|(id, _)| p.is_blend(*id))
+                    .filter(|(id, _)| p.is_blend(*id) || mat_keys.may_blend(*id))
                     .map(|(_, m)| m.triangles.len() * std::mem::size_of::<(f64, usize, usize)>())
                     .sum::<usize>()
         });
@@ -2536,10 +3005,21 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             return fail("shot textures exceed working memory estimate");
         }
         if !(zero && explicit_camera) {
-            let world = model.world(&model.rest);
-            for mesh in &model.meshes {
-                for p in mesh.skin(&world) {
-                    timeline.bounds(p, &mut lo, &mut hi);
+            if let Some(ref seq) = sequence {
+                for (sm, _) in &seq.frames {
+                    let world = sm.world(&sm.rest);
+                    for mesh in &sm.meshes {
+                        for p in mesh.skin(&world) {
+                            timeline.bounds(p, &mut lo, &mut hi);
+                        }
+                    }
+                }
+            } else {
+                let world = model.world(&model.rest);
+                for mesh in &model.meshes {
+                    for p in mesh.skin(&world) {
+                        timeline.bounds(p, &mut lo, &mut hi);
+                    }
                 }
             }
         } else {
@@ -2575,6 +3055,8 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             physics,
             snapshots: vec![],
             paint,
+            mat_keys,
+            sequence,
         });
     }
     if !lo[0].is_finite() {
@@ -2675,6 +3157,19 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         }
     };
     let use_gpu = gpu_caps.is_some();
+    let needs_gpu_custom_shader = actors.iter().any(|a| {
+        a.paint.as_ref().is_some_and(|p| p.has_custom_shaders())
+            || a.sequence.as_ref().is_some_and(|s| {
+                s.frames
+                    .iter()
+                    .any(|(_, sp)| sp.as_ref().is_some_and(|p| p.has_custom_shaders()))
+            })
+    });
+    if needs_gpu_custom_shader && !use_gpu {
+        return fail(
+            "custom_shader requires GPU renderer (set renderer: \"gpu\" or \"auto\" with an OpenGL 3.3+ GPU)",
+        );
+    }
     if use_gpu {
         crate::system::mark_gpu_active();
     }
@@ -2775,6 +3270,20 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             })
             .map(|(i, _)| i)
             .collect()
+    };
+    let fluid_cfgs = crate::fluid2d::FluidSystem::parse(j, &resolve_bone)?;
+    let fluid_system = if fluid_cfgs.is_empty() {
+        crate::fluid2d::FluidSystem::empty()
+    } else {
+        crate::fluid2d::FluidSystem::simulate(
+            fluid_cfgs,
+            start,
+            end,
+            fps,
+            &clock,
+            &mut remaining,
+            sample_world,
+        )?
     };
     let mut effects = crate::vfx::Effects::new(
         j,
@@ -3068,7 +3577,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         let mut pending = Vec::new();
         let count = end - start + 1;
         if !zero && use_gpu {
-            let (setup, mesh_static_ids) = build_gpu_shot_setup(
+            let (setup, static_map) = build_gpu_shot_setup(
                 w,
                 h,
                 sw,
@@ -3214,9 +3723,10 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                         local,
                         &actors,
                         &effects,
+                        &fluid_system,
                         &clock,
                         has_ramp,
-                        &mesh_static_ids,
+                        &static_map,
                         need_pose2d,
                     )
                 },
@@ -3244,6 +3754,11 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 frame.local = resolved_lights(f)?;
                 let mut geometry = vec![];
                 let mut node_offset = 0;
+                let eval_frame = if has_ramp {
+                    clock.at(time) * fps
+                } else {
+                    f as f64
+                };
                 for a in &actors {
                     let (mut world, place) = a.timeline.at(&a.model, clock.at(time));
                     let state = a.snapshots.get(i);
@@ -3251,44 +3766,130 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                         a.physics.pose(state, &mut world, place);
                     }
                     if names.iter().any(|n| n != "pose2d") {
-                        for (mid, mesh) in a.model.meshes.iter().enumerate() {
-                            let mut positions = mesh
-                                .skin(&world)
-                                .into_iter()
-                                .map(|p| place.pt(p))
-                                .collect::<Vec<_>>();
-                            if let Some(state) = state {
-                                a.physics.cloth(state, mid, &world, place, &mut positions);
+                        if let Some(ref seq) = a.sequence {
+                            if let Some(sf) = seq.resolve_index(eval_frame, fps) {
+                                let (ref sm, ref sp) = seq.frames[sf];
+                                let sworld = sm.world(&sm.rest);
+                                for (mid, mesh) in sm.meshes.iter().enumerate() {
+                                    let mat_mod = a.mat_keys.evaluate(mid, eval_frame);
+                                    if !mat_mod.visible {
+                                        continue;
+                                    }
+                                    let positions = mesh
+                                        .skin(&sworld)
+                                        .into_iter()
+                                        .map(|p| place.pt(p))
+                                        .collect::<Vec<_>>();
+                                    let normals = mesh
+                                        .skin_normals(&sworld)
+                                        .into_iter()
+                                        .map(|n| view.normal(place.normal(n)))
+                                        .collect::<Vec<_>>();
+                                    geometry.push(Geometry {
+                                        mesh,
+                                        paint: sp.as_ref(),
+                                        mat_mod,
+                                        positions: positions.into(),
+                                        normals,
+                                        mid,
+                                        offset: node_offset,
+                                        winding: place.winding() * mesh.winding(&sworld),
+                                    });
+                                }
                             }
-                            let normals = mesh
-                                .skin_normals(&world)
-                                .into_iter()
-                                .map(|n| view.normal(place.normal(n)))
-                                .collect::<Vec<_>>();
-                            geometry.push(Geometry {
-                                mesh,
-                                paint: a.paint.as_ref(),
-                                positions: positions.into(),
-                                normals,
-                                mid,
-                                offset: node_offset,
-                                winding: place.winding() * mesh.winding(&world),
-                            });
+                        } else {
+                            for (mid, mesh) in a.model.meshes.iter().enumerate() {
+                                let mat_mod = a.mat_keys.evaluate(mid, eval_frame);
+                                if !mat_mod.visible {
+                                    continue;
+                                }
+                                let mut positions = mesh
+                                    .skin(&world)
+                                    .into_iter()
+                                    .map(|p| place.pt(p))
+                                    .collect::<Vec<_>>();
+                                if let Some(state) = state {
+                                    a.physics.cloth(state, mid, &world, place, &mut positions);
+                                }
+                                let normals = mesh
+                                    .skin_normals(&world)
+                                    .into_iter()
+                                    .map(|n| view.normal(place.normal(n)))
+                                    .collect::<Vec<_>>();
+                                geometry.push(Geometry {
+                                    mesh,
+                                    paint: a.paint.as_ref(),
+                                    mat_mod,
+                                    positions: positions.into(),
+                                    normals,
+                                    mid,
+                                    offset: node_offset,
+                                    winding: place.winding() * mesh.winding(&world),
+                                });
+                            }
                         }
                     }
                     frame.pose(a, &world, place, view);
                     node_offset += a.model.names.len()
+                }
+                if names.iter().any(|n| n != "pose2d") {
+                    let p_node_offset = node_offset.max(1);
+                    for inst in effects.mesh_instances(i) {
+                        let (ref pm, ref pp) = effects.particle_models()[inst.model_idx];
+                        let pworld = pm.world(&pm.rest);
+                        let mat_mod = crate::material::FrameMatMod {
+                            visible: true,
+                            opacity: inst.opacity,
+                            color: Some(inst.color),
+                            unlit: Some(inst.unlit),
+                            ..Default::default()
+                        };
+                        for (mid, mesh) in pm.meshes.iter().enumerate() {
+                            let positions = mesh
+                                .skin(&pworld)
+                                .into_iter()
+                                .map(|p| inst.transform.pt(p))
+                                .collect::<Vec<_>>();
+                            let normals = mesh
+                                .skin_normals(&pworld)
+                                .into_iter()
+                                .map(|n| view.normal(inst.transform.normal(n)))
+                                .collect::<Vec<_>>();
+                            geometry.push(Geometry {
+                                mesh,
+                                paint: pp.as_ref(),
+                                mat_mod: mat_mod.clone(),
+                                positions: positions.into(),
+                                normals,
+                                mid,
+                                offset: p_node_offset,
+                                winding: inst.transform.winding() * mesh.winding(&pworld),
+                            });
+                        }
+                    }
                 }
                 if !geometry.is_empty() {
                     draw(
                         &mut frame, &geometry, view, style, &film, center, radius, lo[1],
                     )
                 }
+                if names.iter().any(|n| n != "pose2d") {
+                    for layer in &fluid_system.layers {
+                        if let Some(Some(snap)) = layer.frames.get(i) {
+                            frame.draw_fluid_sheet(layer, snap, view);
+                        }
+                    }
+                }
                 frame.draw_ghost_trails(&actors, &effects, view, f, start, fps, &clock);
                 let vfx_t = if has_ramp { clock.at(time) } else { time };
-                effects.draw(i, vfx_t, view.right, view.up, |quad, sprite| {
-                    frame.effect_quad(quad, sprite, view)
-                });
+                effects.draw(
+                    i,
+                    vfx_t,
+                    view.right,
+                    view.up,
+                    |pt| view.px_world(pt),
+                    |quad, sprite| frame.effect_quad(quad, sprite, view),
+                );
                 frame.resolve(&film, view, f, &geometry, style, &effects.impacts);
                 if !chapters.is_empty() {
                     for (name, image) in &mut frame.images {
@@ -3485,6 +4086,11 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     }
     Ok(result)
 }
+struct ShotStaticMap {
+    actors: Vec<Vec<usize>>,
+    sequences: Vec<Vec<Vec<usize>>>,
+    particles: Vec<Vec<usize>>,
+}
 #[allow(clippy::too_many_arguments)]
 fn build_gpu_shot_setup(
     w: usize,
@@ -3501,7 +4107,7 @@ fn build_gpu_shot_setup(
     center: V,
     radius: f64,
     default_floor_y: f64,
-) -> (crate::gpu::GpuShotSetup, Vec<Vec<usize>>) {
+) -> (crate::gpu::GpuShotSetup, ShotStaticMap) {
     let passes: Vec<String> = render_names
         .iter()
         .filter(|n| n.as_str() != "pose2d")
@@ -3529,28 +4135,30 @@ fn build_gpu_shot_setup(
     };
 
     let mut meshes = Vec::new();
-    let mut mesh_static_ids = Vec::with_capacity(actors.len());
     let mut gltf_textures = Vec::new();
-    for (actor_idx, a) in actors.iter().enumerate() {
-        let mut actor_ids = Vec::with_capacity(a.model.meshes.len());
-        if let Some(ref p) = a.paint {
+    let mut custom_shaders = Vec::new();
+    let mut next_owner = 0usize;
+    let mut register_model = |model: &Model, paint: Option<&Materials>| -> Vec<usize> {
+        let owner_idx = next_owner;
+        next_owner += 1;
+        if let Some(p) = paint {
             for (tex_id, tex) in p.image_entries() {
                 let (tw, th, rgba) = tex.dims_rgba();
-                gltf_textures.push((actor_idx, tex_id, tw, th, rgba.to_vec()));
+                gltf_textures.push((owner_idx, tex_id, tw, th, rgba.to_vec()));
+            }
+            for (sidx, spec) in p.custom_shaders().iter().enumerate() {
+                custom_shaders.push((owner_idx, sidx, spec.clone()));
             }
         }
-        for (mid, m) in a.model.meshes.iter().enumerate() {
-            actor_ids.push(meshes.len());
-            let paint_desc = a.paint.as_ref().map(|p| p.paint_desc(mid));
-            let uv0 = a
-                .paint
-                .as_ref()
+        let mut ids = Vec::with_capacity(model.meshes.len());
+        for (mid, m) in model.meshes.iter().enumerate() {
+            ids.push(meshes.len());
+            let paint_desc = paint.map(|p| p.paint_desc(mid));
+            let uv0 = paint
                 .and_then(|p| p.uv_set(mid, 0))
                 .map(|s| s.iter().map(|uv| [uv[0] as f32, uv[1] as f32]).collect())
                 .unwrap_or_default();
-            let uv1 = a
-                .paint
-                .as_ref()
+            let uv1 = paint
                 .and_then(|p| p.uv_set(mid, 1))
                 .map(|s| s.iter().map(|uv| [uv[0] as f32, uv[1] as f32]).collect())
                 .unwrap_or_default();
@@ -3559,8 +4167,13 @@ fn build_gpu_shot_setup(
                 .iter()
                 .flat_map(|tri| tri.iter().map(|&i| i as u32))
                 .collect();
+            let colors = if m.colors.len() == m.verts.len() {
+                m.colors.clone()
+            } else {
+                Vec::new()
+            };
             meshes.push(crate::gpu::GpuMeshStatic {
-                actor_idx,
+                actor_idx: owner_idx,
                 paint: paint_desc,
                 double_sided: m.double_sided,
                 node: m.node,
@@ -3568,10 +4181,32 @@ fn build_gpu_shot_setup(
                 indices,
                 uv0,
                 uv1,
+                colors,
             });
         }
-        mesh_static_ids.push(actor_ids);
+        ids
+    };
+
+    let mut actor_ids = Vec::with_capacity(actors.len());
+    let mut seq_ids = Vec::with_capacity(actors.len());
+    for a in actors {
+        actor_ids.push(register_model(&a.model, a.paint.as_ref()));
+        if let Some(ref s) = a.sequence {
+            seq_ids.push(
+                s.frames
+                    .iter()
+                    .map(|(sm, sp)| register_model(sm, sp.as_ref()))
+                    .collect(),
+            );
+        } else {
+            seq_ids.push(Vec::new());
+        }
     }
+    let particle_ids = effects
+        .particle_models()
+        .iter()
+        .map(|(pm, pp)| register_model(pm, pp.as_ref()))
+        .collect();
 
     let vfx_textures = effects
         .textures()
@@ -3590,6 +4225,7 @@ fn build_gpu_shot_setup(
         contact: film.contact(),
         floor: film.floor,
         floor_y: film.floor_y.map(|v| v as f32),
+        floor_color: film.floor_color.map(|c| c.map(|v| v as f32)),
         pbr: film.pbr,
         tone: film.tone,
         agx: film.agx(),
@@ -3678,8 +4314,13 @@ fn build_gpu_shot_setup(
             meshes,
             gltf_textures,
             vfx_textures,
+            custom_shaders,
         },
-        mesh_static_ids,
+        ShotStaticMap {
+            actors: actor_ids,
+            sequences: seq_ids,
+            particles: particle_ids,
+        },
     )
 }
 #[allow(clippy::too_many_arguments)]
@@ -3696,9 +4337,10 @@ fn prepare_gpu_frame(
     local: Vec<crate::render_types::LocalLight>,
     actors: &[Actor],
     effects: &crate::vfx::Effects,
+    fluid_system: &crate::fluid2d::FluidSystem,
     clock: &crate::vfx::Clock,
     has_ramp: bool,
-    mesh_static_ids: &[Vec<usize>],
+    static_map: &ShotStaticMap,
     need_pose2d: bool,
 ) -> R<(crate::gpu::GpuFrameInput, Option<Image>)> {
     let time = f as f64 / fps;
@@ -3744,6 +4386,75 @@ fn prepare_gpu_frame(
         h,
         rgb: vec![0; w * h * 3],
     });
+    let eval_frame = if has_ramp {
+        clock.at(time) * fps
+    } else {
+        f as f64
+    };
+    let push_gpu_mesh = |meshes_out: &mut Vec<crate::gpu::GpuMeshFrame>,
+                         static_id: usize,
+                         mid: usize,
+                         mesh: &crate::model::Mesh,
+                         paint: Option<&Materials>,
+                         positions: &[V],
+                         normals: &[V],
+                         winding: f64,
+                         node_offset: usize,
+                         mat_mod: crate::material::FrameMatMod| {
+        let pos_norms: Vec<[f32; 6]> = positions
+            .iter()
+            .zip(normals)
+            .map(|(p, n)| {
+                [
+                    p.0 as f32, p.1 as f32, p.2 as f32, n.0 as f32, n.1 as f32, n.2 as f32,
+                ]
+            })
+            .collect();
+        let is_blend = paint.is_some_and(|p| p.is_blend(mid)) || mat_mod.opacity < 1.0;
+        let depth_bias_m = paint.map_or(0.0, |p| p.depth_bias_m(mid));
+        let (blended_indices, sort_depth) = if is_blend {
+            let cam_verts: Vec<V> = positions
+                .iter()
+                .map(|&p| {
+                    let mut c = view.space(p);
+                    c.2 = (c.2 - depth_bias_m).max(NEAR);
+                    c
+                })
+                .collect();
+            let mut sorted: Vec<(f64, usize)> = mesh
+                .triangles
+                .iter()
+                .enumerate()
+                .map(|(k, tri)| (tri.iter().map(|&vi| cam_verts[vi].2).sum::<f64>(), k))
+                .collect();
+            let avg = if sorted.is_empty() {
+                0.0
+            } else {
+                sorted.iter().map(|&(d, _)| d).sum::<f64>() / (3.0 * sorted.len() as f64)
+            };
+            sorted.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            (
+                Some(
+                    sorted
+                        .into_iter()
+                        .flat_map(|(_, k)| mesh.triangles[k].into_iter().map(|vi| vi as u32))
+                        .collect(),
+                ),
+                avg as f32,
+            )
+        } else {
+            (None, 0.0)
+        };
+        meshes_out.push(crate::gpu::GpuMeshFrame {
+            static_id,
+            pos_norms,
+            winding,
+            blended_indices,
+            sort_depth,
+            node_offset,
+            mat_mod: mat_mod.into(),
+        });
+    };
     let mut node_offset = 0usize;
     for (actor_idx, a) in actors.iter().enumerate() {
         let (mut world, place) = a.timeline.at(&a.model, clock.at(time));
@@ -3751,52 +4462,68 @@ fn prepare_gpu_frame(
         if let Some(state) = state {
             a.physics.pose(state, &mut world, place);
         }
-        for (mid, mesh) in a.model.meshes.iter().enumerate() {
-            let mut positions: Vec<V> =
-                mesh.skin(&world).into_iter().map(|p| place.pt(p)).collect();
-            if let Some(state) = state {
-                a.physics.cloth(state, mid, &world, place, &mut positions);
-            }
-            let normals: Vec<V> = mesh
-                .skin_normals(&world)
-                .into_iter()
-                .map(|n| place.normal(n).unit())
-                .collect();
-            let pos_norms: Vec<[f32; 6]> = positions
-                .iter()
-                .zip(&normals)
-                .map(|(p, n)| {
-                    [
-                        p.0 as f32, p.1 as f32, p.2 as f32, n.0 as f32, n.1 as f32, n.2 as f32,
-                    ]
-                })
-                .collect();
-            let is_blend = a.paint.as_ref().is_some_and(|p| p.is_blend(mid));
-            let blended_indices = if is_blend {
-                let cam_verts: Vec<V> = positions.iter().map(|&p| view.space(p)).collect();
-                let mut sorted: Vec<(f64, usize)> = mesh
-                    .triangles
-                    .iter()
-                    .enumerate()
-                    .map(|(k, tri)| (tri.iter().map(|&vi| cam_verts[vi].2).sum::<f64>(), k))
-                    .collect();
-                sorted.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-                Some(
-                    sorted
+        if let Some(ref seq) = a.sequence {
+            if let Some(sf) = seq.resolve_index(eval_frame, fps) {
+                let (ref sm, ref sp) = seq.frames[sf];
+                let sworld = sm.world(&sm.rest);
+                for (mid, mesh) in sm.meshes.iter().enumerate() {
+                    let mat_mod = a.mat_keys.evaluate(mid, eval_frame);
+                    if !mat_mod.visible {
+                        continue;
+                    }
+                    let positions: Vec<V> = mesh
+                        .skin(&sworld)
                         .into_iter()
-                        .flat_map(|(_, k)| mesh.triangles[k].into_iter().map(|vi| vi as u32))
-                        .collect(),
-                )
-            } else {
-                None
-            };
-            meshes.push(crate::gpu::GpuMeshFrame {
-                static_id: mesh_static_ids[actor_idx][mid],
-                pos_norms,
-                winding: place.winding() * mesh.winding(&world),
-                blended_indices,
-                node_offset,
-            });
+                        .map(|p| place.pt(p))
+                        .collect();
+                    let normals: Vec<V> = mesh
+                        .skin_normals(&sworld)
+                        .into_iter()
+                        .map(|n| place.normal(n).unit())
+                        .collect();
+                    push_gpu_mesh(
+                        &mut meshes,
+                        static_map.sequences[actor_idx][sf][mid],
+                        mid,
+                        mesh,
+                        sp.as_ref(),
+                        &positions,
+                        &normals,
+                        place.winding() * mesh.winding(&sworld),
+                        node_offset,
+                        mat_mod,
+                    );
+                }
+            }
+        } else {
+            for (mid, mesh) in a.model.meshes.iter().enumerate() {
+                let mat_mod = a.mat_keys.evaluate(mid, eval_frame);
+                if !mat_mod.visible {
+                    continue;
+                }
+                let mut positions: Vec<V> =
+                    mesh.skin(&world).into_iter().map(|p| place.pt(p)).collect();
+                if let Some(state) = state {
+                    a.physics.cloth(state, mid, &world, place, &mut positions);
+                }
+                let normals: Vec<V> = mesh
+                    .skin_normals(&world)
+                    .into_iter()
+                    .map(|n| place.normal(n).unit())
+                    .collect();
+                push_gpu_mesh(
+                    &mut meshes,
+                    static_map.actors[actor_idx][mid],
+                    mid,
+                    mesh,
+                    a.paint.as_ref(),
+                    &positions,
+                    &normals,
+                    place.winding() * mesh.winding(&world),
+                    node_offset,
+                    mat_mod,
+                );
+            }
         }
         if let Some(ref mut im) = pose2d_img {
             let ss_inv = 1.0 / film.ss.max(1) as f64;
@@ -3828,6 +4555,42 @@ fn prepare_gpu_frame(
             }
         }
         node_offset += a.model.names.len();
+    }
+    let p_node_offset = node_offset.max(1);
+    for inst in effects.mesh_instances(i) {
+        let (ref pm, ref pp) = effects.particle_models()[inst.model_idx];
+        let pworld = pm.world(&pm.rest);
+        let mat_mod = crate::material::FrameMatMod {
+            visible: true,
+            opacity: inst.opacity,
+            color: Some(inst.color),
+            unlit: Some(inst.unlit),
+            ..Default::default()
+        };
+        for (mid, mesh) in pm.meshes.iter().enumerate() {
+            let positions: Vec<V> = mesh
+                .skin(&pworld)
+                .into_iter()
+                .map(|p| inst.transform.pt(p))
+                .collect();
+            let normals: Vec<V> = mesh
+                .skin_normals(&pworld)
+                .into_iter()
+                .map(|n| inst.transform.normal(n).unit())
+                .collect();
+            push_gpu_mesh(
+                &mut meshes,
+                static_map.particles[inst.model_idx][mid],
+                mid,
+                mesh,
+                pp.as_ref(),
+                &positions,
+                &normals,
+                inst.transform.winding() * mesh.winding(&pworld),
+                p_node_offset,
+                mat_mod.clone(),
+            );
+        }
     }
 
     let mut ghosts = Vec::new();
@@ -3893,7 +4656,7 @@ fn prepare_gpu_frame(
                     })
                     .collect();
                 ghosts.push(crate::gpu::GpuGhostFrame {
-                    static_id: mesh_static_ids[gt.actor][mid],
+                    static_id: static_map.actors[gt.actor][mid],
                     pos_norms,
                     winding: place.winding() * mesh.winding(&world),
                     double_sided: mesh.double_sided,
@@ -3907,56 +4670,84 @@ fn prepare_gpu_frame(
     }
 
     let vfx_t = if has_ramp { clock.at(time) } else { time };
+    let mut fluids = Vec::new();
+    for layer in &fluid_system.layers {
+        if let Some(Some(snap)) = layer.frames.get(i) {
+            let cfg = &layer.config;
+            let (verts, indices) =
+                crate::fluid2d::build_sheet_mesh(snap, cfg.rows, cfg.settle_y as f32);
+            if !verts.is_empty() && !indices.is_empty() {
+                fluids.push(crate::gpu::GpuFluidDraw {
+                    verts,
+                    indices,
+                    gas_n: snap.gas_n,
+                    gas_rg: snap.gas.clone(),
+                    ink_color: cfg.color.map(|v| v as f32),
+                    wash_steps: cfg.wash_steps.map(|v| v as f32),
+                    opacity: cfg.opacity as f32,
+                    standing_clear: cfg.standing_clear.map(|v| v as f32),
+                    floor_y: snap.floor_y,
+                });
+            }
+        }
+    }
     let mut vfx_quads = Vec::new();
     let vfx_tex_list = effects.textures();
     let vfx_tex_base = vfx_tex_list.as_ptr() as usize;
     let vfx_tex_stride = std::mem::size_of::<crate::material::Texture>();
-    effects.draw(i, vfx_t, view.right, view.up, |quad, sprite| {
-        let d = sprite.gpu_desc();
-        let (kind_id, streak_r, erosion, ink_edge) = match d.kind {
-            crate::vfx::GpuSpriteKind::Ribbon => (0, 0.0f32, 0.0f32, 0.0f32),
-            crate::vfx::GpuSpriteKind::Ring => (1, 0.0, 0.0, 0.0),
-            crate::vfx::GpuSpriteKind::Disc => (2, 0.0, 0.0, 0.0),
-            crate::vfx::GpuSpriteKind::Smoke { alpha_erosion } => {
-                (3, 0.0, alpha_erosion as f32, 0.0)
-            }
-            crate::vfx::GpuSpriteKind::InkPuff {
-                alpha_erosion,
+    effects.draw(
+        i,
+        vfx_t,
+        view.right,
+        view.up,
+        |pt| view.px_world(pt),
+        |quad, sprite| {
+            let d = sprite.gpu_desc();
+            let (kind_id, streak_r, erosion, ink_edge) = match d.kind {
+                crate::vfx::GpuSpriteKind::Ribbon => (0, 0.0f32, 0.0f32, 0.0f32),
+                crate::vfx::GpuSpriteKind::Ring => (1, 0.0, 0.0, 0.0),
+                crate::vfx::GpuSpriteKind::Disc => (2, 0.0, 0.0, 0.0),
+                crate::vfx::GpuSpriteKind::Smoke { alpha_erosion } => {
+                    (3, 0.0, alpha_erosion as f32, 0.0)
+                }
+                crate::vfx::GpuSpriteKind::InkPuff {
+                    alpha_erosion,
+                    ink_edge,
+                } => (4, 0.0, alpha_erosion as f32, ink_edge as f32),
+                crate::vfx::GpuSpriteKind::Streak(r) => (5, r as f32, 0.0, 0.0),
+                crate::vfx::GpuSpriteKind::Beam => (6, 0.0, 0.0, 0.0),
+                crate::vfx::GpuSpriteKind::Decal => (7, 0.0, 0.0, 0.0),
+            };
+            let tex_idx = d.texture.and_then(|t| {
+                if vfx_tex_list.is_empty() {
+                    None
+                } else {
+                    let ptr = (t as *const crate::material::Texture) as usize;
+                    (ptr >= vfx_tex_base
+                        && ptr < vfx_tex_base + std::mem::size_of_val(vfx_tex_list)
+                        && (ptr - vfx_tex_base).is_multiple_of(vfx_tex_stride))
+                    .then_some((ptr - vfx_tex_base) / vfx_tex_stride)
+                }
+            });
+            vfx_quads.push(crate::gpu::GpuVfxQuad {
+                points: quad.map(|p| p.a().map(|v| v as f32)),
+                colors: d.colors.map(|c| c.a().map(|v| v as f32)),
+                add: d.add,
+                noise: d.noise as f32,
+                edge_color: d.edge_color.map(|c| c.a().map(|v| v as f32)),
+                alpha: d.alpha.map(|v| v as f32),
+                longitudinal: d.longitudinal.map(|v| v as f32),
+                age: d.age as f32,
+                seed: d.seed,
+                soft_depth: d.soft_depth as f32,
+                kind_id,
+                streak_r,
+                erosion,
                 ink_edge,
-            } => (4, 0.0, alpha_erosion as f32, ink_edge as f32),
-            crate::vfx::GpuSpriteKind::Streak(r) => (5, r as f32, 0.0, 0.0),
-            crate::vfx::GpuSpriteKind::Beam => (6, 0.0, 0.0, 0.0),
-            crate::vfx::GpuSpriteKind::Decal => (7, 0.0, 0.0, 0.0),
-        };
-        let tex_idx = d.texture.and_then(|t| {
-            if vfx_tex_list.is_empty() {
-                None
-            } else {
-                let ptr = (t as *const crate::material::Texture) as usize;
-                (ptr >= vfx_tex_base
-                    && ptr < vfx_tex_base + std::mem::size_of_val(vfx_tex_list)
-                    && (ptr - vfx_tex_base).is_multiple_of(vfx_tex_stride))
-                .then_some((ptr - vfx_tex_base) / vfx_tex_stride)
-            }
-        });
-        vfx_quads.push(crate::gpu::GpuVfxQuad {
-            points: quad.map(|p| p.a().map(|v| v as f32)),
-            colors: d.colors.map(|c| c.a().map(|v| v as f32)),
-            add: d.add,
-            noise: d.noise as f32,
-            edge_color: d.edge_color.map(|c| c.a().map(|v| v as f32)),
-            alpha: d.alpha.map(|v| v as f32),
-            longitudinal: d.longitudinal.map(|v| v as f32),
-            age: d.age as f32,
-            seed: d.seed,
-            soft_depth: d.soft_depth as f32,
-            kind_id,
-            streak_r,
-            erosion,
-            ink_edge,
-            tex_idx,
-        });
-    });
+                tex_idx,
+            });
+        },
+    );
 
     let mut impact_flash = None;
     let mut impact_shock = None;
@@ -4026,11 +4817,13 @@ fn prepare_gpu_frame(
     Ok((
         crate::gpu::GpuFrameInput {
             frame: f,
+            time: vfx_t as f32,
             view,
             lights,
             env_levels,
             local_lights,
             meshes,
+            fluids,
             ghosts,
             vfx_quads,
             impact_flash,
@@ -4160,6 +4953,7 @@ mod tests {
                 V(0., 0., 1.),
                 V(0., 0., 1.),
             ],
+            colors: vec![],
             triangles: vec![[0, 1, 2], [0, 2, 3], [4, 5, 6]],
             weights: vec![],
             binds: vec![],
@@ -4167,6 +4961,7 @@ mod tests {
         let geom = [Geometry {
             mesh: &mesh,
             paint: None,
+            mat_mod: crate::material::FrameMatMod::default(),
             positions: std::borrow::Cow::Borrowed(&mesh.verts),
             normals: mesh.normals.clone(),
             mid: 0,
@@ -4182,6 +4977,7 @@ mod tests {
             geom[0].mesh,
             &mesh.triangles,
             None,
+            &geom[0].mat_mod,
             &geom[0].positions,
             &geom[0].normals,
             view,

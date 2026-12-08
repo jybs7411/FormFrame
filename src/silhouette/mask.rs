@@ -594,6 +594,7 @@ mod tests {
             triangles: vec![],
             uv: vec![],
             normals: vec![],
+            colors: vec![],
             targets: vec![],
             defaults: vec![],
             material: None,

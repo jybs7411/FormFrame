@@ -43,6 +43,7 @@ pub struct Mesh {
     pub node: usize,
     pub verts: Vec<V>,
     pub normals: Vec<V>,
+    pub colors: Vec<[f32; 4]>,
     pub triangles: Vec<[usize; 3]>,
     pub weights: Vec<Vec<(usize, f64)>>,
     pub binds: Vec<(usize, M)>,
@@ -253,6 +254,7 @@ impl Model {
                         .map(|(p, n)| (p.len() + n.len()) * 24)
                         .sum::<usize>()
                         + m.verts.len() * 48
+                        + m.colors.len() * 16
                         + m.weights.capacity() * 24
                         + m.triangles.len() * 24
                         + m.binds.len() * 112
@@ -780,6 +782,36 @@ impl Model {
                 } else {
                     vec![]
                 };
+                let colors = if let Ok(id) = a["COLOR_0"].u() {
+                    let c_acc_j = at(&self.doc["accessors"], id)?;
+                    let dim = match c_acc_j["type"].s().unwrap_or("") {
+                        "VEC3" => 3,
+                        "VEC4" => 4,
+                        _ => return fail("COLOR_0 must be VEC3 or VEC4"),
+                    };
+                    let mut c = self.acc(id, dim)?;
+                    if matches!(c.ct, 5120 | 5121 | 5122 | 5123) {
+                        c.norm = true;
+                    }
+                    if c.count != pos.count {
+                        return fail("COLOR_0 count mismatch");
+                    }
+                    (0..c.count)
+                        .map(|i| {
+                            let r = c.n(i, 0).clamp(0.0, 1.0) as f32;
+                            let g = c.n(i, 1).clamp(0.0, 1.0) as f32;
+                            let b = c.n(i, 2).clamp(0.0, 1.0) as f32;
+                            let al = if dim == 4 {
+                                c.n(i, 3).clamp(0.0, 1.0) as f32
+                            } else {
+                                1.0
+                            };
+                            [r, g, b, al]
+                        })
+                        .collect()
+                } else {
+                    vec![]
+                };
                 let targets = p["targets"]
                     .list()?
                     .iter()
@@ -810,6 +842,7 @@ impl Model {
                     targets,
                     defaults,
                     normals,
+                    colors,
                     material,
                     double_sided,
                     uv,

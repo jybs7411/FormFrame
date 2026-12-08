@@ -1,5 +1,157 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CustomBlend {
+    Opaque,
+    Alpha,
+    Add,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CustomUniformVal {
+    F1(f32),
+    F2([f32; 2]),
+    F3([f32; 3]),
+    F4([f32; 4]),
+}
+
+impl CustomUniformVal {
+    pub(crate) fn parse(v: &J) -> R<Self> {
+        match v {
+            J::Num(x) => {
+                if !x.is_finite() {
+                    return fail("custom uniform scalar must be finite");
+                }
+                Ok(Self::F1(*x as f32))
+            }
+            J::Arr(arr) => {
+                if !(2..=4).contains(&arr.len()) {
+                    return fail("custom uniform array must have 2, 3, or 4 finite floats");
+                }
+                let mut out = [0.0f32; 4];
+                for (i, item) in arr.iter().enumerate() {
+                    let x = item.f()?;
+                    if !x.is_finite() {
+                        return fail("custom uniform array element must be finite");
+                    }
+                    out[i] = x as f32;
+                }
+                Ok(match arr.len() {
+                    2 => Self::F2([out[0], out[1]]),
+                    3 => Self::F3([out[0], out[1], out[2]]),
+                    4 => Self::F4(out),
+                    _ => unreachable!(),
+                })
+            }
+            _ => fail("custom uniform value must be a finite number or float array (len 2..=4)"),
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[f32] {
+        match self {
+            Self::F1(v) => std::slice::from_ref(v),
+            Self::F2(v) => v.as_slice(),
+            Self::F3(v) => v.as_slice(),
+            Self::F4(v) => v.as_slice(),
+        }
+    }
+
+    pub(crate) fn glsl_type(&self) -> &'static str {
+        match self {
+            Self::F1(_) => "float",
+            Self::F2(_) => "vec2",
+            Self::F3(_) => "vec3",
+            Self::F4(_) => "vec4",
+        }
+    }
+
+    pub(crate) fn lerp(&self, other: &Self, u: f64) -> Option<Self> {
+        let t = u as f32;
+        match (self, other) {
+            (Self::F1(a), Self::F1(b)) => Some(Self::F1(a + (b - a) * t)),
+            (Self::F2(a), Self::F2(b)) => Some(Self::F2([
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+            ])),
+            (Self::F3(a), Self::F3(b)) => Some(Self::F3([
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ])),
+            (Self::F4(a), Self::F4(b)) => Some(Self::F4([
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+                a[3] + (b[3] - a[3]) * t,
+            ])),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn validate_custom_uniform_name(name: &str) -> R<()> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return fail("custom uniform name must not be empty");
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return fail(&format!("invalid GLSL uniform identifier '{name}'"));
+    }
+    if name.starts_with("gl_") {
+        return fail(&format!("custom uniform '{name}' must not start with gl_"));
+    }
+    const RESERVED: &[&str] = &[
+        "u_time",
+        "u_frame",
+        "u_view_eye",
+        "u_view_right",
+        "u_view_up",
+        "u_view_back",
+        "u_view_focal",
+        "u_view_size",
+        "u_view_ortho",
+        "u_view_range",
+        "u_depth_bias_m",
+        "u_mat_opacity",
+        "u_uv_offset",
+        "u_uv_scale",
+        "u_mat_color",
+        "u_mat_emit",
+        "u_base_tex",
+        "u_has_base_tex",
+        "u_tex0",
+        "u_tex1",
+        "u_tex2",
+        "u_tex3",
+        "u_has_custom_tex",
+        "u_scene_rt1",
+        "u_pbr",
+        "u_is_blend",
+        "u_mask_rgb",
+        "u_mask_id",
+        "u_hero_mask",
+        "u_is_emitter",
+    ];
+    if RESERVED.contains(&name) {
+        return fail(&format!(
+            "custom uniform '{name}' collides with reserved built-in uniform"
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CustomShaderSpec {
+    pub source_path: String,
+    pub source: String,
+    pub blend: CustomBlend,
+    pub depth_write: bool,
+    pub uniforms: BTreeMap<String, CustomUniformVal>,
+    pub textures: [Option<String>; 4],
+}
+
 #[derive(Clone, Copy, Default)]
 enum Shader {
     #[default]
@@ -30,6 +182,16 @@ pub(super) struct Finish {
     wear: Option<f64>,
     wetness: Option<f64>,
     dado_height: Option<f64>,
+    pub(super) unlit: Option<bool>,
+    pub(super) erosion_map: Option<String>,
+    pub(super) erosion: Option<f64>,
+    pub(super) erosion_softness: Option<f64>,
+    pub(super) edge_color: Option<[f64; 3]>,
+    pub(super) edge_width: Option<f64>,
+    pub(super) alpha_bands: Option<[f64; 3]>,
+    pub(super) depth_bias_m: Option<f64>,
+    pub(super) back_texture: Option<String>,
+    pub(super) custom_shader: Option<CustomShaderSpec>,
     npr: NprOverride,
 }
 pub(super) struct Rule<'a> {
@@ -52,7 +214,7 @@ impl<'a> Rule<'a> {
             .collect()
     }
 }
-fn matches(pattern: &str, s: &str) -> bool {
+pub(super) fn matches(pattern: &str, s: &str) -> bool {
     if !pattern.contains(['*', '?']) {
         return s.contains(pattern);
     }
@@ -274,16 +436,190 @@ impl Finish {
             ("color", &mut self.color),
             ("secondary_color", &mut self.secondary_color),
             ("emissive", &mut self.emission),
+            ("edge_color", &mut self.edge_color),
         ] {
             if j[key] != J::Null {
                 let c = j[key].numbers::<3>()?;
-                if c.iter().any(|&x| x < 0.) {
+                if c.iter().any(|&x| !x.is_finite() || x < 0.) {
                     return fail("material override color must be nonnegative");
                 }
                 *slot = Some(c);
             }
         }
+        if j["unlit"] != J::Null {
+            self.unlit = Some(j["unlit"].flag()?);
+        }
+        if j["erosion_map"] != J::Null {
+            let s = j["erosion_map"].s()?;
+            if s.is_empty() {
+                return fail("erosion_map must not be empty");
+            }
+            self.erosion_map = Some(s.to_owned());
+        }
+        if j["back_texture"] != J::Null {
+            let s = j["back_texture"].s()?;
+            if s.is_empty() {
+                return fail("back_texture must not be empty");
+            }
+            self.back_texture = Some(s.to_owned());
+        }
+        if j["erosion"] != J::Null {
+            let x = j["erosion"].f()?;
+            if !x.is_finite() || !(0.0..=1.0).contains(&x) {
+                return fail("erosion must be in 0..=1");
+            }
+            self.erosion = Some(x);
+        }
+        if j["erosion_softness"] != J::Null {
+            let x = j["erosion_softness"].f()?;
+            if !x.is_finite() || !(0.001..=0.5).contains(&x) {
+                return fail("erosion_softness must be in 0.001..=0.5");
+            }
+            self.erosion_softness = Some(x);
+        }
+        if j["edge_width"] != J::Null {
+            let x = j["edge_width"].f()?;
+            if !x.is_finite() || !(0.0..=0.5).contains(&x) {
+                return fail("edge_width must be in 0..=0.5");
+            }
+            self.edge_width = Some(x);
+        }
+        if j["depth_bias_m"] != J::Null {
+            let x = j["depth_bias_m"].f()?;
+            if !x.is_finite() || !(-5.0..=5.0).contains(&x) {
+                return fail("depth_bias_m must be in -5..=5");
+            }
+            self.depth_bias_m = Some(x);
+        }
+        if j["alpha_bands"] != J::Null {
+            let b = j["alpha_bands"].numbers::<3>()?;
+            if b.iter()
+                .any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v))
+                || b[0] > b[1]
+                || b[1] > b[2]
+            {
+                return fail("alpha_bands must be 3 non-decreasing values in 0..=1");
+            }
+            self.alpha_bands = Some(b);
+        }
         self.npr.update(j)?;
+        if j["custom_shader"] != J::Null {
+            let cs = &j["custom_shader"];
+            let glsl_path = cs["glsl"].s()?;
+            if glsl_path.is_empty() {
+                return fail("custom_shader.glsl must not be empty");
+            }
+            let raw = std::fs::read(glsl_path)
+                .map_err(|e| format!("custom_shader.glsl '{glsl_path}': {e}"))?;
+            if raw.len() > 256 * 1024 {
+                return fail(&format!(
+                    "custom_shader.glsl '{glsl_path}' exceeds 256 KiB limit"
+                ));
+            }
+            let src = std::str::from_utf8(&raw)
+                .map_err(|_| format!("custom_shader.glsl '{glsl_path}' is not valid UTF-8"))?;
+            for banned in [
+                "#version",
+                "GL_ARB_bindless_texture",
+                "GL_NV_bindless_texture",
+                "GL_ARB_shader_image_load_store",
+                "imageStore",
+                "atomicCounter",
+            ] {
+                if src.contains(banned) {
+                    return fail(&format!(
+                        "custom_shader.glsl '{glsl_path}' contains forbidden directive/token '{banned}'"
+                    ));
+                }
+            }
+            if !src.contains("shade_custom") {
+                return fail(&format!(
+                    "custom_shader.glsl '{glsl_path}' must define vec4 shade_custom()"
+                ));
+            }
+            let blend = match cs["blend"].s().unwrap_or("alpha") {
+                "opaque" => CustomBlend::Opaque,
+                "alpha" => CustomBlend::Alpha,
+                "add" => CustomBlend::Add,
+                other => {
+                    return fail(&format!(
+                        "custom_shader.blend must be opaque, alpha, or add; got '{other}'"
+                    ));
+                }
+            };
+            let depth_write = if cs["depth_write"] != J::Null {
+                cs["depth_write"].flag()?
+            } else {
+                blend == CustomBlend::Opaque
+            };
+            let mut uniforms = BTreeMap::new();
+            if cs["uniforms"] != J::Null {
+                for (uname, uval) in cs["uniforms"].obj()? {
+                    validate_custom_uniform_name(uname)?;
+                    uniforms.insert(uname.clone(), CustomUniformVal::parse(uval)?);
+                }
+            }
+            let mut textures: [Option<String>; 4] = [None, None, None, None];
+            match &cs["textures"] {
+                J::Null => {}
+                J::Arr(arr) => {
+                    if arr.len() > 4 {
+                        return fail("custom_shader.textures supports at most 4 textures");
+                    }
+                    for (idx, v) in arr.iter().enumerate() {
+                        let p = v.s()?;
+                        if p.is_empty() {
+                            return fail("custom_shader texture path must not be empty");
+                        }
+                        textures[idx] = Some(p.to_owned());
+                    }
+                }
+                J::Obj(map) => {
+                    if map.len() > 4 {
+                        return fail("custom_shader.textures supports at most 4 textures");
+                    }
+                    let mut unnamed = Vec::new();
+                    for (k, v) in map {
+                        let p = v.s()?;
+                        if p.is_empty() {
+                            return fail("custom_shader texture path must not be empty");
+                        }
+                        let slot_opt = match k.as_str() {
+                            "0" | "u_tex0" => Some(0usize),
+                            "1" | "u_tex1" => Some(1usize),
+                            "2" | "u_tex2" => Some(2usize),
+                            "3" | "u_tex3" => Some(3usize),
+                            _ => None,
+                        };
+                        if let Some(slot) = slot_opt {
+                            if textures[slot].is_some() {
+                                return fail(&format!(
+                                    "duplicate custom_shader texture slot {slot}"
+                                ));
+                            }
+                            textures[slot] = Some(p.to_owned());
+                        } else {
+                            unnamed.push(p.to_owned());
+                        }
+                    }
+                    for p in unnamed {
+                        let Some(empty) = textures.iter_mut().find(|s| s.is_none()) else {
+                            return fail("custom_shader.textures exceeds 4 slots");
+                        };
+                        *empty = Some(p);
+                    }
+                }
+                _ => return fail("custom_shader.textures must be object or array"),
+            }
+            self.custom_shader = Some(CustomShaderSpec {
+                source_path: glsl_path.to_owned(),
+                source: src.to_owned(),
+                blend,
+                depth_write,
+                uniforms,
+                textures,
+            });
+        }
         Ok(())
     }
     pub(super) fn apply(&self, surface: &mut Surface, p: V, n: &mut V) {

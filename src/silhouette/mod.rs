@@ -63,6 +63,7 @@ mod tests {
             defaults: vec![],
             targets: vec![],
             normals: vec![],
+            colors: vec![],
             uv: vec![],
             material: None,
             double_sided: false,

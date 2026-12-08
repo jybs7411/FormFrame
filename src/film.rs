@@ -52,6 +52,7 @@ pub struct Film {
     contact: bool,
     pub floor: bool,
     pub floor_y: Option<f64>,
+    pub floor_color: Option<[f64; 3]>,
     pub pbr: bool,
     pub tone: bool,
     agx: bool,
@@ -496,6 +497,17 @@ impl Film {
             }
             _ => return fail("invalid god_rays value"),
         };
+        let floor_color = if j["floor_color"] != J::Null {
+            let c = j["floor_color"].numbers::<3>()?;
+            if c.iter()
+                .any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v))
+            {
+                return fail("floor_color components must be in 0..=1");
+            }
+            Some(c)
+        } else {
+            None
+        };
         Ok(Self {
             ss,
             shadow: if shadows {
@@ -511,6 +523,7 @@ impl Film {
                 shadows && matches!(j["lighting"].s().unwrap_or("studio"), "studio" | "dramatic"),
             )?,
             floor_y: j["floor_y"].f().ok(),
+            floor_color,
             pbr,
             tone,
             agx,

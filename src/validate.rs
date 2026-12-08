@@ -119,6 +119,7 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
         "timing",
         "config",
         "thresholds",
+        "contacts",
     ] {
         if (k == "cameras" && op == "start")
             || (k == "audio" && op == "shot" && crate::shot::tracks_only(j))
@@ -153,6 +154,7 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
         .chain(j["audio_tracks"].list()?)
         .chain(j["vfx_trails"].list()?)
         .chain(j["vfx_particles"].list()?)
+        .chain(j["material_overrides"].list()?)
         .chain(j["attach"].list()?)
         .chain(j["cuts"].list()?)
         .chain(std::iter::once(&j["layer"]))
@@ -160,6 +162,8 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
     {
         for (src, key) in [
             (c, "texture"),
+            (c, "erosion_map"),
+            (c, "back_texture"),
             (c, "video"),
             (c, "audio"),
             (c, "model"),
@@ -168,6 +172,45 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
         ] {
             if let Ok(p) = src[key].s() {
                 paths.push((format!("comparison {key} missing: {p}"), p.to_owned()));
+            }
+        }
+        if c["custom_shader"] != J::Null {
+            let cs = &c["custom_shader"];
+            if let Ok(p) = cs["glsl"].s() {
+                paths.push((format!("custom_shader.glsl missing: {p}"), p.to_owned()));
+            }
+            match &cs["textures"] {
+                J::Arr(arr) => {
+                    for v in arr {
+                        if let Ok(p) = v.s() {
+                            paths.push((
+                                format!("custom_shader texture missing: {p}"),
+                                p.to_owned(),
+                            ));
+                        }
+                    }
+                }
+                J::Obj(map) => {
+                    for v in map.values() {
+                        if let Ok(p) = v.s() {
+                            paths.push((
+                                format!("custom_shader texture missing: {p}"),
+                                p.to_owned(),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for actor in std::iter::once(j).chain(j["actors"].list()?) {
+        if actor["mesh_sequence"] != J::Null
+            && crate::batch::dependencies(&actor["mesh_sequence"]).is_empty()
+        {
+            for p in crate::shot::expand_mesh_sequence(&actor["mesh_sequence"])? {
+                let s = p.to_string_lossy().into_owned();
+                paths.push((format!("mesh_sequence missing: {s}"), s));
             }
         }
     }
@@ -269,6 +312,9 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
             if e["pos"] == J::Null && e["attach"] == J::Null && e["trigger"] == J::Null {
                 return fail("particle needs pos, attach, or trigger");
             }
+            if e["kind"].s().ok() == Some("mesh") && e["model"] == J::Null {
+                return fail("mesh particle requires model");
+            }
         }
         for item in j["vfx_trails"]
             .list()?
@@ -305,6 +351,10 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
             && crate::batch::dependencies(&j["material_overrides"]).is_empty()
         {
             crate::material::Materials::validate_overrides(j)?;
+        }
+        if j["vfx_fluid_2d"] != J::Null && crate::batch::dependencies(&j["vfx_fluid_2d"]).is_empty()
+        {
+            crate::fluid2d::FluidSystem::parse(j, &|_, _| Ok(None))?;
         }
         if crate::shot::tracks_only(j) {
             if j["camera_out"] == J::Null

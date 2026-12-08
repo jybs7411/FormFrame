@@ -30,6 +30,135 @@ fn opposite(name: &str) -> Option<String> {
     None
 }
 
+/// Resample pose sequence according to piecewise-linear `[source_frame, output_frame]` pairs.
+fn retime_poses(m: &Model, poses: &[Vec<Tr>], spec: &J) -> R<Vec<Vec<Tr>>> {
+    let n = poses.len();
+    let mut keys: Vec<[f64; 2]> = Vec::new();
+    for item in spec.items()? {
+        let p = item.numbers::<2>()?;
+        if !p[0].is_finite() || !p[1].is_finite() || p[0] < 0.0 || p[1] < 0.0 {
+            return fail("retime frames must be non-negative");
+        }
+        if p[0] > (n.saturating_sub(1)) as f64 + 1e-6 {
+            return fail("retime source frame outside clip range");
+        }
+        if let Some(prev) = keys.last()
+            && (p[0] <= prev[0] || p[1] <= prev[1])
+        {
+            return fail("retime pairs must strictly increase");
+        }
+        keys.push(p);
+    }
+    if keys.len() < 2 {
+        return fail("retime requires at least two [source, output] pairs");
+    }
+    if keys[0][1] > 0.0 && keys[0][0] > 0.0 {
+        keys.insert(0, [0.0, 0.0]);
+    }
+    let last_out = keys.last().unwrap()[1].round() as usize;
+    let new_n = last_out + 1;
+    if new_n < 2 || new_n > 36001 || new_n.saturating_mul(m.rest.len()) > 1_000_000 {
+        return fail("retimed clip exceeds pose budget");
+    }
+    let mut out = Vec::with_capacity(new_n);
+    for f in 0..new_n {
+        let of = f as f64;
+        let src_f = if of <= keys[0][1] {
+            keys[0][0]
+        } else if of >= keys.last().unwrap()[1] {
+            keys.last().unwrap()[0]
+        } else {
+            let idx = keys
+                .partition_point(|k| k[1] <= of)
+                .clamp(1, keys.len() - 1);
+            let (a, b) = (keys[idx - 1], keys[idx]);
+            let u = ((of - a[1]) / (b[1] - a[1]).max(1e-9)).clamp(0.0, 1.0);
+            a[0] + (b[0] - a[0]) * u
+        };
+        let lo = (src_f.floor() as usize).min(n - 1);
+        let hi = (lo + 1).min(n - 1);
+        let u = (src_f - lo as f64).clamp(0.0, 1.0);
+        let mut frame = Vec::with_capacity(m.rest.len());
+        for j in 0..m.rest.len() {
+            frame.push(blend(poses[lo][j], poses[hi][j], u));
+        }
+        out.push(frame);
+    }
+    Ok(out)
+}
+
+/// Apply Gaussian quaternion smoothing over targeted frame spans and bones while protecting impact frames.
+fn apply_smooth_spans(m: &Model, poses: &mut [Vec<Tr>], spans: &J) -> R<()> {
+    use std::collections::BTreeSet;
+    let n = poses.len();
+    for sp in spans.list()? {
+        let (from, to) = range(sp, n)?;
+        let sigma = sp["sigma"].opt_f(1.4)?;
+        if !(0.1..=12.0).contains(&sigma) {
+            return fail("smooth_spans sigma must be within 0.1..=12.0");
+        }
+        let margin = sp["hit_protect_margin"].opt_u(1)?;
+        if margin > 10 {
+            return fail("hit_protect_margin must be 0..=10");
+        }
+        let mut protected = BTreeSet::new();
+        for hf in sp["hit_protect_frames"].list()? {
+            let f = hf.u()?;
+            if f < n {
+                for k in f.saturating_sub(margin)..=(f + margin).min(n - 1) {
+                    protected.insert(k);
+                }
+            }
+        }
+        let targets: Vec<usize> = if let Ok(bname) = sp["bone"].s() {
+            vec![m.id(bname)?]
+        } else {
+            (0..m.rest.len()).collect()
+        };
+        let radius = (sigma * 3.0).ceil() as usize;
+        let span_len = to - from;
+        for id in targets {
+            let input: Vec<Q> = poses.iter().map(|p| p[id].q).collect();
+            let mut filtered = Vec::with_capacity(n);
+            for i in 0..n {
+                let mut xyz = V::default();
+                let mut w = 0.0;
+                for k in i.saturating_sub(radius)..=(i + radius).min(n - 1) {
+                    let sign = if input[i].dot(input[k]) < 0.0 {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    let weight = sign * (-0.5 * (k.abs_diff(i) as f64 / sigma).powi(2)).exp();
+                    xyz = xyz + input[k].0 * weight;
+                    w += input[k].1 * weight;
+                }
+                filtered.push(Q(xyz, w).unit());
+            }
+            for i in from..=to {
+                if protected.contains(&i) {
+                    continue;
+                }
+                let mut q = filtered[i];
+                if let Some(&anchor) = protected.iter().min_by_key(|&&p| i.abs_diff(p)) {
+                    let dist = i.abs_diff(anchor) as f64;
+                    let weight = (-0.5 * (dist / sigma).powi(2)).exp();
+                    q = (Q::default().slerp(input[anchor] * filtered[anchor].inv(), weight) * q)
+                        .unit();
+                }
+                let edge_w = if span_len >= 4 {
+                    let edge = (i.abs_diff(from).min(i.abs_diff(to)) + 1) as f64;
+                    (edge / 2.0).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                poses[i][id].q = input[i].slerp(q, edge_w).unit();
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn metadata(src: &J, clip: &Clip, n: usize, fps: f64) -> R<(J, J)> {
     let mut events = src["extras"]["formframe_events"].clone();
     let mut qa = clip.qa.clone();
@@ -178,6 +307,10 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
             })
             .collect()
     };
+    if j["retime"] != J::Null {
+        poses = retime_poses(m, &poses, &j["retime"])?;
+        applied.push(st("retime"));
+    }
     let n = poses.len();
     let mut warnings = vec![];
     let layer = &j["layer"];
@@ -301,6 +434,10 @@ pub fn edit(m: &Model, j: &J) -> R<J> {
         if crate::micro_motion::apply_look_at(m, &roles, &mut poses, fps, &j["look_at"])? {
             applied.push(st("look_at"));
         }
+    }
+    if !j["smooth_spans"].list()?.is_empty() {
+        apply_smooth_spans(m, &mut poses, &j["smooth_spans"])?;
+        applied.push(st("smooth_spans"));
     }
     let (mut events, mut qa) = match (&src_clip, src_anim) {
         (Some(clip), Some(src)) => metadata(src, clip, n, fps)?,
