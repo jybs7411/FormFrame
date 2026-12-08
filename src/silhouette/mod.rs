@@ -9,7 +9,9 @@ mod solver;
 mod stabilize;
 pub use calibrate::calibrate;
 pub use fit::fit;
-pub(crate) use mask::{Reference, calibration, foreground, pyramid, raster};
+pub(crate) use mask::{
+    Reference, calibration, dist_map_wh, foreground, iou, packed, pyramid, raster,
+};
 pub use parts::Anatomy;
 pub use report::Report;
 #[cfg(test)]

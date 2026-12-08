@@ -113,6 +113,15 @@
     },
     {
       "$ref": "#/$defs/op_motion-sheet"
+    },
+    {
+      "$ref": "#/$defs/op_mesh-qa"
+    },
+    {
+      "$ref": "#/$defs/op_shape-diff"
+    },
+    {
+      "$ref": "#/$defs/op_mesh-polish"
     }
   ],
   "$defs": {
@@ -883,6 +892,19 @@
         "dof": {
           "$ref": "#/$defs/film_dof"
         },
+        "passes": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "rgb",
+              "zebra",
+              "curvature"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true
+        },
         "op": {
           "const": "start"
         },
@@ -966,7 +988,8 @@
         "tonemap_mode": {
           "enum": [
             "aces",
-            "agx"
+            "agx",
+            "hable"
           ]
         },
         "color_balance": {
@@ -977,6 +1000,12 @@
         },
         "grain": {
           "$ref": "#/$defs/film_grain"
+        },
+        "lens": {
+          "$ref": "#/$defs/film_lens"
+        },
+        "atmosphere": {
+          "$ref": "#/$defs/film_atmosphere"
         },
         "contact_shadows": {
           "type": "boolean"
@@ -1008,6 +1037,16 @@
         "textures": {
           "type": "integer",
           "minimum": 0
+        },
+        "passes": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "rgb",
+              "zebra",
+              "curvature"
+            ]
+          }
         },
         "height_fraction": {
           "type": "number"
@@ -2327,6 +2366,19 @@
         "dof": {
           "$ref": "#/$defs/film_dof"
         },
+        "passes": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "rgb",
+              "zebra",
+              "curvature"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true
+        },
         "op": {
           "const": "compare"
         },
@@ -2632,7 +2684,8 @@
         "tonemap_mode": {
           "enum": [
             "aces",
-            "agx"
+            "agx",
+            "hable"
           ]
         },
         "color_balance": {
@@ -2643,6 +2696,12 @@
         },
         "grain": {
           "$ref": "#/$defs/film_grain"
+        },
+        "lens": {
+          "$ref": "#/$defs/film_lens"
+        },
+        "atmosphere": {
+          "$ref": "#/$defs/film_atmosphere"
         },
         "contact_shadows": {
           "type": "boolean"
@@ -2806,6 +2865,19 @@
         "dof": {
           "$ref": "#/$defs/film_dof"
         },
+        "passes": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "rgb",
+              "zebra",
+              "curvature"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true
+        },
         "op": {
           "const": "sheet"
         },
@@ -2901,7 +2973,8 @@
         "tonemap_mode": {
           "enum": [
             "aces",
-            "agx"
+            "agx",
+            "hable"
           ]
         },
         "color_balance": {
@@ -2912,6 +2985,12 @@
         },
         "grain": {
           "$ref": "#/$defs/film_grain"
+        },
+        "lens": {
+          "$ref": "#/$defs/film_lens"
+        },
+        "atmosphere": {
+          "$ref": "#/$defs/film_atmosphere"
         },
         "contact_shadows": {
           "type": "boolean"
@@ -4818,7 +4897,14 @@
                         "beat-detect",
                         "silhouette-fit",
                         "calibrate-camera",
-                        "edit"
+                        "edit",
+                        "mesh-qa",
+                        "shape-diff",
+                        "mesh-polish",
+                        "rig",
+                        "framing-qa",
+                        "undo",
+                        "motion-sheet"
                       ]
                     },
                     "async": {
@@ -6226,11 +6312,13 @@
               "depth",
               "normal",
               "mask",
-              "pose2d"
+              "pose2d",
+              "zebra",
+              "curvature"
             ]
           },
           "minItems": 0,
-          "maxItems": 6,
+          "maxItems": 8,
           "uniqueItems": true
         },
         "frame": {
@@ -6448,7 +6536,8 @@
         "tonemap_mode": {
           "enum": [
             "aces",
-            "agx"
+            "agx",
+            "hable"
           ]
         },
         "color_balance": {
@@ -6459,6 +6548,12 @@
         },
         "grain": {
           "$ref": "#/$defs/film_grain"
+        },
+        "lens": {
+          "$ref": "#/$defs/film_lens"
+        },
+        "atmosphere": {
+          "$ref": "#/$defs/film_atmosphere"
         },
         "contact_shadows": {
           "type": "boolean"
@@ -6937,6 +7032,15 @@
           },
           "minItems": 2,
           "maxItems": 2
+        },
+        "terrain": {
+          "$ref": "#/$defs/shot_terrain"
+        },
+        "instances": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/shot_instance_group"
+          }
         }
       },
       "required": [
@@ -7059,11 +7163,13 @@
               "depth",
               "normal",
               "mask",
-              "pose2d"
+              "pose2d",
+              "zebra",
+              "curvature"
             ]
           },
           "minItems": 0,
-          "maxItems": 6,
+          "maxItems": 8,
           "uniqueItems": true
         },
         "outputs": {
@@ -7333,7 +7439,9 @@
             "enum": [
               "base_color",
               "normal",
-              "ao"
+              "ao",
+              "curvature",
+              "cavity"
             ]
           },
           "minItems": 1,
@@ -7357,6 +7465,42 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 16
+        },
+        "edge_wear": {
+          "type": "object",
+          "properties": {
+            "strength": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "roughness_delta": {
+              "type": "number",
+              "minimum": -0.5,
+              "maximum": 0.5
+            },
+            "metallic_delta": {
+              "type": "number",
+              "minimum": -0.5,
+              "maximum": 0.5
+            },
+            "highlight_tint": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "minItems": 3,
+              "maxItems": 3
+            },
+            "cavity_occlusion": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          },
+          "additionalProperties": false
         },
         "export_pngs": {
           "type": "boolean"
@@ -7395,11 +7539,17 @@
             "enum": [
               "base_color",
               "normal",
-              "ao"
+              "ao",
+              "curvature",
+              "cavity",
+              "metallic_roughness"
             ]
           },
           "minItems": 1,
           "uniqueItems": true
+        },
+        "edge_wear_applied": {
+          "type": "boolean"
         },
         "coverage_pct": {
           "type": "number"
@@ -8858,6 +9008,107 @@
       "required": [],
       "additionalProperties": false
     },
+    "film_lens": {
+      "type": "object",
+      "properties": {
+        "motion_blur": {
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 8
+            },
+            {
+              "type": "object",
+              "properties": {
+                "shutter": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 8
+                },
+                "samples": {
+                  "type": "integer",
+                  "minimum": 4,
+                  "maximum": 32
+                },
+                "max_px": {
+                  "type": "number",
+                  "minimum": 1,
+                  "maximum": 128
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "halation": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "distortion": {
+          "type": "number",
+          "minimum": -0.5,
+          "maximum": 0.5
+        },
+        "anamorphic_streaks": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "anamorphic_ghosts": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "dof_anamorphic": {
+          "type": "number",
+          "minimum": 0.25,
+          "maximum": 1
+        },
+        "edge_blur": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 24
+        },
+        "grade": {
+          "type": "object",
+          "properties": {
+            "split_tone": {
+              "type": "boolean"
+            },
+            "warm_highlights": {
+              "$ref": "#/$defs/film_linear_rgb"
+            },
+            "cool_shadows": {
+              "$ref": "#/$defs/film_linear_rgb"
+            },
+            "shadow_strength": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "black_lift": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 0.1
+            },
+            "contrast": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "saturation": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 2
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "material_override": {
       "type": "object",
       "properties": {
@@ -8881,7 +9132,10 @@
             "weathered_wall",
             "brushed_metal",
             "painted_metal",
-            "building_facade"
+            "building_facade",
+            "weathered_metal",
+            "terrain",
+            "foliage"
           ]
         },
         "color": {
@@ -8929,6 +9183,11 @@
         "dado_height": {
           "type": "number",
           "minimum": 0
+        },
+        "glint_cap": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 32
         },
         "cel_ramp": {
           "$ref": "#/$defs/npr_cel_ramp"
@@ -10387,7 +10646,7 @@
     },
     "look_preset": {
       "type": "string",
-      "description": "Declarative render preset expanded into default film/lighting fields (any explicit field overrides preset defaults). Includes PBR presets (studio_pbr, cinematic_agx, night_interior, daylight_exterior, clay_turntable, preview_fast) and NPR presets (ink_wash_drama, stylized_cel, dark_fantasy_rim).",
+      "description": "Declarative render preset expanded into default film/lighting fields (any explicit field overrides preset defaults). Includes PBR/diagnostic presets (studio_pbr, cinematic_agx, night_interior, daylight_exterior, clay_turntable, preview_fast, modeling_catchlight), cinematic lens presets (cine_golden_hour, cine_anamorphic, cine_storm), and NPR presets (ink_wash_drama, stylized_cel, dark_fantasy_rim).",
       "enum": [
         "studio_pbr",
         "cinematic_agx",
@@ -10395,6 +10654,11 @@
         "daylight_exterior",
         "clay_turntable",
         "preview_fast",
+        "modeling_catchlight",
+        "cine_golden_hour",
+        "cine_anamorphic",
+        "cine_storm",
+        "cine_epic_exterior",
         "ink_wash_drama",
         "stylized_cel",
         "dark_fantasy_rim"
@@ -10520,6 +10784,145 @@
         }
       ]
     },
+    "film_atmosphere": {
+      "type": "object",
+      "properties": {
+        "sun_elevation_deg": { "type": "number", "minimum": -5, "maximum": 90 },
+        "sun_azimuth_deg": { "type": "number", "minimum": -360, "maximum": 360 },
+        "haze_density": { "type": "number", "minimum": 0, "maximum": 0.05 },
+        "height_fog_density": { "type": "number", "minimum": 0, "maximum": 0.1 },
+        "height_fog_falloff": { "type": "number", "minimum": 0.001, "maximum": 2 },
+        "height_fog_base_y": { "type": "number" },
+        "volumetric_scatter": { "type": "number", "minimum": 0, "maximum": 4 },
+        "clouds": {
+          "oneOf": [
+            { "type": "boolean" },
+            {
+              "type": "object",
+              "properties": {
+                "coverage": { "type": "number", "minimum": 0, "maximum": 1 },
+                "erosion": { "type": "number", "minimum": 0, "maximum": 1 },
+                "alto": { "type": "number", "minimum": 0, "maximum": 1 },
+                "cirrus": { "type": "number", "minimum": 0, "maximum": 1 },
+                "storm": { "type": "number", "minimum": 0, "maximum": 1 },
+                "shadow_strength": { "type": "number", "minimum": 0, "maximum": 1 },
+                "seed": { "type": "number" },
+                "speed": { "type": "number", "minimum": 0, "maximum": 100 }
+              },
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "shot_terrain": {
+      "oneOf": [
+        { "type": "boolean" },
+        {
+          "type": "object",
+          "properties": {
+            "preset": { "enum": ["alpine", "canyon", "valley", "dunes"] },
+            "radius": { "type": "number", "minimum": 10, "maximum": 30000 },
+            "rings": { "type": "integer", "minimum": 12, "maximum": 220 },
+            "sectors": { "type": "integer", "minimum": 24, "maximum": 256 },
+            "height": { "type": "number", "minimum": 0, "maximum": 4000 },
+            "flat_radius": { "type": "number", "minimum": 0, "maximum": 2000 },
+            "base_y": { "type": "number" },
+            "seed": { "type": "number" },
+            "ridge_power": { "type": "number", "minimum": 1, "maximum": 4 },
+            "strata": { "type": "number", "minimum": 0, "maximum": 1 },
+            "snow_line": { "type": "number", "minimum": 0, "maximum": 5000 },
+            "ground_color": { "$ref": "#/$defs/film_linear_rgb" },
+            "rock_color": { "$ref": "#/$defs/film_linear_rgb" },
+            "bake_shadows": { "type": "boolean" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "shot_instance_transform": {
+      "type": "object",
+      "properties": {
+        "pos": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "rot_deg": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "scale": {
+          "oneOf": [
+            { "type": "number", "exclusiveMinimum": 0 },
+            {
+              "type": "array",
+              "items": { "type": "number", "exclusiveMinimum": 0 },
+              "minItems": 3,
+              "maxItems": 3
+            }
+          ]
+        },
+        "tint": { "$ref": "#/$defs/film_linear_rgb" }
+      },
+      "required": ["pos"],
+      "additionalProperties": false
+    },
+    "shot_instance_group": {
+      "type": "object",
+      "properties": {
+        "model": { "type": "string", "minLength": 1 },
+        "material_overrides": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/material_override" }
+        },
+        "wind_sway": { "type": "number", "minimum": 0, "maximum": 2 },
+        "crown_shadow": { "type": "boolean" },
+        "cast_shadows": { "type": "boolean" },
+        "transforms": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/shot_instance_transform" }
+        },
+        "scatter": {
+          "type": "object",
+          "properties": {
+            "count": { "type": "integer", "minimum": 1, "maximum": 50000 },
+            "radius": { "type": "number", "minimum": 0.5, "maximum": 20000 },
+            "min_radius": { "type": "number", "minimum": 0, "maximum": 20000 },
+            "center": {
+              "type": "array",
+              "items": { "type": "number" },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "seed": { "type": "number" },
+            "scale_range": {
+              "type": "array",
+              "items": { "type": "number", "exclusiveMinimum": 0 },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "yaw_random": { "type": "boolean" },
+            "tilt_deg": { "type": "number", "minimum": 0, "maximum": 45 },
+            "align_to_terrain": { "type": "boolean" },
+            "min_slope_deg": { "type": "number", "minimum": 0, "maximum": 90 },
+            "max_slope_deg": { "type": "number", "minimum": 0, "maximum": 90 },
+            "min_height": { "type": "number" },
+            "max_height": { "type": "number" },
+            "tint_lo": { "$ref": "#/$defs/film_linear_rgb" },
+            "tint_hi": { "$ref": "#/$defs/film_linear_rgb" }
+          },
+          "required": ["count"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["model"],
+      "additionalProperties": false
+    },
     "material_preset": {
       "type": "string",
       "description": "Declarative PBR procedural material preset for material_overrides (any explicit shader/color/scalar field overrides preset defaults).",
@@ -10535,7 +10938,9 @@
         "clear_glass",
         "frosted_glass",
         "mirror",
-        "matte_fabric"
+        "matte_fabric",
+        "hero_metal",
+        "foliage"
       ]
     },
     "mesh_health_report": {
@@ -10763,6 +11168,296 @@
         "render_ms"
       ],
       "additionalProperties": false
+    },
+    "op_mesh-qa": {
+      "type": "object",
+      "properties": {
+        "op": { "const": "mesh-qa" },
+        "model": { "type": "string" },
+        "stage": { "type": "integer", "minimum": 1, "maximum": 4 },
+        "style": { "enum": ["hard_surface", "organic", "stylized"] },
+        "razor_angle_deg": { "type": "number", "minimum": 1, "maximum": 179 },
+        "compact": { "type": "boolean" },
+        "output_json": { "type": "string" },
+        "dry_run": { "type": "boolean" },
+        "async": { "type": "boolean" }
+      },
+      "required": ["op", "model"],
+      "additionalProperties": false
+    },
+    "result_mesh-qa": {
+      "type": "object",
+      "properties": {
+        "ok": { "type": "boolean" },
+        "op": { "const": "mesh-qa" },
+        "passed": { "type": "boolean" },
+        "summary": { "type": "string" },
+        "style": { "type": "string" },
+        "razor_angle_deg": { "type": "number" },
+        "topology": { "type": "object" },
+        "edge_finish": { "type": "object" },
+        "surface_flow": { "type": "object" },
+        "detail_hierarchy": { "type": "object" },
+        "uv_qa": { "type": "object" },
+        "gate": { "type": "object" },
+        "failed_checks": { "type": "array", "items": { "type": "string" } },
+        "suggested_patches": { "type": "array", "items": { "type": "object" } }
+      },
+      "required": ["ok", "op", "passed", "summary"],
+      "additionalProperties": false
+    },
+    "op_shape-diff": {
+      "type": "object",
+      "properties": {
+        "op": { "const": "shape-diff" },
+        "model": { "type": "string" },
+        "reference": {
+          "oneOf": [
+            { "type": "string" },
+            {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "view": {
+                    "enum": ["front", "back", "left", "right", "side", "top", "three_quarter", "q45", "game"]
+                  },
+                  "image": { "type": "string" },
+                  "camera": { "$ref": "#/$defs/camera_rig" }
+                },
+                "required": ["view", "image"],
+                "additionalProperties": false
+              }
+            }
+          ]
+        },
+        "camera": { "$ref": "#/$defs/camera_rig" },
+        "auto_align": { "type": "boolean" },
+        "bg_mode": { "enum": ["auto", "alpha", "border", "chroma", "bilinear"] },
+        "bg_threshold": { "type": "number", "exclusiveMinimum": 0, "maximum": 255 },
+        "bg_color": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0, "maximum": 255 },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "axis": { "enum": ["x", "y", "z"] },
+        "slices": { "type": "integer", "minimum": 4, "maximum": 128 },
+        "output_overlay": { "type": "string" },
+        "compact": { "type": "boolean" },
+        "output_json": { "type": "string" },
+        "dry_run": { "type": "boolean" },
+        "async": { "type": "boolean" }
+      },
+      "required": ["op", "model", "reference"],
+      "additionalProperties": false
+    },
+    "result_shape-diff": {
+      "type": "object",
+      "properties": {
+        "ok": { "type": "boolean" },
+        "op": { "const": "shape-diff" },
+        "passed": { "type": "boolean" },
+        "summary": { "type": "string" },
+        "axis": { "type": "string" },
+        "silhouette_iou": { "type": "number" },
+        "contour_chamfer_px": { "type": "number" },
+        "aspect_ratio_err_pct": { "type": "number" },
+        "internal_edge_match": { "type": "number" },
+        "slice_errors": { "type": "array", "items": { "type": "object" } },
+        "views": { "type": "array", "items": { "type": "object" } },
+        "suggested_patches": { "type": "array", "items": { "type": "object" } },
+        "output_overlay": { "type": "string" }
+      },
+      "required": ["ok", "op", "passed", "summary", "silhouette_iou"],
+      "additionalProperties": false
+    },
+    "op_mesh-polish": {
+      "type": "object",
+      "properties": {
+        "op": { "const": "mesh-polish" },
+        "model": { "type": "string" },
+        "output": { "type": "string" },
+        "mode": { "enum": ["auto", "edge_bevel", "sdf_fillet"], "default": "auto" },
+        "angle_deg": { "type": "number", "minimum": 5, "maximum": 170, "default": 45 },
+        "bevel_radius": { "type": "number", "exclusiveMinimum": 0 },
+        "segments": { "type": "integer", "minimum": 1, "maximum": 4, "default": 2 },
+        "sdf_resolution": { "type": "integer", "minimum": 24, "maximum": 128, "default": 56 },
+        "taubin_iters": { "type": "integer", "minimum": 0, "maximum": 12, "default": 4 },
+        "part_rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "match": { "type": "string", "minLength": 1 },
+              "mode": { "enum": ["auto", "edge_bevel", "sdf_fillet"] },
+              "bevel_radius": { "type": "number", "exclusiveMinimum": 0 },
+              "segments": { "type": "integer", "minimum": 1, "maximum": 4 },
+              "angle_deg": { "type": "number", "minimum": 5, "maximum": 170 },
+              "preserve_sharp": { "type": "boolean" }
+            },
+            "required": ["match"],
+            "additionalProperties": false
+          }
+        },
+        "grooves": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": { "enum": ["plane_ring", "collar_groove", "line_groove"] },
+              "part": { "type": "string", "minLength": 1 },
+              "width": { "type": "number", "exclusiveMinimum": 0 },
+              "depth": { "type": "number", "exclusiveMinimum": 0 },
+              "profile": { "enum": ["v", "u", "square", "bevel"], "default": "v" },
+              "point": {
+                "type": "array",
+                "items": { "type": "number" },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "normal": {
+                "type": "array",
+                "items": { "type": "number" },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "center": {
+                "type": "array",
+                "items": { "type": "number" },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "axis": {
+                "type": "array",
+                "items": { "type": "number" },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "radius": { "type": "number", "minimum": 0 },
+              "radius_tol": { "type": "number", "exclusiveMinimum": 0 },
+              "start": {
+                "type": "array",
+                "items": { "type": "number" },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "end": {
+                "type": "array",
+                "items": { "type": "number" },
+                "minItems": 3,
+                "maxItems": 3
+              }
+            },
+            "required": ["kind", "width", "depth"],
+            "additionalProperties": false
+          }
+        },
+        "compact": { "type": "boolean" },
+        "output_json": { "type": "string" },
+        "dry_run": { "type": "boolean" },
+        "async": { "type": "boolean" }
+      },
+      "required": ["op", "model", "output"],
+      "additionalProperties": false
+    },
+    "result_mesh-polish": {
+      "type": "object",
+      "properties": {
+        "ok": { "type": "boolean" },
+        "op": { "const": "mesh-polish" },
+        "passed": { "type": "boolean" },
+        "summary": { "type": "string" },
+        "mode": { "type": "string" },
+        "output": { "type": "string" },
+        "faces_before": { "type": "integer", "minimum": 0 },
+        "faces_after": { "type": "integer", "minimum": 0 },
+        "razor_edge_ratio_before": { "type": "number" },
+        "razor_edge_ratio_after": { "type": "number" },
+        "watertight": { "type": "boolean" },
+        "shading_pinch_count": { "type": "integer", "minimum": 0 },
+        "sliver_face_ratio": { "type": "number" },
+        "grooves_applied": { "type": "integer", "minimum": 0 },
+        "parts": { "type": "array", "items": { "type": "object" } }
+      },
+      "required": ["ok", "op", "passed", "summary", "output"],
+      "additionalProperties": false
+    }
+  },
+  "x-workflows": {
+    "master_modeling": {
+      "title": "5-Stage Closed-Loop Master Modeling Workflow",
+      "description": "Quantitative & visual modeling pipeline preventing un-beveled CSG razor edges, boolean pinches, raw part clipping, and uneven texel density.",
+      "stages": [
+        {
+          "stage": 1,
+          "name": "Blockout & Silhouette Match",
+          "ops": ["forma", "mesh-qa", "shape-diff"],
+          "pass_criteria": {
+            "watertight": true,
+            "floating_islands": 0,
+            "silhouette_iou": ">= 0.85",
+            "aspect_ratio_err_pct": "<= 12.0"
+          },
+          "action_on_fail": "AdjustFormaProportionsOrWelding"
+        },
+        {
+          "stage": 2,
+          "name": "Secondary Forms, Surface Flow & Proportions",
+          "ops": ["forma", "mesh-qa", "shot"],
+          "passes": ["rgb", "zebra"],
+          "pass_criteria": {
+            "sliver_face_ratio": "<= 0.03",
+            "secondary_plus_micro_pct": ">= 5.0"
+          },
+          "action_on_fail": "AddStructuralBreaksAndEliminateSlivers"
+        },
+        {
+          "stage": 3,
+          "name": "High-Poly Edge Polish, Grooves & Catch-Light QA",
+          "ops": ["mesh-polish", "mesh-qa", "shot"],
+          "look_preset": "modeling_catchlight",
+          "passes": ["rgb", "zebra", "curvature"],
+          "pass_criteria": {
+            "razor_edge_ratio_hard_surface": "<= 0.05",
+            "shading_pinch_count": 0,
+            "rest_pct": ">= 45.0"
+          },
+          "action_on_fail": "Run mesh-polish with part_rules differential bevels & parting grooves"
+        },
+        {
+          "stage": 4,
+          "name": "Game-Ready Retopo, UV Unwrap & PBR Texture Baking",
+          "ops": ["retopo", "bake-maps", "mesh-qa"],
+          "bake_maps": ["base_color", "normal", "ao", "curvature", "cavity"],
+          "pass_criteria": {
+            "watertight": true,
+            "uv_overlap_ratio": "<= 0.02",
+            "texel_density_cv": "<= 0.35",
+            "razor_edge_ratio_hard_surface": "<= 0.05"
+          },
+          "action_on_fail": "Increase retopo crease preservation or re-run unwrap_uv + pad_px bake"
+        },
+        {
+          "stage": 5,
+          "name": "Final Hero Lighting, Framing & Look-Dev Showcase",
+          "ops": ["framing-qa", "shot"],
+          "look_presets": ["cinematic_agx", "ink_wash_drama"],
+          "pass_criteria": {
+            "framing_qa_passed": true,
+            "visual_readability_passed": true
+          },
+          "action_on_fail": "Apply framing-qa suggested_patches before final high-quality export"
+        }
+      ],
+      "anti_programmer_art_rules": [
+        "Never ship un-beveled 90-degree CSG primitives (enforce Stage 3 razor_edge_ratio <= 5% via mesh-polish).",
+        "Enforce differential bevel hierarchy via part_rules (primary silhouette > secondary housing > preserve_sharp cutting blades).",
+        "Break raw part clipping intersections with procedural parting/collar grooves (plane_ring, collar_groove, line_groove).",
+        "Respect the 70:20:10 detail balance (rest_pct >= 45%) and validate surface continuity via zebra + curvature passes before final AgX/NPR shots."
+      ]
     }
   },
   "x-cli": {
@@ -10823,7 +11518,7 @@
         ]
       }
     },
-    "describe": "formframe tool describe --json",
+    "describe": "formframe tool index --json | formframe tool domain <domain> --json | formframe tool describe --op <op> [--fields a,b] --json | formframe tool template <op|workflow> --json (full legacy schema: formframe tool describe --json)",
     "call": "formframe <op>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--json] JOB.json|- ; formframe [<op>] --help",
     "dry_run": "formframe batch --dry-run --json manifest.json",
     "serve": "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]",

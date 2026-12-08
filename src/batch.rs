@@ -561,12 +561,22 @@ fn step_run(
         && !dry
         && let Ok(reference) = step["only_if_pass"].s()
     {
-        let status = done
+        let dep_res = &done
             .get(&reference[1..])
-            .ok_or("unknown conditional step")?["result"]["status"]
-            .s()
-            .unwrap_or("unknown");
-        if status != "pass" {
+            .ok_or("unknown conditional step")?["result"];
+        let passed =
+            dep_res["status"].s().ok() == Some("pass") || dep_res["passed"] == J::Bool(true);
+        if !passed {
+            let status = dep_res["status"]
+                .s()
+                .map(str::to_owned)
+                .unwrap_or_else(|_| {
+                    if dep_res["passed"] == J::Bool(false) {
+                        "fail".into()
+                    } else {
+                        "unknown".into()
+                    }
+                });
             let skip = obj([
                 ("id", st(&id)),
                 ("op", st(&op)),
@@ -620,7 +630,7 @@ fn step_run(
     };
     let mut files = vec![product.clone()];
     if op == "bake-maps" && step["export_pngs"] == J::Bool(true) {
-        for map in crate::bake::maps(&step)? {
+        for map in crate::bake::exported_maps(&step)? {
             files.push(crate::bake::png_path(&product, map));
         }
     }
@@ -632,6 +642,11 @@ fn step_run(
         let p = folder.join("sheets").join(format!("{id}.cameras.json"));
         step["cameras"] = pathval(&p);
         files.push(p)
+    }
+    if op == "shape-diff" && step["output_overlay"] != J::Null {
+        if let Ok(ov_p) = step["output_overlay"].s() {
+            files.push(std::path::PathBuf::from(ov_p));
+        }
     }
     if step["output_json"] != J::Null {
         return fail("batch assigns intermediate output paths");

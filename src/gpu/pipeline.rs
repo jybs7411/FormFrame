@@ -61,7 +61,7 @@ pub(crate) struct GpuFilmConfig {
     pub floor_color: Option<[f32; 3]>,
     pub pbr: bool,
     pub tone: bool,
-    pub agx: bool,
+    pub tone_mode: i32,
     pub transparent: bool,
     pub ssr: Option<f32>,
     pub ssgi: Option<f32>,
@@ -77,6 +77,8 @@ pub(crate) struct GpuFilmConfig {
     pub balance: Option<[[f32; 3]; 3]>,
     pub vignette: Option<[f32; 3]>,
     pub grain: Option<[f32; 2]>,
+    pub lens: Option<crate::film::LensConfig>,
+    pub atmosphere: Option<crate::film::AtmosphereConfig>,
     pub shading_flat: bool,
     pub shading_toon: bool,
     pub lighting_dramatic: bool,
@@ -118,6 +120,16 @@ pub(crate) struct GpuMeshStatic {
     pub uv0: Vec<[f32; 2]>,
     pub uv1: Vec<[f32; 2]>,
     pub colors: Vec<[f32; 4]>,
+    pub static_pos_norms: Option<Vec<[f32; 6]>>,
+}
+
+pub(crate) struct GpuInstanceGroupStatic {
+    pub meshes: Vec<GpuMeshStatic>,
+    pub instances: Vec<[f32; 20]>,
+    pub wind_sway: f32,
+    pub crown_shadow: bool,
+    pub cast_shadows: bool,
+    pub crown_center_ext: [f32; 4],
 }
 
 pub(crate) struct GpuShotSetup {
@@ -134,6 +146,8 @@ pub(crate) struct GpuShotSetup {
     pub radius: f32,
     pub default_floor_y: f32,
     pub meshes: Vec<GpuMeshStatic>,
+    pub terrain_mesh_ids: Vec<usize>,
+    pub instance_groups: Vec<GpuInstanceGroupStatic>,
     pub gltf_textures: Vec<(usize, usize, usize, usize, Vec<u8>)>,
     pub vfx_textures: Vec<(usize, usize, usize, Vec<u8>)>,
     pub custom_shaders: Vec<(usize, usize, CustomShaderSpec)>,
@@ -244,6 +258,7 @@ pub(crate) struct GpuFrameInput {
     pub frame: usize,
     pub time: f32,
     pub view: crate::shot::View,
+    pub prev_view: Option<crate::shot::View>,
     pub lights: GpuLightsConfig,
     pub env_levels: Option<EnvLevels>,
     pub local_lights: Vec<GpuLocalLightConfig>,
@@ -312,6 +327,8 @@ struct Programs {
     bloom_extract: GLuint,
     bloom_blur: GLuint,
     tonemap_grade: GLuint,
+    shadow_instanced: Option<GLuint>,
+    mesh_instanced: Option<GLuint>,
     fluid: Option<GLuint>,
     ghost: Option<GLuint>,
     vfx: Option<GLuint>,
@@ -321,6 +338,11 @@ struct Programs {
     god_rays: Option<GLuint>,
     outline: Option<GLuint>,
     dof: Option<GLuint>,
+    dof_anamorphic: Option<GLuint>,
+    motion_blur: Option<GLuint>,
+    streaks: Option<GLuint>,
+    vol_sky_bake: Option<GLuint>,
+    atmosphere: Option<GLuint>,
     final_fx: Option<GLuint>,
     aov_pack: Option<GLuint>,
 }
@@ -357,6 +379,8 @@ impl Programs {
             bloom_extract,
             bloom_blur,
             tonemap_grade,
+            shadow_instanced: None,
+            mesh_instanced: None,
             fluid: None,
             ghost: None,
             vfx: None,
@@ -366,11 +390,36 @@ impl Programs {
             god_rays: None,
             outline: None,
             dof: None,
+            dof_anamorphic: None,
+            motion_blur: None,
+            streaks: None,
+            vol_sky_bake: None,
+            atmosphere: None,
             final_fx: None,
             aov_pack: None,
         })
     }
 
+    fn shadow_instanced(&mut self, gl: &Gl) -> Result<GLuint, String> {
+        lazy_prog(
+            &mut self.shadow_instanced,
+            gl,
+            shaders::SHADOW_INSTANCED_VS,
+            shaders::SHADOW_FS,
+        )
+    }
+    fn mesh_instanced(&mut self, gl: &Gl) -> Result<GLuint, String> {
+        if let Some(id) = self.mesh_instanced {
+            return Ok(id);
+        }
+        let fs = shaders::mesh_fs();
+        lazy_prog(
+            &mut self.mesh_instanced,
+            gl,
+            shaders::MESH_INSTANCED_VS,
+            &fs,
+        )
+    }
     fn fluid(&mut self, gl: &Gl) -> Result<GLuint, String> {
         if let Some(id) = self.fluid {
             return Ok(id);
@@ -419,6 +468,44 @@ impl Programs {
     fn dof(&mut self, gl: &Gl) -> Result<GLuint, String> {
         lazy_prog(&mut self.dof, gl, shaders::FULLSCREEN_VS, shaders::DOF_FS)
     }
+    fn dof_anamorphic(&mut self, gl: &Gl) -> Result<GLuint, String> {
+        lazy_prog(
+            &mut self.dof_anamorphic,
+            gl,
+            shaders::FULLSCREEN_VS,
+            shaders::DOF_ANAMORPHIC_FS,
+        )
+    }
+    fn motion_blur(&mut self, gl: &Gl) -> Result<GLuint, String> {
+        lazy_prog(
+            &mut self.motion_blur,
+            gl,
+            shaders::FULLSCREEN_VS,
+            shaders::MOTION_BLUR_FS,
+        )
+    }
+    fn streaks(&mut self, gl: &Gl) -> Result<GLuint, String> {
+        lazy_prog(
+            &mut self.streaks,
+            gl,
+            shaders::FULLSCREEN_VS,
+            shaders::STREAKS_FS,
+        )
+    }
+    fn vol_sky_bake(&mut self, gl: &Gl) -> Result<GLuint, String> {
+        if let Some(id) = self.vol_sky_bake {
+            return Ok(id);
+        }
+        let fs = shaders::vol_sky_bake_fs();
+        lazy_prog(&mut self.vol_sky_bake, gl, shaders::FULLSCREEN_VS, &fs)
+    }
+    fn atmosphere(&mut self, gl: &Gl) -> Result<GLuint, String> {
+        if let Some(id) = self.atmosphere {
+            return Ok(id);
+        }
+        let fs = shaders::atmosphere_fs();
+        lazy_prog(&mut self.atmosphere, gl, shaders::FULLSCREEN_VS, &fs)
+    }
     fn final_fx(&mut self, gl: &Gl) -> Result<GLuint, String> {
         lazy_prog(
             &mut self.final_fx,
@@ -446,6 +533,8 @@ impl Programs {
         gl.delete_program(self.bloom_blur);
         gl.delete_program(self.tonemap_grade);
         for opt in [
+            &mut self.shadow_instanced,
+            &mut self.mesh_instanced,
             &mut self.fluid,
             &mut self.ghost,
             &mut self.vfx,
@@ -455,6 +544,11 @@ impl Programs {
             &mut self.god_rays,
             &mut self.outline,
             &mut self.dof,
+            &mut self.dof_anamorphic,
+            &mut self.motion_blur,
+            &mut self.streaks,
+            &mut self.vol_sky_bake,
+            &mut self.atmosphere,
             &mut self.final_fx,
             &mut self.aov_pack,
         ] {
@@ -739,9 +833,21 @@ struct UploadedMesh {
     node: usize,
 }
 
+struct UploadedInstanceGroup {
+    meshes: Vec<UploadedMesh>,
+    inst_vbo: GLuint,
+    instance_count: usize,
+    wind_sway: f32,
+    crown_shadow: bool,
+    cast_shadows: bool,
+    crown_center_ext: [f32; 4],
+    shadow_spheres: Vec<[f32; 4]>,
+}
+
 struct ActiveShot {
     setup: GpuShotSetup,
     meshes: Vec<UploadedMesh>,
+    inst_groups: Vec<UploadedInstanceGroup>,
     gltf_tex: BTreeMap<(usize, usize), GLuint>,
     vfx_tex: BTreeMap<usize, GLuint>,
     custom_progs: BTreeMap<
@@ -756,6 +862,10 @@ struct ActiveShot {
     fluid_tex: GLuint,
     backdrop_tex: GLuint,
     env_tex: GLuint,
+    vol_sky_fbo: GLuint,
+    vol_sky_tex: GLuint,
+    vol_sky_baked: bool,
+    cloud_noise_tex: GLuint,
     last_lights: Option<GpuLightsConfig>,
     env_max_lod: f32,
     pending: VecDeque<(usize, usize, bool)>, // (frame_idx, pbo_idx, is_impact_flash)
@@ -773,6 +883,7 @@ struct WorkerState {
     pbos: [GLuint; 3],
     pbo_bytes: usize,
     targets: Option<Targets>,
+    cloud_noise_3d: Option<GLuint>,
     shot: Option<ActiveShot>,
 }
 
@@ -850,14 +961,13 @@ impl WorkerState {
                 self.gl.bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
             }
             for m in s.meshes {
-                self.gl.delete_vao(m.vao);
-                self.gl.delete_buffer(m.ebo);
-                self.gl.delete_buffer(m.blend_ebo);
-                self.gl.delete_buffer(m.pos_vbo);
-                self.gl.delete_buffer(m.uv_vbo);
-                if m.color_vbo != 0 {
-                    self.gl.delete_buffer(m.color_vbo);
+                Self::delete_uploaded_mesh(&self.gl, m);
+            }
+            for ig in s.inst_groups {
+                for m in ig.meshes {
+                    Self::delete_uploaded_mesh(&self.gl, m);
                 }
+                self.gl.delete_buffer(ig.inst_vbo);
             }
             for t in s.gltf_tex.into_values() {
                 self.gl.delete_texture(t);
@@ -871,8 +981,122 @@ impl WorkerState {
             self.gl.delete_texture(s.fluid_tex);
             self.gl.delete_texture(s.backdrop_tex);
             self.gl.delete_texture(s.env_tex);
+            if s.vol_sky_fbo != 0 {
+                self.gl.delete_framebuffer(s.vol_sky_fbo);
+            }
+            if s.vol_sky_tex != 0 {
+                self.gl.delete_texture(s.vol_sky_tex);
+            }
         }
         Ok(trailing)
+    }
+
+    fn ensure_cloud_noise_3d(&mut self) -> GLuint {
+        if let Some(t) = self.cloud_noise_3d {
+            return t;
+        }
+        let data = generate_cloud_noise_3d();
+        let tex = self.gl.gen_texture();
+        self.gl.bind_texture(GL_TEXTURE_3D, tex);
+        self.gl.tex_image_3d(
+            GL_TEXTURE_3D,
+            0,
+            GL_RGBA8,
+            64,
+            64,
+            64,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            data.as_ptr().cast(),
+        );
+        self.gl
+            .tex_param_i(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        self.gl
+            .tex_param_i(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        self.gl
+            .tex_param_i(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        self.gl
+            .tex_param_i(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        self.gl
+            .tex_param_i(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_REPEAT);
+        self.cloud_noise_3d = Some(tex);
+        tex
+    }
+
+    fn delete_uploaded_mesh(gl: &Gl, m: UploadedMesh) {
+        gl.delete_vao(m.vao);
+        gl.delete_buffer(m.ebo);
+        gl.delete_buffer(m.blend_ebo);
+        gl.delete_buffer(m.pos_vbo);
+        gl.delete_buffer(m.uv_vbo);
+        if m.color_vbo != 0 {
+            gl.delete_buffer(m.color_vbo);
+        }
+    }
+
+    fn upload_static_mesh(gl: &Gl, sm: &GpuMeshStatic, inst_vbo: GLuint) -> UploadedMesh {
+        let vao = gl.gen_vao();
+        let ebo = gl.gen_buffer();
+        let blend_ebo = gl.gen_buffer();
+        let pos_vbo = gl.gen_buffer();
+        let uv_vbo = gl.gen_buffer();
+
+        let n_verts = sm.vertex_count.max(sm.uv0.len()).max(sm.uv1.len()).max(1);
+        let mut uvs = Vec::with_capacity(n_verts);
+        for i in 0..n_verts {
+            let a = sm.uv0.get(i).copied().unwrap_or([0.0, 0.0]);
+            let b = sm.uv1.get(i).copied().unwrap_or([0.0, 0.0]);
+            uvs.push([a[0], a[1], b[0], b[1]]);
+        }
+
+        gl.bind_vao(vao);
+        gl.bind_buffer(GL_ARRAY_BUFFER, pos_vbo);
+        if let Some(ref pns) = sm.static_pos_norms {
+            gl.buffer_data_slice(GL_ARRAY_BUFFER, pns, GL_STATIC_DRAW);
+        }
+        gl.vertex_attrib_f32(0, 3, 24, 0);
+        gl.vertex_attrib_f32(1, 3, 24, 12);
+
+        gl.bind_buffer(GL_ARRAY_BUFFER, uv_vbo);
+        gl.buffer_data_slice(GL_ARRAY_BUFFER, &uvs, GL_STATIC_DRAW);
+        gl.vertex_attrib_f32(2, 2, 16, 0);
+        gl.vertex_attrib_f32(3, 2, 16, 8);
+
+        let color_vbo = if sm.colors.len() == n_verts && !sm.colors.is_empty() {
+            let c_vbo = gl.gen_buffer();
+            gl.bind_buffer(GL_ARRAY_BUFFER, c_vbo);
+            gl.buffer_data_slice(GL_ARRAY_BUFFER, &sm.colors, GL_STATIC_DRAW);
+            gl.vertex_attrib_f32(4, 4, 16, 0);
+            c_vbo
+        } else {
+            0
+        };
+
+        if inst_vbo != 0 {
+            gl.bind_buffer(GL_ARRAY_BUFFER, inst_vbo);
+            for slot in 0..5u32 {
+                gl.vertex_attrib_f32(5 + slot, 4, 80, (slot as usize) * 16);
+                gl.vertex_attrib_divisor(5 + slot, 1);
+            }
+        }
+
+        gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+        gl.buffer_data_slice(GL_ELEMENT_ARRAY_BUFFER, &sm.indices, GL_STATIC_DRAW);
+
+        gl.bind_vao(0);
+        UploadedMesh {
+            vao,
+            ebo,
+            blend_ebo,
+            pos_vbo,
+            uv_vbo,
+            color_vbo,
+            index_count: sm.indices.len(),
+            actor_idx: sm.actor_idx,
+            paint: sm.paint,
+            double_sided: sm.double_sided,
+            node: sm.node,
+        }
     }
 
     fn begin_shot(&mut self, setup: GpuShotSetup) -> R<()> {
@@ -936,59 +1160,71 @@ impl WorkerState {
 
         let mut meshes = Vec::with_capacity(setup.meshes.len());
         for sm in &setup.meshes {
-            let vao = self.gl.gen_vao();
-            let ebo = self.gl.gen_buffer();
-            let blend_ebo = self.gl.gen_buffer();
-            let pos_vbo = self.gl.gen_buffer();
-            let uv_vbo = self.gl.gen_buffer();
+            meshes.push(Self::upload_static_mesh(&self.gl, sm, 0));
+        }
 
-            let n_verts = sm.vertex_count.max(sm.uv0.len()).max(sm.uv1.len()).max(1);
-            let mut uvs = Vec::with_capacity(n_verts);
-            for i in 0..n_verts {
-                let a = sm.uv0.get(i).copied().unwrap_or([0.0, 0.0]);
-                let b = sm.uv1.get(i).copied().unwrap_or([0.0, 0.0]);
-                uvs.push([a[0], a[1], b[0], b[1]]);
-            }
-
-            self.gl.bind_vao(vao);
-            self.gl.bind_buffer(GL_ARRAY_BUFFER, pos_vbo);
-            self.gl.vertex_attrib_f32(0, 3, 24, 0);
-            self.gl.vertex_attrib_f32(1, 3, 24, 12);
-
-            self.gl.bind_buffer(GL_ARRAY_BUFFER, uv_vbo);
+        let mut inst_groups = Vec::with_capacity(setup.instance_groups.len());
+        for ig in &setup.instance_groups {
+            let inst_vbo = self.gl.gen_buffer();
+            self.gl.bind_buffer(GL_ARRAY_BUFFER, inst_vbo);
             self.gl
-                .buffer_data_slice(GL_ARRAY_BUFFER, &uvs, GL_STATIC_DRAW);
-            self.gl.vertex_attrib_f32(2, 2, 16, 0);
-            self.gl.vertex_attrib_f32(3, 2, 16, 8);
-
-            let color_vbo = if sm.colors.len() == n_verts && !sm.colors.is_empty() {
-                let c_vbo = self.gl.gen_buffer();
-                self.gl.bind_buffer(GL_ARRAY_BUFFER, c_vbo);
-                self.gl
-                    .buffer_data_slice(GL_ARRAY_BUFFER, &sm.colors, GL_STATIC_DRAW);
-                self.gl.vertex_attrib_f32(4, 4, 16, 0);
-                c_vbo
+                .buffer_data_slice(GL_ARRAY_BUFFER, &ig.instances, GL_STATIC_DRAW);
+            self.gl.bind_buffer(GL_ARRAY_BUFFER, 0);
+            let group_meshes = ig
+                .meshes
+                .iter()
+                .map(|sm| Self::upload_static_mesh(&self.gl, sm, inst_vbo))
+                .collect();
+            let shadow_spheres = if ig.cast_shadows {
+                let mut bmin = [f32::INFINITY; 3];
+                let mut bmax = [f32::NEG_INFINITY; 3];
+                for sm in &ig.meshes {
+                    if let Some(ref pns) = sm.static_pos_norms {
+                        for pn in pns {
+                            for k in 0..3 {
+                                bmin[k] = bmin[k].min(pn[k]);
+                                bmax[k] = bmax[k].max(pn[k]);
+                            }
+                        }
+                    }
+                }
+                if bmin[0].is_finite() {
+                    let pc = [
+                        0.5 * (bmin[0] + bmax[0]),
+                        0.5 * (bmin[1] + bmax[1]),
+                        0.5 * (bmin[2] + bmax[2]),
+                    ];
+                    let dx = bmax[0] - bmin[0];
+                    let dy = bmax[1] - bmin[1];
+                    let dz = bmax[2] - bmin[2];
+                    let pr = 0.5 * (dx * dx + dy * dy + dz * dz).sqrt();
+                    ig.instances
+                        .iter()
+                        .map(|row| {
+                            let cx = row[0] * pc[0] + row[4] * pc[1] + row[8] * pc[2] + row[12];
+                            let cy = row[1] * pc[0] + row[5] * pc[1] + row[9] * pc[2] + row[13];
+                            let cz = row[2] * pc[0] + row[6] * pc[1] + row[10] * pc[2] + row[14];
+                            let sx = (row[0] * row[0] + row[1] * row[1] + row[2] * row[2]).sqrt();
+                            let sy = (row[4] * row[4] + row[5] * row[5] + row[6] * row[6]).sqrt();
+                            let sz = (row[8] * row[8] + row[9] * row[9] + row[10] * row[10]).sqrt();
+                            [cx, cy, cz, pr * sx.max(sy).max(sz)]
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
             } else {
-                0
+                Vec::new()
             };
-
-            self.gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
-            self.gl
-                .buffer_data_slice(GL_ELEMENT_ARRAY_BUFFER, &sm.indices, GL_STATIC_DRAW);
-
-            self.gl.bind_vao(0);
-            meshes.push(UploadedMesh {
-                vao,
-                ebo,
-                blend_ebo,
-                pos_vbo,
-                uv_vbo,
-                color_vbo,
-                index_count: sm.indices.len(),
-                actor_idx: sm.actor_idx,
-                paint: sm.paint,
-                double_sided: sm.double_sided,
-                node: sm.node,
+            inst_groups.push(UploadedInstanceGroup {
+                meshes: group_meshes,
+                inst_vbo,
+                instance_count: ig.instances.len(),
+                wind_sway: ig.wind_sway,
+                crown_shadow: ig.crown_shadow,
+                cast_shadows: ig.cast_shadows,
+                crown_center_ext: ig.crown_center_ext,
+                shadow_spheres,
             });
         }
 
@@ -1007,14 +1243,13 @@ impl WorkerState {
                         self.gl.delete_program(prog);
                     }
                     for m in meshes {
-                        self.gl.delete_vao(m.vao);
-                        self.gl.delete_buffer(m.ebo);
-                        self.gl.delete_buffer(m.blend_ebo);
-                        self.gl.delete_buffer(m.pos_vbo);
-                        self.gl.delete_buffer(m.uv_vbo);
-                        if m.color_vbo != 0 {
-                            self.gl.delete_buffer(m.color_vbo);
+                        Self::delete_uploaded_mesh(&self.gl, m);
+                    }
+                    for ig in inst_groups {
+                        for m in ig.meshes {
+                            Self::delete_uploaded_mesh(&self.gl, m);
                         }
+                        self.gl.delete_buffer(ig.inst_vbo);
                     }
                     for t in gltf_tex.into_values() {
                         self.gl.delete_texture(t);
@@ -1033,15 +1268,46 @@ impl WorkerState {
             }
         }
 
+        let use_vol_sky = setup.film.atmosphere.is_some()
+            && !setup.film.transparent
+            && setup.film.backdrop_rgba.is_none();
+        let (vol_sky_fbo, vol_sky_tex) = if use_vol_sky {
+            let t = Targets::new_tex_2d(
+                &self.gl, GL_RGBA16F, 1024, 512, GL_RGBA, GL_FLOAT, GL_LINEAR,
+            );
+            self.gl.bind_texture(GL_TEXTURE_2D, t);
+            self.gl
+                .tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+            self.gl
+                .tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            let f = self.gl.gen_framebuffer();
+            self.gl.bind_framebuffer(f);
+            self.gl.fbo_tex_2d(GL_COLOR_ATTACHMENT0, t);
+            self.gl.bind_framebuffer(0);
+            (f, t)
+        } else {
+            (0, 0)
+        };
+        let cloud_noise_tex = if setup.film.atmosphere.and_then(|a| a.clouds).is_some() {
+            self.ensure_cloud_noise_3d()
+        } else {
+            0
+        };
+
         self.shot = Some(ActiveShot {
             setup,
             meshes,
+            inst_groups,
             gltf_tex,
             vfx_tex,
             custom_progs,
             fluid_tex,
             backdrop_tex,
             env_tex,
+            vol_sky_fbo,
+            vol_sky_tex,
+            vol_sky_baked: false,
+            cloud_noise_tex,
             last_lights: None,
             env_max_lod: 0.0,
             pending: VecDeque::new(),
@@ -1164,6 +1430,16 @@ impl WorkerState {
             .cross(key)
             .unit();
             let up = key.cross(right);
+            let region = input.view.shadow_region();
+            let mut rlo = [f64::INFINITY; 2];
+            let mut rhi = [f64::NEG_INFINITY; 2];
+            for (i, axis) in [right, up].iter().enumerate() {
+                for p in &region {
+                    let v = p.dot(*axis);
+                    rlo[i] = rlo[i].min(v);
+                    rhi[i] = rhi[i].max(v);
+                }
+            }
             let mut lo = [f64::INFINITY; 3];
             let mut hi = [f64::NEG_INFINITY; 3];
             for mf in &input.meshes {
@@ -1176,19 +1452,32 @@ impl WorkerState {
                     }
                 }
             }
-            let z_span = (hi[2] - lo[2]).max(0.0001);
-            let region = input.view.shadow_region();
-            for (i, axis) in [right, up].iter().enumerate() {
-                let mut rlo = f64::INFINITY;
-                let mut rhi = f64::NEG_INFINITY;
-                for p in region {
-                    let v = p.dot(*axis);
-                    rlo = rlo.min(v);
-                    rhi = rhi.max(v);
+            for ig in shot.inst_groups.iter().filter(|ig| ig.cast_shadows) {
+                for sp in &ig.shadow_spheres {
+                    let p = V(f64::from(sp[0]), f64::from(sp[1]), f64::from(sp[2]));
+                    let rad = f64::from(sp[3]);
+                    let x = p.dot(right);
+                    let y = p.dot(up);
+                    if x + rad >= rlo[0]
+                        && x - rad <= rhi[0]
+                        && y + rad >= rlo[1]
+                        && y - rad <= rhi[1]
+                    {
+                        let z = p.dot(key);
+                        lo[0] = lo[0].min(x - rad);
+                        hi[0] = hi[0].max(x + rad);
+                        lo[1] = lo[1].min(y - rad);
+                        hi[1] = hi[1].max(y + rad);
+                        lo[2] = lo[2].min(z - rad);
+                        hi[2] = hi[2].max(z + rad);
+                    }
                 }
-                lo[i] = lo[i].max(rlo);
-                hi[i] = hi[i].min(rhi);
             }
+            for i in 0..2 {
+                lo[i] = lo[i].max(rlo[i]);
+                hi[i] = hi[i].min(rhi[i]);
+            }
+            let z_span = (hi[2] - lo[2]).max(0.0001);
             let scale = [0, 1].map(|i| (sz - 4) as f64 / (hi[i] - lo[i]).max(0.0001));
             let texel = 1.0 / scale[0].min(scale[1]);
 
@@ -1250,6 +1539,64 @@ impl WorkerState {
                 gl.bind_vao(um.vao);
                 gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.ebo);
                 gl.draw_elements_u32(GL_TRIANGLES, um.index_count as i32);
+            }
+            if shot.inst_groups.iter().any(|ig| ig.cast_shadows) {
+                let sh_inst = progs.shadow_instanced(gl)?;
+                gl.use_program(sh_inst);
+                gl.u1i(sh_inst, "u_mode", 0);
+                gl.u3f(sh_inst, "u_axis_r", right.a().map(|v| v as f32));
+                gl.u3f(sh_inst, "u_axis_u", up.a().map(|v| v as f32));
+                gl.u3f(sh_inst, "u_axis_k", key.a().map(|v| v as f32));
+                gl.u3f(sh_inst, "u_origin_lo", lo.map(|v| v as f32));
+                gl.u2f(sh_inst, "u_scale", [scale[0] as f32, scale[1] as f32]);
+                gl.u2f(sh_inst, "u_size_span", [sz as f32, z_span as f32]);
+                gl.u1i(sh_inst, "u_base_tex", 0);
+                gl.u2f(sh_inst, "u_uv_offset", [0.0, 0.0]);
+                gl.u2f(sh_inst, "u_uv_scale", [1.0, 1.0]);
+                for ig in &shot.inst_groups {
+                    if !ig.cast_shadows || ig.instance_count == 0 {
+                        continue;
+                    }
+                    gl.u4f(
+                        sh_inst,
+                        "u_wind_params",
+                        [
+                            ig.wind_sway,
+                            input.time,
+                            1.8,
+                            (ig.crown_center_ext[3] * 2.0).max(0.5),
+                        ],
+                    );
+                    gl.u4f(sh_inst, "u_crown_ext", ig.crown_center_ext);
+                    for um in &ig.meshes {
+                        let cut = um.paint.as_ref().map_or(0.0, |p| p.cut as f32);
+                        gl.u1f(sh_inst, "u_alpha_cut", cut);
+                        if cut > 0.0
+                            && let Some(ref paint) = um.paint
+                        {
+                            gl.u4f(sh_inst, "u_base_factor", paint.factor.map(|v| v as f32));
+                            if let Some(m) = paint.maps[0]
+                                && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, m.image))
+                            {
+                                gl.u1i(sh_inst, "u_has_base_tex", 1);
+                                gl.u1i(sh_inst, "u_base_uv_idx", m.uv as i32);
+                                gl.active_texture(0);
+                                gl.bind_texture(GL_TEXTURE_2D, tid);
+                            } else {
+                                gl.u1i(sh_inst, "u_has_base_tex", 0);
+                            }
+                        } else {
+                            gl.u1i(sh_inst, "u_has_base_tex", 0);
+                        }
+                        gl.bind_vao(um.vao);
+                        gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.ebo);
+                        gl.draw_elements_instanced_u32(
+                            GL_TRIANGLES,
+                            um.index_count as i32,
+                            ig.instance_count as i32,
+                        );
+                    }
+                }
             }
             gl.color_mask(true, true, true, true);
             Some((
@@ -1468,7 +1815,49 @@ impl WorkerState {
             }
         };
 
-        // 5. Scene FBO (sw x sh) — Backdrop + Analytical Floor
+        // 5. Scene FBO (sw x sh) — Bake physical volumetric sky buffer if enabled, then Backdrop + Analytical Floor
+        let use_vol_sky = shot.vol_sky_tex != 0;
+        if let Some(atmo) = film.atmosphere
+            && use_vol_sky
+        {
+            let animated_clouds = atmo.clouds.is_some_and(|c| c.speed > 0.0);
+            if !shot.vol_sky_baked || animated_clouds {
+                let bake_prog = progs.vol_sky_bake(gl)?;
+                gl.bind_framebuffer(shot.vol_sky_fbo);
+                gl.draw_buffers(&[GL_COLOR_ATTACHMENT0]);
+                gl.viewport(0, 0, 1024, 512);
+                gl.disable(GL_DEPTH_TEST);
+                gl.disable(GL_CULL_FACE);
+                gl.disable(GL_BLEND);
+                gl.use_program(bake_prog);
+                gl.active_texture(0);
+                gl.bind_texture(GL_TEXTURE_3D, shot.cloud_noise_tex);
+                gl.u1i(bake_prog, "u_cloud_noise_3d", 0);
+                gl.u3f(bake_prog, "u_sun_dir", atmo.sun_dir);
+                gl.u3f(bake_prog, "u_sun_color", atmo.sun_color);
+                if let Some(cl) = atmo.clouds {
+                    gl.u1i(bake_prog, "u_has_clouds", 1);
+                    gl.u4f(
+                        bake_prog,
+                        "u_cloud_p0",
+                        [cl.coverage, cl.erosion, cl.alto, cl.cirrus],
+                    );
+                    gl.u4f(
+                        bake_prog,
+                        "u_cloud_p1",
+                        [cl.storm, cl.shadow_strength, cl.seed, input.time * cl.speed],
+                    );
+                } else {
+                    gl.u1i(bake_prog, "u_has_clouds", 0);
+                    gl.u4f(bake_prog, "u_cloud_p0", [0.0; 4]);
+                    gl.u4f(bake_prog, "u_cloud_p1", [0.0; 4]);
+                }
+                gl.bind_vao(self.empty_vao);
+                gl.draw_arrays(GL_TRIANGLES, 0, 3);
+                shot.vol_sky_baked = true;
+            }
+        }
+
         gl.bind_framebuffer(targets.scene_fbo);
         gl.draw_buffers(&[
             GL_COLOR_ATTACHMENT0,
@@ -1491,6 +1880,7 @@ impl WorkerState {
         gl.u1i(progs.backdrop_floor, "u_dir_shadow_tex", 1);
         gl.u1i(progs.backdrop_floor, "u_env_tex", 2);
         gl.u1i(progs.backdrop_floor, "u_local_shadow_tex", 3);
+        gl.u1i(progs.backdrop_floor, "u_vol_sky_tex", 4);
         gl.active_texture(0);
         gl.bind_texture(GL_TEXTURE_2D, shot.backdrop_tex);
         gl.active_texture(1);
@@ -1499,11 +1889,18 @@ impl WorkerState {
         gl.bind_texture(GL_TEXTURE_2D, shot.env_tex);
         gl.active_texture(3);
         gl.bind_texture(GL_TEXTURE_2D_ARRAY, targets.local_shadow_tex);
+        gl.active_texture(4);
+        gl.bind_texture(GL_TEXTURE_2D, shot.vol_sky_tex);
 
         gl.u1i(
             progs.backdrop_floor,
             "u_has_backdrop",
             i32::from(shot.setup.film.backdrop_rgba.is_some()),
+        );
+        gl.u1i(
+            progs.backdrop_floor,
+            "u_has_vol_sky",
+            i32::from(use_vol_sky),
         );
         gl.u1i(
             progs.backdrop_floor,
@@ -1551,7 +1948,7 @@ impl WorkerState {
         gl.bind_texture(GL_TEXTURE_2D_ARRAY, targets.local_shadow_tex);
         gl.u1i(progs.mesh, "u_flat_shading", i32::from(film.shading_flat));
 
-        let bind_npr = |finish_opt: Option<&crate::material::GpuFinishDesc>| {
+        let bind_npr = |prog: GLuint, finish_opt: Option<&crate::material::GpuFinishDesc>| {
             let mut npr = if film.npr.active() {
                 film.npr
             } else {
@@ -1583,12 +1980,12 @@ impl WorkerState {
                     [paper_warmth as f32, 0.0, 0.0],
                 ),
             };
-            gl.u1i(progs.mesh, "u_npr_ramp", rmode);
-            gl.u1f(progs.mesh, "u_npr_bands", rb);
-            gl.u1f(progs.mesh, "u_npr_param1", rp1);
-            gl.u3f(progs.mesh, "u_npr_tint", rtint);
+            gl.u1i(prog, "u_npr_ramp", rmode);
+            gl.u1f(prog, "u_npr_bands", rb);
+            gl.u1f(prog, "u_npr_param1", rp1);
+            gl.u3f(prog, "u_npr_tint", rtint);
             gl.u4f(
-                progs.mesh,
+                prog,
                 "u_npr_rim",
                 [
                     npr.rim_strength as f32,
@@ -1597,11 +1994,263 @@ impl WorkerState {
                     0.0,
                 ],
             );
-            gl.u3f(progs.mesh, "u_npr_rim_col", npr.rim_color.map(|v| v as f32));
-            gl.u1f(progs.mesh, "u_npr_sss_wrap", npr.sss_wrap as f32);
-            gl.u3f(progs.mesh, "u_npr_sss_col", npr.sss_color.map(|v| v as f32));
+            gl.u3f(prog, "u_npr_rim_col", npr.rim_color.map(|v| v as f32));
+            gl.u1f(prog, "u_npr_sss_wrap", npr.sss_wrap as f32);
+            gl.u3f(prog, "u_npr_sss_col", npr.sss_color.map(|v| v as f32));
         };
 
+        let bind_mesh_material = |prog: GLuint,
+                                  um: &UploadedMesh,
+                                  mat_mod: &GpuFrameMatMod,
+                                  is_blend: bool,
+                                  mask_rgb: [f32; 3],
+                                  mid_u16: f32,
+                                  hero_mask: f32| {
+            let mc = mat_mod.color.unwrap_or([0.0; 3]);
+            let me = mat_mod.emissive.unwrap_or([0.0; 3]);
+            gl.u3f(prog, "u_mask_rgb", mask_rgb);
+            gl.u1f(prog, "u_mask_id", mid_u16);
+            gl.u1f(prog, "u_hero_mask", hero_mask);
+            gl.u1i(prog, "u_is_blend", i32::from(is_blend));
+            gl.u1f(prog, "u_mat_opacity", mat_mod.opacity);
+            gl.u2f(prog, "u_uv_offset", mat_mod.uv_offset);
+            gl.u2f(prog, "u_uv_scale", mat_mod.uv_scale);
+            gl.u4f(
+                prog,
+                "u_mat_color",
+                [
+                    mc[0],
+                    mc[1],
+                    mc[2],
+                    if mat_mod.color.is_some() { 1.0 } else { 0.0 },
+                ],
+            );
+            gl.u4f(
+                prog,
+                "u_mat_emit",
+                [
+                    me[0],
+                    me[1],
+                    me[2],
+                    if mat_mod.emissive.is_some() { 1.0 } else { 0.0 },
+                ],
+            );
+
+            let mut has_tex = [0i32; 5];
+            let mut tex_uv = [0i32; 5];
+            if let Some(ref paint) = um.paint {
+                let mut em = paint.emission;
+                if let Some(fin) = paint.finish
+                    && let Some(fe) = fin.emission
+                {
+                    em = fe;
+                }
+                let emits = (film.ao || film.contact)
+                    && (em.iter().any(|&c| c > 0.0)
+                        || paint.maps[4].is_some()
+                        || mat_mod.emissive.is_some_and(|e| e.iter().any(|&c| c > 0.0)));
+                gl.u1i(prog, "u_is_emitter", i32::from(emits));
+                gl.u1f(
+                    prog,
+                    "u_alpha_cut",
+                    mat_mod.alpha_cutoff.unwrap_or(paint.cut as f32),
+                );
+                gl.u1f(prog, "u_depth_bias_m", paint.depth_bias_m as f32);
+                gl.u1i(
+                    prog,
+                    "u_unlit",
+                    i32::from(mat_mod.unlit.unwrap_or(paint.unlit)),
+                );
+                if let Some(er_id) = paint.erosion_image
+                    && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, er_id))
+                {
+                    gl.active_texture(8);
+                    gl.bind_texture(GL_TEXTURE_2D, tid);
+                    gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+                    gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+                    gl.u1i(prog, "u_has_erosion", 1);
+                    gl.u4f(
+                        prog,
+                        "u_erosion_params",
+                        [
+                            mat_mod.erosion.unwrap_or(paint.erosion as f32),
+                            paint.erosion_softness.max(1e-4) as f32,
+                            paint.edge_width as f32,
+                            if paint.edge_color.is_some() { 1.0 } else { 0.0 },
+                        ],
+                    );
+                    gl.u3f(
+                        prog,
+                        "u_edge_color",
+                        paint.edge_color.unwrap_or([0.0; 3]).map(|v| v as f32),
+                    );
+                } else {
+                    gl.u1i(prog, "u_has_erosion", 0);
+                    gl.u4f(prog, "u_erosion_params", [0.0; 4]);
+                    gl.u3f(prog, "u_edge_color", [0.0; 3]);
+                }
+                if let Some(bk_id) = paint.back_image
+                    && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, bk_id))
+                {
+                    gl.active_texture(9);
+                    gl.bind_texture(GL_TEXTURE_2D, tid);
+                    gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                    gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                    gl.u1i(prog, "u_has_back_tex", 1);
+                } else {
+                    gl.u1i(prog, "u_has_back_tex", 0);
+                }
+                if let Some(b) = paint.alpha_bands {
+                    gl.u4f(
+                        prog,
+                        "u_alpha_bands",
+                        [b[0] as f32, b[1] as f32, b[2] as f32, 1.0],
+                    );
+                } else {
+                    gl.u4f(prog, "u_alpha_bands", [0.0; 4]);
+                }
+                gl.u4f(prog, "u_base_factor", paint.factor.map(|v| v as f32));
+                gl.u4f(prog, "u_legacy_factor", paint.legacy.map(|v| v as f32));
+                gl.u1f(prog, "u_metallic", paint.metallic as f32);
+                gl.u1f(prog, "u_rough", paint.rough as f32);
+                gl.u3f(prog, "u_emission", paint.emission.map(|v| v as f32));
+                gl.u1f(prog, "u_norm_scale", paint.scale as f32);
+                gl.u1f(prog, "u_ao_tex_strength", paint.strength as f32);
+
+                for (slot, m_opt) in paint.maps.iter().enumerate() {
+                    if let Some(m) = m_opt
+                        && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, m.image))
+                    {
+                        has_tex[slot] = 1;
+                        tex_uv[slot] = m.uv as i32;
+                        gl.active_texture(slot as u32);
+                        gl.bind_texture(GL_TEXTURE_2D, tid);
+                        let wrap_mode = |w: usize| match w {
+                            33071 => GL_CLAMP_TO_EDGE,
+                            33648 => GL_MIRRORED_REPEAT,
+                            _ => GL_REPEAT,
+                        };
+                        gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_mode(m.wrap[0]));
+                        gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_mode(m.wrap[1]));
+                    }
+                }
+                gl.u1iv(prog, "u_has_tex", &has_tex);
+                gl.u1iv(prog, "u_tex_uv", &tex_uv);
+
+                if let Some(fin) = paint.finish {
+                    gl.u1i(prog, "u_proc_shader", fin.shader_id as i32);
+                    let c = fin.color.unwrap_or([0.0; 3]);
+                    gl.u4f(
+                        prog,
+                        "u_proc_color",
+                        [
+                            c[0] as f32,
+                            c[1] as f32,
+                            c[2] as f32,
+                            if fin.color.is_some() { 1.0 } else { 0.0 },
+                        ],
+                    );
+                    let sc = fin.secondary_color.unwrap_or([0.0; 3]);
+                    gl.u4f(
+                        prog,
+                        "u_proc_sec_color",
+                        [
+                            sc[0] as f32,
+                            sc[1] as f32,
+                            sc[2] as f32,
+                            if fin.secondary_color.is_some() {
+                                1.0
+                            } else {
+                                0.0
+                            },
+                        ],
+                    );
+                    let fe = fin.emission.unwrap_or([0.0; 3]);
+                    gl.u4f(
+                        prog,
+                        "u_proc_emit",
+                        [
+                            fe[0] as f32,
+                            fe[1] as f32,
+                            fe[2] as f32,
+                            if fin.emission.is_some() { 1.0 } else { 0.0 },
+                        ],
+                    );
+                    gl.u4f(
+                        prog,
+                        "u_proc_params0",
+                        [
+                            fin.rough.unwrap_or(0.0) as f32,
+                            fin.metal.unwrap_or(0.0) as f32,
+                            fin.strength.unwrap_or(0.0) as f32,
+                            fin.scale.unwrap_or(1.0) as f32,
+                        ],
+                    );
+                    let default_wear = if fin.shader_id == 11 { 0.15 } else { 0.45 };
+                    gl.u4f(
+                        prog,
+                        "u_proc_params1",
+                        [
+                            fin.sheen.unwrap_or(0.0) as f32,
+                            fin.wear.unwrap_or(default_wear) as f32,
+                            fin.wetness.unwrap_or(0.55) as f32,
+                            fin.dado_height.unwrap_or(1.12) as f32,
+                        ],
+                    );
+                    gl.u4i(
+                        prog,
+                        "u_proc_flags",
+                        [
+                            i32::from(fin.rough.is_some()),
+                            i32::from(fin.metal.is_some()),
+                            i32::from(fin.strength.is_some()),
+                            i32::from(fin.sheen.is_some()),
+                        ],
+                    );
+                    gl.u1f(prog, "u_glint_cap", fin.glint_cap.unwrap_or(0.0) as f32);
+                    bind_npr(prog, Some(&fin));
+                } else {
+                    gl.u1i(prog, "u_proc_shader", -1);
+                    gl.u1f(prog, "u_glint_cap", 0.0);
+                    bind_npr(prog, None);
+                }
+            } else {
+                gl.u1f(prog, "u_glint_cap", 0.0);
+                gl.u1i(
+                    prog,
+                    "u_is_emitter",
+                    i32::from(
+                        (film.ao || film.contact)
+                            && mat_mod.emissive.is_some_and(|e| e.iter().any(|&c| c > 0.0)),
+                    ),
+                );
+                gl.u1f(prog, "u_alpha_cut", mat_mod.alpha_cutoff.unwrap_or(0.0));
+                gl.u1f(prog, "u_depth_bias_m", 0.0);
+                gl.u1i(prog, "u_unlit", i32::from(mat_mod.unlit.unwrap_or(false)));
+                gl.u1i(prog, "u_has_erosion", 0);
+                gl.u4f(prog, "u_erosion_params", [0.0; 4]);
+                gl.u3f(prog, "u_edge_color", [0.0; 3]);
+                gl.u1i(prog, "u_has_back_tex", 0);
+                gl.u4f(prog, "u_alpha_bands", [0.0; 4]);
+                gl.u4f(prog, "u_base_factor", [0.74, 0.65, 0.49, 1.0]);
+                gl.u4f(
+                    prog,
+                    "u_legacy_factor",
+                    [223.0 / 255.0, 211.0 / 255.0, 185.0 / 255.0, 1.0],
+                );
+                gl.u1f(prog, "u_metallic", 0.0);
+                gl.u1f(prog, "u_rough", 0.75);
+                gl.u3f(prog, "u_emission", [0.0, 0.0, 0.0]);
+                gl.u1f(prog, "u_norm_scale", 1.0);
+                gl.u1f(prog, "u_ao_tex_strength", 1.0);
+                gl.u1iv(prog, "u_has_tex", &has_tex);
+                gl.u1iv(prog, "u_tex_uv", &tex_uv);
+                gl.u1i(prog, "u_proc_shader", -1);
+                bind_npr(prog, None);
+            }
+        };
+
+        let mesh_prog = progs.mesh;
         let mut draw_mesh = |mf_idx: usize, mf: &GpuMeshFrame, is_blend: bool| {
             upload_pos(gl, &mut uploaded_pos, mf_idx, mf);
             let um = &shot.meshes[mf.static_id];
@@ -1757,277 +2406,21 @@ impl WorkerState {
                     );
                 }
                 gl.depth_mask(!is_blend);
-                gl.use_program(progs.mesh);
+                gl.use_program(mesh_prog);
                 gl.active_texture(5);
                 gl.bind_texture(GL_TEXTURE_2D, targets.dir_shadow_tex);
                 return;
             }
 
-            gl.u3f(progs.mesh, "u_mask_rgb", mask_rgb);
-            gl.u1f(progs.mesh, "u_mask_id", mid_u16);
-            gl.u1f(
-                progs.mesh,
-                "u_hero_mask",
+            bind_mesh_material(
+                mesh_prog,
+                um,
+                &mf.mat_mod,
+                is_blend,
+                mask_rgb,
+                mid_u16,
                 if mf.node_offset == 0 { 1.0 } else { 0.0 },
             );
-            gl.u1i(progs.mesh, "u_is_blend", i32::from(is_blend));
-            gl.u1f(progs.mesh, "u_mat_opacity", mf.mat_mod.opacity);
-            gl.u2f(progs.mesh, "u_uv_offset", mf.mat_mod.uv_offset);
-            gl.u2f(progs.mesh, "u_uv_scale", mf.mat_mod.uv_scale);
-            gl.u4f(
-                progs.mesh,
-                "u_mat_color",
-                [
-                    mc[0],
-                    mc[1],
-                    mc[2],
-                    if mf.mat_mod.color.is_some() { 1.0 } else { 0.0 },
-                ],
-            );
-            gl.u4f(
-                progs.mesh,
-                "u_mat_emit",
-                [
-                    me[0],
-                    me[1],
-                    me[2],
-                    if mf.mat_mod.emissive.is_some() {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                ],
-            );
-
-            let mut has_tex = [0i32; 5];
-            let mut tex_uv = [0i32; 5];
-            if let Some(ref paint) = um.paint {
-                let mut em = paint.emission;
-                if let Some(fin) = paint.finish
-                    && let Some(fe) = fin.emission
-                {
-                    em = fe;
-                }
-                let emits = (film.ao || film.contact)
-                    && (em.iter().any(|&c| c > 0.0)
-                        || paint.maps[4].is_some()
-                        || mf
-                            .mat_mod
-                            .emissive
-                            .is_some_and(|e| e.iter().any(|&c| c > 0.0)));
-                gl.u1i(progs.mesh, "u_is_emitter", i32::from(emits));
-                gl.u1f(
-                    progs.mesh,
-                    "u_alpha_cut",
-                    mf.mat_mod.alpha_cutoff.unwrap_or(paint.cut as f32),
-                );
-                gl.u1f(progs.mesh, "u_depth_bias_m", paint.depth_bias_m as f32);
-                gl.u1i(
-                    progs.mesh,
-                    "u_unlit",
-                    i32::from(mf.mat_mod.unlit.unwrap_or(paint.unlit)),
-                );
-                if let Some(er_id) = paint.erosion_image
-                    && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, er_id))
-                {
-                    gl.active_texture(8);
-                    gl.bind_texture(GL_TEXTURE_2D, tid);
-                    gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-                    gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-                    gl.u1i(progs.mesh, "u_has_erosion", 1);
-                    gl.u4f(
-                        progs.mesh,
-                        "u_erosion_params",
-                        [
-                            mf.mat_mod.erosion.unwrap_or(paint.erosion as f32),
-                            paint.erosion_softness.max(1e-4) as f32,
-                            paint.edge_width as f32,
-                            if paint.edge_color.is_some() { 1.0 } else { 0.0 },
-                        ],
-                    );
-                    gl.u3f(
-                        progs.mesh,
-                        "u_edge_color",
-                        paint.edge_color.unwrap_or([0.0; 3]).map(|v| v as f32),
-                    );
-                } else {
-                    gl.u1i(progs.mesh, "u_has_erosion", 0);
-                    gl.u4f(progs.mesh, "u_erosion_params", [0.0; 4]);
-                    gl.u3f(progs.mesh, "u_edge_color", [0.0; 3]);
-                }
-                if let Some(bk_id) = paint.back_image
-                    && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, bk_id))
-                {
-                    gl.active_texture(9);
-                    gl.bind_texture(GL_TEXTURE_2D, tid);
-                    gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-                    gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-                    gl.u1i(progs.mesh, "u_has_back_tex", 1);
-                } else {
-                    gl.u1i(progs.mesh, "u_has_back_tex", 0);
-                }
-                if let Some(b) = paint.alpha_bands {
-                    gl.u4f(
-                        progs.mesh,
-                        "u_alpha_bands",
-                        [b[0] as f32, b[1] as f32, b[2] as f32, 1.0],
-                    );
-                } else {
-                    gl.u4f(progs.mesh, "u_alpha_bands", [0.0; 4]);
-                }
-                gl.u4f(progs.mesh, "u_base_factor", paint.factor.map(|v| v as f32));
-                gl.u4f(
-                    progs.mesh,
-                    "u_legacy_factor",
-                    paint.legacy.map(|v| v as f32),
-                );
-                gl.u1f(progs.mesh, "u_metallic", paint.metallic as f32);
-                gl.u1f(progs.mesh, "u_rough", paint.rough as f32);
-                gl.u3f(progs.mesh, "u_emission", paint.emission.map(|v| v as f32));
-                gl.u1f(progs.mesh, "u_norm_scale", paint.scale as f32);
-                gl.u1f(progs.mesh, "u_ao_tex_strength", paint.strength as f32);
-
-                for (slot, m_opt) in paint.maps.iter().enumerate() {
-                    if let Some(m) = m_opt
-                        && let Some(&tid) = shot.gltf_tex.get(&(um.actor_idx, m.image))
-                    {
-                        has_tex[slot] = 1;
-                        tex_uv[slot] = m.uv as i32;
-                        gl.active_texture(slot as u32);
-                        gl.bind_texture(GL_TEXTURE_2D, tid);
-                        let wrap_mode = |w: usize| match w {
-                            33071 => GL_CLAMP_TO_EDGE,
-                            33648 => GL_MIRRORED_REPEAT,
-                            _ => GL_REPEAT,
-                        };
-                        gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_mode(m.wrap[0]));
-                        gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_mode(m.wrap[1]));
-                    }
-                }
-                gl.u1iv(progs.mesh, "u_has_tex", &has_tex);
-                gl.u1iv(progs.mesh, "u_tex_uv", &tex_uv);
-
-                if let Some(fin) = paint.finish {
-                    gl.u1i(progs.mesh, "u_proc_shader", fin.shader_id as i32);
-                    let c = fin.color.unwrap_or([0.0; 3]);
-                    gl.u4f(
-                        progs.mesh,
-                        "u_proc_color",
-                        [
-                            c[0] as f32,
-                            c[1] as f32,
-                            c[2] as f32,
-                            if fin.color.is_some() { 1.0 } else { 0.0 },
-                        ],
-                    );
-                    let sc = fin.secondary_color.unwrap_or([0.0; 3]);
-                    gl.u4f(
-                        progs.mesh,
-                        "u_proc_sec_color",
-                        [
-                            sc[0] as f32,
-                            sc[1] as f32,
-                            sc[2] as f32,
-                            if fin.secondary_color.is_some() {
-                                1.0
-                            } else {
-                                0.0
-                            },
-                        ],
-                    );
-                    let fe = fin.emission.unwrap_or([0.0; 3]);
-                    gl.u4f(
-                        progs.mesh,
-                        "u_proc_emit",
-                        [
-                            fe[0] as f32,
-                            fe[1] as f32,
-                            fe[2] as f32,
-                            if fin.emission.is_some() { 1.0 } else { 0.0 },
-                        ],
-                    );
-                    gl.u4f(
-                        progs.mesh,
-                        "u_proc_params0",
-                        [
-                            fin.rough.unwrap_or(0.0) as f32,
-                            fin.metal.unwrap_or(0.0) as f32,
-                            fin.strength.unwrap_or(0.0) as f32,
-                            fin.scale.unwrap_or(1.0) as f32,
-                        ],
-                    );
-                    let default_wear = if fin.shader_id == 11 { 0.15 } else { 0.45 };
-                    gl.u4f(
-                        progs.mesh,
-                        "u_proc_params1",
-                        [
-                            fin.sheen.unwrap_or(0.0) as f32,
-                            fin.wear.unwrap_or(default_wear) as f32,
-                            fin.wetness.unwrap_or(0.55) as f32,
-                            fin.dado_height.unwrap_or(1.12) as f32,
-                        ],
-                    );
-                    gl.u4i(
-                        progs.mesh,
-                        "u_proc_flags",
-                        [
-                            i32::from(fin.rough.is_some()),
-                            i32::from(fin.metal.is_some()),
-                            i32::from(fin.strength.is_some()),
-                            i32::from(fin.sheen.is_some()),
-                        ],
-                    );
-                    // Bind NPR combining override
-                    bind_npr(Some(&fin));
-                } else {
-                    gl.u1i(progs.mesh, "u_proc_shader", -1);
-                    bind_npr(None);
-                }
-            } else {
-                // Clay fallback
-                gl.u1i(
-                    progs.mesh,
-                    "u_is_emitter",
-                    i32::from(
-                        (film.ao || film.contact)
-                            && mf
-                                .mat_mod
-                                .emissive
-                                .is_some_and(|e| e.iter().any(|&c| c > 0.0)),
-                    ),
-                );
-                gl.u1f(
-                    progs.mesh,
-                    "u_alpha_cut",
-                    mf.mat_mod.alpha_cutoff.unwrap_or(0.0),
-                );
-                gl.u1f(progs.mesh, "u_depth_bias_m", 0.0);
-                gl.u1i(
-                    progs.mesh,
-                    "u_unlit",
-                    i32::from(mf.mat_mod.unlit.unwrap_or(false)),
-                );
-                gl.u1i(progs.mesh, "u_has_erosion", 0);
-                gl.u4f(progs.mesh, "u_erosion_params", [0.0; 4]);
-                gl.u3f(progs.mesh, "u_edge_color", [0.0; 3]);
-                gl.u1i(progs.mesh, "u_has_back_tex", 0);
-                gl.u4f(progs.mesh, "u_alpha_bands", [0.0; 4]);
-                gl.u4f(progs.mesh, "u_base_factor", [0.74, 0.65, 0.49, 1.0]);
-                gl.u4f(
-                    progs.mesh,
-                    "u_legacy_factor",
-                    [223.0 / 255.0, 211.0 / 255.0, 185.0 / 255.0, 1.0],
-                );
-                gl.u1f(progs.mesh, "u_metallic", 0.0);
-                gl.u1f(progs.mesh, "u_rough", 0.75);
-                gl.u3f(progs.mesh, "u_emission", [0.0, 0.0, 0.0]);
-                gl.u1f(progs.mesh, "u_norm_scale", 1.0);
-                gl.u1f(progs.mesh, "u_ao_tex_strength", 1.0);
-                gl.u1iv(progs.mesh, "u_has_tex", &has_tex);
-                gl.u1iv(progs.mesh, "u_tex_uv", &tex_uv);
-                gl.u1i(progs.mesh, "u_proc_shader", -1);
-                bind_npr(None);
-            }
 
             gl.bind_vao(um.vao);
             if is_blend {
@@ -2055,6 +2448,110 @@ impl WorkerState {
                 continue;
             }
             draw_mesh(mf_idx, mf, false);
+        }
+
+        if !shot.setup.terrain_mesh_ids.is_empty() {
+            let default_mod = GpuFrameMatMod {
+                opacity: 1.0,
+                uv_offset: [0.0, 0.0],
+                uv_scale: [1.0, 1.0],
+                alpha_cutoff: None,
+                color: None,
+                emissive: None,
+                erosion: None,
+                unlit: None,
+                custom_uniforms: Vec::new(),
+            };
+            gl.enable(GL_CULL_FACE);
+            gl.cull_face(GL_BACK);
+            gl.front_face(GL_CCW);
+            for &sid in &shot.setup.terrain_mesh_ids {
+                let um = &shot.meshes[sid];
+                bind_mesh_material(mesh_prog, um, &default_mod, false, [0.0; 3], 0.0, 0.0);
+                gl.bind_vao(um.vao);
+                gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.ebo);
+                gl.draw_elements_u32(GL_TRIANGLES, um.index_count as i32);
+            }
+        }
+
+        let has_inst = !shot.inst_groups.is_empty();
+        let inst_prog = if has_inst {
+            Some(progs.mesh_instanced(gl)?)
+        } else {
+            None
+        };
+        if let Some(inst_prog) = inst_prog {
+            let default_mod = GpuFrameMatMod {
+                opacity: 1.0,
+                uv_offset: [0.0, 0.0],
+                uv_scale: [1.0, 1.0],
+                alpha_cutoff: None,
+                color: None,
+                emissive: None,
+                erosion: None,
+                unlit: None,
+                custom_uniforms: Vec::new(),
+            };
+            gl.use_program(inst_prog);
+            bind_lighting(inst_prog);
+            gl.vertex_attrib_4f(4, [1.0, 1.0, 1.0, 1.0]);
+            gl.u1iv(inst_prog, "u_tex", &[0, 1, 2, 3, 4]);
+            gl.u1i(inst_prog, "u_dir_shadow_tex", 5);
+            gl.u1i(inst_prog, "u_env_tex", 6);
+            gl.u1i(inst_prog, "u_local_shadow_tex", 7);
+            gl.u1i(inst_prog, "u_erosion_tex", 8);
+            gl.u1i(inst_prog, "u_back_tex", 9);
+            gl.active_texture(5);
+            gl.bind_texture(GL_TEXTURE_2D, targets.dir_shadow_tex);
+            gl.active_texture(6);
+            gl.bind_texture(GL_TEXTURE_2D, shot.env_tex);
+            gl.active_texture(7);
+            gl.bind_texture(GL_TEXTURE_2D_ARRAY, targets.local_shadow_tex);
+            gl.u1i(inst_prog, "u_flat_shading", i32::from(film.shading_flat));
+            for (gi, ig) in shot.inst_groups.iter().enumerate() {
+                if ig.instance_count == 0 {
+                    continue;
+                }
+                gl.u4f(
+                    inst_prog,
+                    "u_wind_params",
+                    [
+                        ig.wind_sway,
+                        input.time,
+                        1.8,
+                        (ig.crown_center_ext[3] * 2.0).max(0.5),
+                    ],
+                );
+                let mut crown = ig.crown_center_ext;
+                if !ig.crown_shadow {
+                    crown[3] = 0.0;
+                }
+                gl.u4f(inst_prog, "u_crown_ext", crown);
+                for um in &ig.meshes {
+                    if um.double_sided {
+                        gl.disable(GL_CULL_FACE);
+                    } else {
+                        gl.enable(GL_CULL_FACE);
+                        gl.cull_face(GL_BACK);
+                        gl.front_face(GL_CCW);
+                    }
+                    let mask_id_raw = (5000 + gi * 32 + um.node).wrapping_mul(0x9e3779);
+                    let mask_rgb = [
+                        ((mask_id_raw) & 0xFF) as f32 / 255.0,
+                        ((mask_id_raw >> 8) & 0xFF) as f32 / 255.0,
+                        ((mask_id_raw >> 16) & 0xFF) as f32 / 255.0,
+                    ];
+                    bind_mesh_material(inst_prog, um, &default_mod, false, mask_rgb, 0.0, 0.0);
+                    gl.bind_vao(um.vao);
+                    gl.bind_buffer(GL_ELEMENT_ARRAY_BUFFER, um.ebo);
+                    gl.draw_elements_instanced_u32(
+                        GL_TRIANGLES,
+                        um.index_count as i32,
+                        ig.instance_count as i32,
+                    );
+                }
+            }
+            gl.use_program(mesh_prog);
         }
 
         // 7. Depth-sorted BLEND Geometry Pass
@@ -2444,6 +2941,50 @@ impl WorkerState {
                 gl.draw_arrays(GL_TRIANGLES, 0, 3);
                 cur_hdr = dst_t;
             }
+            if let Some(atmo) = film.atmosphere {
+                let atmo_prog = progs.atmosphere(gl)?;
+                let (_, dst_t) = next_hdr(gl);
+                gl.use_program(atmo_prog);
+                bind_lighting(atmo_prog);
+                gl.u1f(atmo_prog, "u_view_focal", focal_res);
+                gl.u2f(atmo_prog, "u_view_size", [w as f32, h as f32]);
+                gl.u2f(atmo_prog, "u_size", [w as f32, h as f32]);
+                gl.active_texture(0);
+                gl.bind_texture(GL_TEXTURE_2D, cur_hdr);
+                gl.active_texture(1);
+                gl.bind_texture(GL_TEXTURE_2D, rts[1]);
+                gl.active_texture(2);
+                gl.bind_texture(GL_TEXTURE_2D, rts[5]);
+                gl.active_texture(3);
+                gl.bind_texture(GL_TEXTURE_2D, targets.dir_shadow_tex);
+                gl.u1i(atmo_prog, "u_hdr", 0);
+                gl.u1i(atmo_prog, "u_rt1", 1);
+                gl.u1i(atmo_prog, "u_rt5", 2);
+                gl.u1i(atmo_prog, "u_dir_shadow_tex", 3);
+                gl.u3f(atmo_prog, "u_sun_dir", atmo.sun_dir);
+                gl.u3f(atmo_prog, "u_sun_color", atmo.sun_color);
+                gl.u4f(
+                    atmo_prog,
+                    "u_atmo_p0",
+                    [
+                        atmo.haze_density,
+                        atmo.height_fog_density,
+                        atmo.height_fog_falloff,
+                        atmo.height_fog_base_y,
+                    ],
+                );
+                let (ccov, csh, cseed, ctime) = atmo.clouds.map_or((0.0, 0.0, 0.0, 0.0), |c| {
+                    (c.coverage, c.shadow_strength, c.seed, input.time * c.speed)
+                });
+                gl.u4f(
+                    atmo_prog,
+                    "u_atmo_p1",
+                    [atmo.volumetric_scatter, ccov, csh, cseed],
+                );
+                gl.u1f(atmo_prog, "u_cloud_time", ctime);
+                gl.draw_arrays(GL_TRIANGLES, 0, 3);
+                cur_hdr = dst_t;
+            }
             if let Some(gr) = film.god_rays
                 && gr.intensity > 0.0
                 && w >= 2
@@ -2494,7 +3035,8 @@ impl WorkerState {
                 || film.aerial_fog.is_some()
                 || film.outline.is_some()
                 || film.bloom.is_some()
-                || film.dof.is_some();
+                || film.dof.is_some()
+                || film.lens.is_some();
 
             if need_hdr_fx
                 && (film.ao || film.contact || film.fog.is_some() || film.aerial_fog.is_some())
@@ -2613,7 +3155,32 @@ impl WorkerState {
                 cur_hdr = dst_t;
             }
 
-            if let Some((focus_opt, aperture)) = film.dof
+            if let Some(lens) = film.lens
+                && (lens.dof_anamorphic < 0.999 || lens.edge_blur > 0.0)
+            {
+                let dof_prog = progs.dof_anamorphic(gl)?;
+                let (focus_d, aperture) = match film.dof {
+                    Some((focus_opt, ap)) => (focus_opt.unwrap_or(input.view.focus as f32), ap),
+                    None => (input.view.focus as f32, 0.0),
+                };
+                let max_rad = if lens.edge_blur > 0.0 { 24.0 } else { 16.0 };
+                let (_, dst_t) = next_hdr(gl);
+                gl.use_program(dof_prog);
+                gl.active_texture(0);
+                gl.bind_texture(GL_TEXTURE_2D, cur_hdr);
+                gl.active_texture(1);
+                gl.bind_texture(GL_TEXTURE_2D, rts[1]);
+                gl.u1i(dof_prog, "u_hdr", 0);
+                gl.u1i(dof_prog, "u_rt1", 1);
+                gl.u1f(dof_prog, "u_focus", focus_d);
+                gl.u1f(dof_prog, "u_aperture", aperture);
+                gl.u1f(dof_prog, "u_max_rad", max_rad);
+                gl.u1f(dof_prog, "u_oval_x", lens.dof_anamorphic);
+                gl.u1f(dof_prog, "u_edge_blur", lens.edge_blur);
+                gl.u2f(dof_prog, "u_size", [w as f32, h as f32]);
+                gl.draw_arrays(GL_TRIANGLES, 0, 3);
+                cur_hdr = dst_t;
+            } else if let Some((focus_opt, aperture)) = film.dof
                 && aperture > 0.0
             {
                 let dof_prog = progs.dof(gl)?;
@@ -2637,12 +3204,88 @@ impl WorkerState {
                 }
             }
 
+            if let Some(mb) = film.lens.and_then(|l| l.motion_blur)
+                && let Some(prev_v) = input.prev_view
+                && !input.view.ortho
+                && !prev_v.ortho
+            {
+                let mb_prog = progs.motion_blur(gl)?;
+                let (_, dst_t) = next_hdr(gl);
+                gl.use_program(mb_prog);
+                gl.active_texture(0);
+                gl.bind_texture(GL_TEXTURE_2D, cur_hdr);
+                gl.active_texture(1);
+                gl.bind_texture(GL_TEXTURE_2D, rts[1]);
+                gl.u1i(mb_prog, "u_hdr", 0);
+                gl.u1i(mb_prog, "u_rt1", 1);
+                gl.u2f(mb_prog, "u_size", [w as f32, h as f32]);
+                gl.u3f(mb_prog, "u_cur_eye", input.view.eye.a().map(|v| v as f32));
+                gl.u3f(
+                    mb_prog,
+                    "u_cur_right",
+                    input.view.right.a().map(|v| v as f32),
+                );
+                gl.u3f(mb_prog, "u_cur_up", input.view.up.a().map(|v| v as f32));
+                gl.u3f(mb_prog, "u_cur_back", input.view.back.a().map(|v| v as f32));
+                gl.u1f(mb_prog, "u_cur_focal", focal_res);
+                gl.u3f(mb_prog, "u_prev_eye", prev_v.eye.a().map(|v| v as f32));
+                gl.u3f(mb_prog, "u_prev_right", prev_v.right.a().map(|v| v as f32));
+                gl.u3f(mb_prog, "u_prev_up", prev_v.up.a().map(|v| v as f32));
+                gl.u3f(mb_prog, "u_prev_back", prev_v.back.a().map(|v| v as f32));
+                gl.u1f(mb_prog, "u_prev_focal", (prev_v.focal / ss as f64) as f32);
+                gl.u1f(mb_prog, "u_shutter", mb.shutter);
+                gl.u1i(mb_prog, "u_samples", mb.samples as i32);
+                gl.u1f(mb_prog, "u_max_px", mb.max_px);
+                gl.draw_arrays(GL_TRIANGLES, 0, 3);
+                cur_hdr = dst_t;
+            }
+
+            if let Some(lens) = film.lens
+                && (lens.anamorphic_streaks > 0.0 || lens.anamorphic_ghosts > 0.0)
+                && w >= 2
+                && h >= 2
+            {
+                let st_prog = progs.streaks(gl)?;
+                gl.bind_texture(GL_TEXTURE_2D, cur_hdr);
+                gl.tex_param_i(
+                    GL_TEXTURE_2D,
+                    GL_TEXTURE_MIN_FILTER,
+                    GL_LINEAR_MIPMAP_LINEAR,
+                );
+                gl.generate_mipmap(GL_TEXTURE_2D);
+                let (_, dst_t) = next_hdr(gl);
+                gl.use_program(st_prog);
+                gl.active_texture(0);
+                gl.bind_texture(GL_TEXTURE_2D, cur_hdr);
+                gl.active_texture(1);
+                gl.bind_texture(GL_TEXTURE_2D, rts[1]);
+                gl.u1i(st_prog, "u_hdr", 0);
+                gl.u1i(st_prog, "u_rt1", 1);
+                gl.u2f(st_prog, "u_size", [w as f32, h as f32]);
+                gl.u1f(st_prog, "u_streaks", lens.anamorphic_streaks);
+                gl.u1f(st_prog, "u_ghosts", lens.anamorphic_ghosts);
+                gl.u1i(st_prog, "u_tone", i32::from(film.tone));
+                gl.u1i(st_prog, "u_tone_mode", film.tone_mode);
+                gl.u1i(st_prog, "u_tonemap_sky", i32::from(use_vol_sky));
+                gl.draw_arrays(GL_TRIANGLES, 0, 3);
+                gl.bind_texture(GL_TEXTURE_2D, cur_hdr);
+                gl.tex_param_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                cur_hdr = dst_t;
+            }
+
+            let halation = film.lens.map_or(0.0f32, |l| l.halation);
+            let bloom_cfg = match film.bloom {
+                Some((threshold, intensity, radius)) if intensity > 0.0 || halation > 0.0 => {
+                    Some((threshold, intensity, radius))
+                }
+                _ if halation > 0.0 => Some((1.0f32, 0.0f32, 6usize)),
+                _ => None,
+            };
             let mut bloom_active = false;
             let mut bloom_gain = 0.0f32;
+            let mut bloom_level_scale = 1.0f32;
             let mut exposure_done_in_bloom = false;
-            if let Some((threshold, intensity, radius)) = film.bloom
-                && intensity > 0.0
-            {
+            if let Some((threshold, intensity, radius)) = bloom_cfg {
                 let max_levels = (1 + radius.max(1).ilog2() as usize).min(4);
                 let stride = (radius >> max_levels).max(1) as f32;
                 let (mut dw, mut dh) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
@@ -2717,12 +3360,15 @@ impl WorkerState {
                     }
                 }
                 gl.viewport(0, 0, w as i32, h as i32);
-                bloom_active = true;
-                bloom_gain = intensity / max_levels as f32;
+                bloom_active = intensity > 0.0;
+                bloom_gain = intensity;
+                bloom_level_scale = 1.0 / max_levels as f32;
             }
 
+            let distortion = film.lens.map_or(0.0f32, |l| l.distortion);
             let need_final_fx = film.ca.is_some_and(|v| v > 0.0)
                 || film.sharpen.is_some_and(|v| v > 0.0)
+                || distortion.abs() > 1e-5
                 || input.impact_flash.is_some()
                 || input.impact_shock.is_some();
 
@@ -2757,6 +3403,12 @@ impl WorkerState {
             );
             gl.u1i(progs.tonemap_grade, "u_has_bloom", i32::from(bloom_active));
             gl.u1f(progs.tonemap_grade, "u_bloom_intensity", bloom_gain);
+            gl.u1f(
+                progs.tonemap_grade,
+                "u_bloom_level_scale",
+                bloom_level_scale,
+            );
+            gl.u1f(progs.tonemap_grade, "u_halation", halation);
             gl.u1i(progs.tonemap_grade, "u_pbr", i32::from(film.pbr));
             gl.u1i(
                 progs.tonemap_grade,
@@ -2765,7 +3417,8 @@ impl WorkerState {
             );
             gl.u1f(progs.tonemap_grade, "u_exposure", input.lights.exposure);
             gl.u1i(progs.tonemap_grade, "u_tone", i32::from(film.tone));
-            gl.u1i(progs.tonemap_grade, "u_agx", i32::from(film.agx));
+            gl.u1i(progs.tonemap_grade, "u_tone_mode", film.tone_mode);
+            gl.u1i(progs.tonemap_grade, "u_tonemap_sky", i32::from(use_vol_sky));
             if let Some([lift, gamma, gain]) = film.balance {
                 gl.u1i(progs.tonemap_grade, "u_has_balance", 1);
                 gl.u3f(progs.tonemap_grade, "u_lift", lift);
@@ -2773,6 +3426,18 @@ impl WorkerState {
                 gl.u3f(progs.tonemap_grade, "u_gain", gain);
             } else {
                 gl.u1i(progs.tonemap_grade, "u_has_balance", 0);
+            }
+            if let Some(g) = film.lens.and_then(|l| l.grade) {
+                gl.u1i(progs.tonemap_grade, "u_has_cine_grade", 1);
+                gl.u1i(progs.tonemap_grade, "u_split_tone", i32::from(g.split_tone));
+                gl.u3f(progs.tonemap_grade, "u_warm_hi", g.warm_highlights);
+                gl.u3f(progs.tonemap_grade, "u_cool_sh", g.cool_shadows);
+                gl.u1f(progs.tonemap_grade, "u_shadow_str", g.shadow_strength);
+                gl.u1f(progs.tonemap_grade, "u_black_lift", g.black_lift);
+                gl.u1f(progs.tonemap_grade, "u_contrast", g.contrast);
+                gl.u1f(progs.tonemap_grade, "u_saturation", g.saturation);
+            } else {
+                gl.u1i(progs.tonemap_grade, "u_has_cine_grade", 0);
             }
             if let Some(vg) = film.vignette {
                 gl.u1i(progs.tonemap_grade, "u_has_vignette", 1);
@@ -2805,6 +3470,7 @@ impl WorkerState {
                 gl.u2f(final_prog, "u_size", [w as f32, h as f32]);
                 gl.u1f(final_prog, "u_ca", film.ca.unwrap_or(0.0));
                 gl.u1f(final_prog, "u_sharpen", film.sharpen.unwrap_or(0.0));
+                gl.u1f(final_prog, "u_distortion", distortion);
                 if let Some(fl) = input.impact_flash {
                     gl.u1i(final_prog, "u_has_flash", 1);
                     gl.u1i(final_prog, "u_flash_mode", fl.mode);
@@ -3012,6 +3678,7 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
                 pbos,
                 pbo_bytes: 0,
                 targets: None,
+                cloud_noise_3d: None,
                 shot: None,
             };
             let _ = init_tx.send(Ok(()));
@@ -3035,6 +3702,9 @@ fn spawn_worker() -> Result<GpuWorkerHandle, String> {
             let _ = state.end_shot();
             if let Some(mut t) = state.targets.take() {
                 t.destroy(&state.gl);
+            }
+            if let Some(t3d) = state.cloud_noise_3d.take() {
+                state.gl.delete_texture(t3d);
             }
             state.progs.destroy(&state.gl);
             state.gl.delete_vao(state.empty_vao);
@@ -3133,4 +3803,113 @@ impl Drop for GpuSession {
             let _ = reply_rx.recv();
         }
     }
+}
+
+fn hash3_periodic(ix: i32, iy: i32, iz: i32, period: i32, salt: u32) -> [f32; 3] {
+    let wx = ix.rem_euclid(period) as u32;
+    let wy = iy.rem_euclid(period) as u32;
+    let wz = iz.rem_euclid(period) as u32;
+    let mix = |s: u32| -> f32 {
+        let mut h = wx
+            .wrapping_mul(0x9e37_79b1)
+            .wrapping_add(wy.wrapping_mul(0x85eb_ca77))
+            .wrapping_add(wz.wrapping_mul(0xc2b2_ae3d))
+            .wrapping_add(s);
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x7feb_352d);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x846c_a68b);
+        h ^= h >> 16;
+        (h & 0x00ff_ffff) as f32 / 16_777_216.0
+    };
+    [
+        mix(salt),
+        mix(salt.wrapping_add(0x517c_c1b7)),
+        mix(salt.wrapping_add(0xa29d_3f11)),
+    ]
+}
+
+fn worley3_tile(u: f32, v: f32, w: f32, period: i32, salt: u32) -> f32 {
+    let pf = period as f32;
+    let px = u * pf;
+    let py = v * pf;
+    let pz = w * pf;
+    let ix = px.floor() as i32;
+    let iy = py.floor() as i32;
+    let iz = pz.floor() as i32;
+    let mut min_d2 = 9.0f32;
+    for dz in -1..=1 {
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let cx = ix + dx;
+                let cy = iy + dy;
+                let cz = iz + dz;
+                let jit = hash3_periodic(cx, cy, cz, period, salt);
+                let fx = cx as f32 + jit[0] - px;
+                let fy = cy as f32 + jit[1] - py;
+                let fz = cz as f32 + jit[2] - pz;
+                let d2 = fx * fx + fy * fy + fz * fz;
+                if d2 < min_d2 {
+                    min_d2 = d2;
+                }
+            }
+        }
+    }
+    (1.0 - min_d2.sqrt().clamp(0.0, 1.0)).clamp(0.0, 1.0)
+}
+
+fn value3_tile(u: f32, v: f32, w: f32, period: i32, salt: u32) -> f32 {
+    let pf = period as f32;
+    let px = u * pf;
+    let py = v * pf;
+    let pz = w * pf;
+    let ix = px.floor() as i32;
+    let iy = py.floor() as i32;
+    let iz = pz.floor() as i32;
+    let fx = px - ix as f32;
+    let fy = py - iy as f32;
+    let fz = pz - iz as f32;
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let sz = fz * fz * (3.0 - 2.0 * fz);
+    let c = |dx: i32, dy: i32, dz: i32| hash3_periodic(ix + dx, iy + dy, iz + dz, period, salt)[0];
+    let x00 = c(0, 0, 0) + (c(1, 0, 0) - c(0, 0, 0)) * sx;
+    let x10 = c(0, 1, 0) + (c(1, 1, 0) - c(0, 1, 0)) * sx;
+    let x01 = c(0, 0, 1) + (c(1, 0, 1) - c(0, 0, 1)) * sx;
+    let x11 = c(0, 1, 1) + (c(1, 1, 1) - c(0, 1, 1)) * sx;
+    let y0 = x00 + (x10 - x00) * sy;
+    let y1 = x01 + (x11 - x01) * sy;
+    y0 + (y1 - y0) * sz
+}
+
+fn perlin_fbm_tile(u: f32, v: f32, w: f32) -> f32 {
+    value3_tile(u, v, w, 4, 211) * 0.57
+        + value3_tile(u, v, w, 8, 337) * 0.29
+        + value3_tile(u, v, w, 16, 503) * 0.14
+}
+
+fn generate_cloud_noise_3d() -> Vec<u8> {
+    const N: usize = 64;
+    let mut out = vec![0u8; N * N * N * 4];
+    crate::parallel::rows(&mut out, N * N * 4, |z, slice| {
+        let w = (z as f32 + 0.5) / N as f32;
+        for y in 0..N {
+            let v = (y as f32 + 0.5) / N as f32;
+            for x in 0..N {
+                let u = (x as f32 + 0.5) / N as f32;
+                let w1 = worley3_tile(u, v, w, 4, 17);
+                let w2 = worley3_tile(u, v, w, 8, 53);
+                let w3 = worley3_tile(u, v, w, 16, 109);
+                let p = perlin_fbm_tile(u, v, w);
+                let w_fbm = w1 * 0.625 + w2 * 0.25 + w3 * 0.125;
+                let r = ((p * 0.65 + w_fbm * 0.55 - 0.15) / 0.85).clamp(0.0, 1.0);
+                let idx = (y * N + x) * 4;
+                slice[idx] = (r * 255.0).round() as u8;
+                slice[idx + 1] = (w1 * 255.0).round() as u8;
+                slice[idx + 2] = (w2 * 255.0).round() as u8;
+                slice[idx + 3] = (w3 * 255.0).round() as u8;
+            }
+        }
+    });
+    out
 }

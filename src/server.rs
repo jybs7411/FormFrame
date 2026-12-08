@@ -453,7 +453,7 @@ impl Runtime {
         let fast = job["dry_run"] == J::Bool(true)
             || matches!(
                 kind,
-                "inspect" | "sample" | "game-timing" | "sync-check" | "undo"
+                "inspect" | "mesh-qa" | "sample" | "game-timing" | "sync-check" | "undo"
             );
         let _permit = if fast {
             None
@@ -478,7 +478,7 @@ impl Runtime {
                 "sync-check" => Some(crate::stages::sync(job)?),
                 "triangulate" => Some(crate::multiview::triangulate(job)?),
                 "contact-detect" | "mirror-fix" => Some(crate::stages::clean(job)?),
-                "inspect" | "sample" | "score" | "diff" | "root-motion" | "rig"
+                "inspect" | "mesh-qa" | "sample" | "score" | "diff" | "root-motion" | "rig"
                     if (kind != "root-motion" || job["mode"].s().ok() == Some("extract"))
                         && (kind != "rig" || job["mode"].s().ok() == Some("qa_only")) =>
                 {

@@ -1,8 +1,10 @@
 use crate::{R, fail, image::Image, json::*, math::V};
 use std::process::{Command, Stdio};
 
+pub mod atmosphere;
 mod presets;
 mod sky;
+pub use atmosphere::AtmosphereConfig;
 pub use presets::apply_look_preset;
 use sky::Sky;
 pub struct OutlineConfig {
@@ -42,6 +44,53 @@ pub struct GodRaysConfig {
     pub light_pos: Option<[f64; 2]>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToneMode {
+    Aces = 0,
+    Agx = 1,
+    Hable = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotionBlurConfig {
+    pub shutter: f32,
+    pub samples: usize,
+    pub max_px: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CineGradeConfig {
+    pub split_tone: bool,
+    pub warm_highlights: [f32; 3],
+    pub cool_shadows: [f32; 3],
+    pub shadow_strength: f32,
+    pub black_lift: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LensConfig {
+    pub motion_blur: Option<MotionBlurConfig>,
+    pub halation: f32,
+    pub distortion: f32,
+    pub anamorphic_streaks: f32,
+    pub anamorphic_ghosts: f32,
+    pub dof_anamorphic: f32,
+    pub edge_blur: f32,
+    pub grade: Option<CineGradeConfig>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CameraBasis {
+    pub eye: V,
+    pub right: V,
+    pub up: V,
+    pub back: V,
+    pub focal: f64,
+    pub ortho: bool,
+}
+
 type SkyHdrCache = std::sync::Mutex<Option<(usize, usize, Vec<[f32; 3]>)>>;
 
 pub struct Film {
@@ -55,7 +104,7 @@ pub struct Film {
     pub floor_color: Option<[f64; 3]>,
     pub pbr: bool,
     pub tone: bool,
-    agx: bool,
+    tone_mode: ToneMode,
     pub exposure: f64,
     pub transparent: bool,
     pub ssr: Option<f64>,
@@ -77,6 +126,8 @@ pub struct Film {
     balance: Option<[[f32; 3]; 3]>,
     vignette: Option<[f32; 3]>,
     grain: Option<[f32; 2]>,
+    pub lens: Option<LensConfig>,
+    pub atmosphere: Option<AtmosphereConfig>,
 }
 fn flag(j: &J, default: bool) -> R<bool> {
     if *j == J::Null { Ok(default) } else { j.flag() }
@@ -95,6 +146,8 @@ pub fn hdr_options(j: &J) -> bool {
         "color_balance",
         "grain",
         "vignette",
+        "lens",
+        "atmosphere",
         "material_overrides",
         "point_lights",
         "spot_lights",
@@ -108,6 +161,8 @@ pub fn hdr_options(j: &J) -> bool {
         || !matches!(j["outline"], J::Null | J::Bool(false))
         || !matches!(j["aerial_fog"], J::Null | J::Bool(false))
         || !matches!(j["god_rays"], J::Null | J::Bool(false))
+        || !matches!(j["terrain"], J::Null | J::Bool(false))
+        || !j["instances"].list().unwrap_or(&[]).is_empty()
         || !matches!(j["cel_ramp"], J::Null | J::Bool(false))
         || !matches!(j["ink_wash"], J::Null | J::Bool(false))
         || !matches!(j["rim_light"], J::Null | J::Bool(false))
@@ -136,9 +191,10 @@ impl Film {
         let lighting = j["lighting"]
             .s()
             .unwrap_or(if enhanced { "studio" } else { "legacy" });
-        let agx = match j["tonemap_mode"].s().unwrap_or("aces") {
-            "aces" => false,
-            "agx" => true,
+        let tone_mode = match j["tonemap_mode"].s().unwrap_or("aces") {
+            "aces" => ToneMode::Aces,
+            "agx" => ToneMode::Agx,
+            "hable" => ToneMode::Hable,
             _ => return fail("unknown tonemap_mode"),
         };
         let advanced = hdr_options(j);
@@ -508,6 +564,130 @@ impl Film {
         } else {
             None
         };
+        let lens = if j["lens"] != J::Null {
+            let l = &j["lens"];
+            if !matches!(l, J::Obj(_)) {
+                return fail("lens must be an object");
+            }
+            let motion_blur = match &l["motion_blur"] {
+                J::Null => None,
+                J::Num(v) => {
+                    if !v.is_finite() || !(0.0..=8.0).contains(v) {
+                        return fail("lens.motion_blur must be 0..=8");
+                    }
+                    (*v > 0.0).then_some(MotionBlurConfig {
+                        shutter: *v as f32,
+                        samples: 16,
+                        max_px: 56.0,
+                    })
+                }
+                mb @ J::Obj(_) => {
+                    let shutter = mb["shutter"].opt_f(1.0)?;
+                    let samples = mb["samples"].opt_u(16)?;
+                    let max_px = mb["max_px"].opt_f(56.0)?;
+                    if !shutter.is_finite()
+                        || !(0.0..=8.0).contains(&shutter)
+                        || !(4..=32).contains(&samples)
+                        || !max_px.is_finite()
+                        || !(1.0..=128.0).contains(&max_px)
+                    {
+                        return fail("invalid lens.motion_blur parameters");
+                    }
+                    (shutter > 0.0).then_some(MotionBlurConfig {
+                        shutter: shutter as f32,
+                        samples,
+                        max_px: max_px as f32,
+                    })
+                }
+                _ => return fail("invalid lens.motion_blur value"),
+            };
+            let halation = l["halation"].opt_f(0.0)?;
+            let distortion = l["distortion"].opt_f(0.0)?;
+            let anamorphic_streaks = l["anamorphic_streaks"].opt_f(0.0)?;
+            let anamorphic_ghosts = l["anamorphic_ghosts"].opt_f(0.0)?;
+            let dof_anamorphic = l["dof_anamorphic"].opt_f(1.0)?;
+            let edge_blur = l["edge_blur"].opt_f(0.0)?;
+            if !halation.is_finite()
+                || !(0.0..=2.0).contains(&halation)
+                || !distortion.is_finite()
+                || !(-0.5..=0.5).contains(&distortion)
+                || !anamorphic_streaks.is_finite()
+                || !(0.0..=2.0).contains(&anamorphic_streaks)
+                || !anamorphic_ghosts.is_finite()
+                || !(0.0..=1.0).contains(&anamorphic_ghosts)
+                || !dof_anamorphic.is_finite()
+                || !(0.25..=1.0).contains(&dof_anamorphic)
+                || !edge_blur.is_finite()
+                || !(0.0..=24.0).contains(&edge_blur)
+            {
+                return fail("lens parameter out of documented range");
+            }
+            let grade = if l["grade"] != J::Null {
+                let g = &l["grade"];
+                let split_tone = flag(&g["split_tone"], true)?;
+                let warm_highlights = if g["warm_highlights"] != J::Null {
+                    let c = g["warm_highlights"].numbers::<3>()?;
+                    if c.iter().any(|&v| !v.is_finite() || v < 0.0) {
+                        return fail("invalid lens.grade.warm_highlights");
+                    }
+                    c.map(|v| v as f32)
+                } else {
+                    [1.045, 1.0, 0.91]
+                };
+                let cool_shadows = if g["cool_shadows"] != J::Null {
+                    let c = g["cool_shadows"].numbers::<3>()?;
+                    if c.iter().any(|&v| !v.is_finite() || v < 0.0) {
+                        return fail("invalid lens.grade.cool_shadows");
+                    }
+                    c.map(|v| v as f32)
+                } else {
+                    [0.90, 0.985, 1.10]
+                };
+                let shadow_strength = g["shadow_strength"].opt_f(0.65)?;
+                let black_lift = g["black_lift"].opt_f(0.0)?;
+                let contrast = g["contrast"].opt_f(0.0)?;
+                let saturation = g["saturation"].opt_f(1.0)?;
+                if !(0.0..=1.0).contains(&shadow_strength)
+                    || !(0.0..=0.1).contains(&black_lift)
+                    || !(0.0..=1.0).contains(&contrast)
+                    || !(0.0..=2.0).contains(&saturation)
+                {
+                    return fail("lens.grade parameter out of range");
+                }
+                Some(CineGradeConfig {
+                    split_tone,
+                    warm_highlights,
+                    cool_shadows,
+                    shadow_strength: shadow_strength as f32,
+                    black_lift: black_lift as f32,
+                    contrast: contrast as f32,
+                    saturation: saturation as f32,
+                })
+            } else {
+                None
+            };
+            let active = motion_blur.is_some()
+                || halation > 0.0
+                || distortion.abs() > 1e-6
+                || anamorphic_streaks > 0.0
+                || anamorphic_ghosts > 0.0
+                || dof_anamorphic < 0.999
+                || edge_blur > 0.0
+                || grade.is_some();
+            active.then_some(LensConfig {
+                motion_blur,
+                halation: halation as f32,
+                distortion: distortion as f32,
+                anamorphic_streaks: anamorphic_streaks as f32,
+                anamorphic_ghosts: anamorphic_ghosts as f32,
+                dof_anamorphic: dof_anamorphic as f32,
+                edge_blur: edge_blur as f32,
+                grade,
+            })
+        } else {
+            None
+        };
+        let atmosphere = AtmosphereConfig::parse(&j["atmosphere"])?;
         Ok(Self {
             ss,
             shadow: if shadows {
@@ -526,7 +706,7 @@ impl Film {
             floor_color,
             pbr,
             tone,
-            agx,
+            tone_mode,
             exposure,
             transparent,
             ssr,
@@ -548,6 +728,8 @@ impl Film {
             balance,
             vignette,
             grain,
+            lens,
+            atmosphere,
         })
     }
     pub fn working_bytes(&self, w: usize, h: usize, passes: &[String]) -> usize {
@@ -587,8 +769,8 @@ impl Film {
     pub(crate) fn contact(&self) -> bool {
         self.contact
     }
-    pub(crate) fn agx(&self) -> bool {
-        self.agx
+    pub(crate) fn tone_mode(&self) -> ToneMode {
+        self.tone_mode
     }
     pub(crate) fn ca(&self) -> Option<f64> {
         self.ca
@@ -614,6 +796,15 @@ impl Film {
     pub(crate) fn grain(&self) -> Option<[f32; 2]> {
         self.grain
     }
+    pub fn has_explicit_backdrop(&self) -> bool {
+        self.transparent
+            || self.background.is_some()
+            || self.sky.is_some()
+            || self.gradient.is_some()
+    }
+    pub fn tonemap_sky(&self) -> bool {
+        self.atmosphere.is_some() && !self.has_explicit_backdrop()
+    }
     pub fn backdrop_near_white(&self) -> bool {
         self.sky.is_none()
             && self.background.is_none()
@@ -626,13 +817,14 @@ impl Film {
         if !self.tone {
             return rgb;
         }
-        if self.agx {
-            return agx(rgb);
+        match self.tone_mode {
+            ToneMode::Agx => agx(rgb),
+            ToneMode::Hable => hable(rgb),
+            ToneMode::Aces => rgb.map(|v| {
+                let v = v.clamp(0., 1e15);
+                (v * (2.51 * v + 0.03) / (v * (2.43 * v + 0.59) + 0.14)).clamp(0., 1.)
+            }),
         }
-        rgb.map(|v| {
-            let v = v.clamp(0., 1e15);
-            (v * (2.51 * v + 0.03) / (v * (2.43 * v + 0.59) + 0.14)).clamp(0., 1.)
-        })
     }
 
     fn cached_sky_rgb(&self, sky: Sky, w: usize, h: usize) -> Vec<u8> {
@@ -758,7 +950,9 @@ impl Film {
             || self.aerial_fog.is_some()
             || self.outline.is_some()
             || self.bloom.is_some()
-            || self.dof.is_some();
+            || self.dof.is_some()
+            || self.lens.is_some()
+            || self.atmosphere.is_some();
         if need_hdr {
             if hdr.is_empty() {
                 let linear = srgb_table();
@@ -944,10 +1138,23 @@ impl Film {
                     }
                 });
             }
+            if let Some(atmo) = self.atmosphere
+                && let Some(cur_cam) = view.cur_cam
+            {
+                atmosphere::apply_atmosphere_cpu(
+                    hdr, z, emission, w, h, &atmo, &cur_cam, view.time,
+                );
+            }
             if let Some(ol) = &self.outline {
                 apply_outline(hdr, z, normals, mask_id, w, h, &view, ol);
             }
-            if let Some((f, aperture)) = self.dof {
+            if self
+                .lens
+                .is_some_and(|l| l.dof_anamorphic < 0.999 || l.edge_blur > 0.0)
+            {
+                let l = self.lens.unwrap();
+                apply_anamorphic_dof(hdr, z, w, h, self.dof, &view, l.dof_anamorphic, l.edge_blur);
+            } else if let Some((f, aperture)) = self.dof {
                 let src = hdr.clone();
                 let focus = f.unwrap_or(view.focus);
                 crate::parallel::rows(hdr, w, |y, row| {
@@ -982,6 +1189,13 @@ impl Film {
                     }
                 });
             }
+            if let Some(mb) = self.lens.and_then(|l| l.motion_blur)
+                && let (Some(cur_cam), Some(prev_cam)) = (view.cur_cam, view.prev_cam)
+                && !cur_cam.ortho
+                && !prev_cam.ortho
+            {
+                apply_motion_blur(hdr, z, w, h, cur_cam, prev_cam, mb);
+            }
             if self.pbr && (view.exposure - 1.0).abs() > 1e-9 {
                 let exp = view.exposure as f32;
                 crate::parallel::rows(hdr, w, |y, row| {
@@ -992,32 +1206,60 @@ impl Film {
                     }
                 });
             }
-            if let Some((threshold, intensity, radius)) = self.bloom
-                && intensity > 0.
+            let tm_sky = self.tonemap_sky();
+            if let Some(l) = self.lens
+                && (l.anamorphic_streaks > 0.0 || l.anamorphic_ghosts > 0.0)
+                && w >= 2
+                && h >= 2
             {
-                bloom(
+                apply_anamorphic_streaks(
                     hdr,
+                    z,
                     w,
                     h,
-                    threshold as f32,
-                    intensity as f32,
-                    radius,
-                    |i, halo| {
-                        if z[i] > 0. {
-                            halo
-                        } else {
-                            self.tone_color(halo)
-                        }
-                    },
+                    l.anamorphic_streaks,
+                    l.anamorphic_ghosts,
+                    tm_sky,
+                    |halo| self.tone_color(halo),
                 );
             }
+            let halation = self.lens.map_or(0.0f32, |l| l.halation);
+            let bloom_params = match self.bloom {
+                Some((threshold, intensity, radius)) if intensity > 0. || halation > 0.0 => {
+                    Some((threshold as f32, intensity as f32, radius))
+                }
+                _ if halation > 0.0 => Some((1.0f32, 0.0f32, 6usize)),
+                _ => None,
+            };
+            if let Some((threshold, intensity, radius)) = bloom_params {
+                let hal_tint = [1.0f32, 0.33, 0.12];
+                bloom_core(hdr, w, h, threshold, radius, |i, raw_halo| {
+                    let mut halo = [0.0f32; 3];
+                    if intensity > 0.0 {
+                        for k in 0..3 {
+                            halo[k] += raw_halo[k] * intensity;
+                        }
+                    }
+                    if halation > 0.0 {
+                        for k in 0..3 {
+                            halo[k] += hal_tint[k] * (raw_halo[k] - 0.35).max(0.0) * halation;
+                        }
+                    }
+                    if z[i] > 0. || tm_sky {
+                        halo
+                    } else {
+                        self.tone_color(halo)
+                    }
+                });
+            }
+            let cine_grade = self.lens.and_then(|l| l.grade);
             img.rgb.resize(w * h * 3, 0);
             crate::parallel::rows(&mut img.rgb, w * 3, |y, row| {
                 for (x, dst) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     let i = y * w + x;
                     let mut c = hdr[i];
                     // Backplates are already display-referred and their supplied RGB must round-trip.
-                    if z[i] > 0. {
+                    if z[i] > 0. || tm_sky {
                         c = self.tone_color(c);
                     }
                     if let Some([lift, gamma, gain]) = self.balance {
@@ -1027,6 +1269,9 @@ impl Film {
                                 .powf(1. / gamma[k])
                                 * gain[k];
                         }
+                    }
+                    if let Some(g) = cine_grade {
+                        apply_cine_grade(&mut c, &g);
                     }
                     if let Some([strength, radius, softness]) = self.vignette {
                         let dx = (2. * (x as f32 + 0.5) / w as f32) - 1.;
@@ -1051,6 +1296,10 @@ impl Film {
                 }
             });
             *hdr = Vec::new();
+        }
+        let distortion = self.lens.map_or(0.0f32, |l| l.distortion);
+        if distortion.abs() > 1e-5 && w > 1 && h > 1 {
+            apply_barrel_distortion(&mut img.rgb, w, h, distortion as f64);
         }
         if let Some(ca) = self.ca
             && ca > 0.
@@ -1129,6 +1378,9 @@ pub struct FilmView {
     pub key: V,
     pub exposure: f64,
     pub frame: usize,
+    pub time: f32,
+    pub cur_cam: Option<CameraBasis>,
+    pub prev_cam: Option<CameraBasis>,
 }
 
 fn srgb_table() -> &'static [f32; 256] {
@@ -1179,6 +1431,352 @@ fn contact_hit(
         }
     }
     false
+}
+
+fn hable_curve(x: f32) -> f32 {
+    let a = 0.15;
+    let b = 0.50;
+    let c = 0.10;
+    let d = 0.20;
+    let e = 0.02;
+    let f = 0.30;
+    ((x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f)) - e / f
+}
+
+fn hable(rgb: [f32; 3]) -> [f32; 3] {
+    let white = hable_curve(11.2);
+    rgb.map(|v| {
+        let x = (v * 1.9).clamp(0.0, 1e15);
+        (hable_curve(x) / white).clamp(0.0, 1.0)
+    })
+}
+
+fn smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn apply_cine_grade(c: &mut [f32; 3], g: &CineGradeConfig) {
+    let l = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).clamp(0.0, 1.0);
+    if g.split_tone {
+        let hi_t = smoothstep_f32(0.12, 0.70, l);
+        let sh_t = (1.0 - smoothstep_f32(0.0, 0.38, l)) * g.shadow_strength;
+        for k in 0..3 {
+            let warm = 1.0 + (g.warm_highlights[k] - 1.0) * hi_t;
+            c[k] *= warm;
+            c[k] = c[k] * (1.0 - sh_t) + (c[k] * g.cool_shadows[k]) * sh_t;
+        }
+    }
+    if g.black_lift > 0.0 {
+        let tint = [0.9, 1.0, 1.2];
+        for k in 0..3 {
+            c[k] = c[k] * (1.0 - g.black_lift) + g.black_lift * tint[k];
+        }
+    }
+    if g.contrast > 0.0 {
+        for ch in c.iter_mut() {
+            let v = ch.clamp(0.0, 1.0);
+            let sc = v * v * (3.0 - 2.0 * v);
+            *ch = *ch * (1.0 - g.contrast) + sc * g.contrast;
+        }
+    }
+    if (g.saturation - 1.0).abs() > 1e-5 {
+        let l2 = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        for ch in c.iter_mut() {
+            *ch = l2 + (*ch - l2) * g.saturation;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_anamorphic_dof(
+    hdr: &mut [[f32; 3]],
+    z: &[f32],
+    w: usize,
+    h: usize,
+    dof: Option<(Option<f64>, f64)>,
+    view: &FilmView,
+    oval_x: f32,
+    edge_blur: f32,
+) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let src = hdr.to_vec();
+    let max_rad = if edge_blur > 0.0 { 24.0 } else { 16.0 };
+    const SAMPLES: usize = 32;
+    const GOLDEN_ANGLE: f64 = 2.39996322972865332;
+    crate::parallel::rows(hdr, w, |y, row| {
+        let ny = 2.0 * (y as f64 + 0.5) / h as f64 - 1.0;
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let i = y * w + x;
+            let nx = 2.0 * (x as f64 + 0.5) / w as f64 - 1.0;
+            let r2_e = nx * nx + ny * ny * 0.26;
+            let te = ((r2_e - 0.28) / (1.22 - 0.28)).clamp(0.0, 1.0);
+            let edge_coc = edge_blur as f64 * te * te * (3.0 - 2.0 * te);
+            let d0 = if z[i] > 0.0 { 1.0 / z[i] as f64 } else { 1e6 };
+            let dof_coc = if let Some((f_opt, ap)) = dof
+                && ap > 0.0
+                && z[i] > 0.0
+            {
+                let focus = f_opt.unwrap_or(view.focus);
+                ((d0 - focus).abs() * ap * 8.0 / d0.max(0.1)).max(0.0)
+            } else {
+                0.0
+            };
+            let coc = (dof_coc + edge_coc).min(max_rad);
+            if coc < 0.35 {
+                continue;
+            }
+            let mut sum = src[i];
+            let mut wt = 1.0f32;
+            for k in 0..SAMPLES {
+                let frac = ((k as f64 + 0.5) / SAMPLES as f64).sqrt();
+                let ang = k as f64 * GOLDEN_ANGLE;
+                let (sa, ca) = ang.sin_cos();
+                let xx = (x as f64 + ca * oval_x as f64 * coc * frac).round() as isize;
+                let yy = (y as f64 + sa * coc * frac).round() as isize;
+                if xx < 0 || yy < 0 || xx >= w as isize || yy >= h as isize {
+                    continue;
+                }
+                let j = yy as usize * w + xx as usize;
+                let ds = if z[j] > 0.0 { 1.0 / z[j] as f64 } else { 1e6 };
+                if ds < d0 - 0.1 {
+                    continue;
+                }
+                for ch in 0..3 {
+                    sum[ch] += src[j][ch];
+                }
+                wt += 1.0;
+            }
+            *pixel = sum.map(|v| v / wt);
+        }
+    });
+}
+
+fn apply_motion_blur(
+    hdr: &mut [[f32; 3]],
+    z: &[f32],
+    w: usize,
+    h: usize,
+    cur: CameraBasis,
+    prev: CameraBasis,
+    mb: MotionBlurConfig,
+) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let src = hdr.to_vec();
+    let cx = w as f64 * 0.5;
+    let cy = h as f64 * 0.5;
+    let max_px = mb.max_px as f64;
+    let samples = mb.samples.max(4);
+    crate::parallel::rows(hdr, w, |y, row| {
+        let sy = cy - (y as f64 + 0.5);
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let i = y * w + x;
+            let sx = x as f64 + 0.5 - cx;
+            let d0 = if z[i] > 0.0 { 1.0 / z[i] as f64 } else { 1e4 };
+            let wp = if z[i] > 0.0 {
+                let pc_x = sx * d0 / cur.focal;
+                let pc_y = sy * d0 / cur.focal;
+                cur.eye + cur.right * pc_x + cur.up * pc_y - cur.back * d0
+            } else {
+                let dir =
+                    (cur.right * (sx / cur.focal) + cur.up * (sy / cur.focal) - cur.back).unit();
+                cur.eye + dir * 1e4
+            };
+            let dp = wp - prev.eye;
+            let px = dp.dot(prev.right);
+            let py = dp.dot(prev.up);
+            let pz = -dp.dot(prev.back);
+            if pz <= 0.01 {
+                continue;
+            }
+            let prev_sx = cx + px * prev.focal / pz;
+            let prev_sy = cy - py * prev.focal / pz;
+            let mut vx = ((x as f64 + 0.5) - prev_sx) * mb.shutter as f64;
+            let mut vy = ((y as f64 + 0.5) - prev_sy) * mb.shutter as f64;
+            let vlen = (vx * vx + vy * vy).sqrt();
+            if vlen < 0.35 {
+                continue;
+            }
+            if vlen > max_px {
+                let scale = max_px / vlen;
+                vx *= scale;
+                vy *= scale;
+            }
+            let ign =
+                (52.9829189_f64 * (0.06711056 * x as f64 + 0.00583715 * y as f64).fract()).fract();
+            let zc = if z[i] > 0.0 { d0 } else { 1e6 };
+            let mut acc = [0.0f32; 3];
+            let mut ws = 0.0f32;
+            for s in 0..samples {
+                let t = (s as f64 + ign) / samples as f64 - 0.5;
+                let sx2 = ((x as f64 + 0.5) + vx * t).floor() as isize;
+                let sy2 = ((y as f64 + 0.5) + vy * t).floor() as isize;
+                if sx2 < 0 || sy2 < 0 || sx2 >= w as isize || sy2 >= h as isize {
+                    continue;
+                }
+                let j = sy2 as usize * w + sx2 as usize;
+                let zs = if z[j] > 0.0 { 1.0 / z[j] as f64 } else { 1e6 };
+                if zs < zc * 0.93 {
+                    continue;
+                }
+                for ch in 0..3 {
+                    acc[ch] += src[j][ch];
+                }
+                ws += 1.0;
+            }
+            if ws > 0.5 {
+                *pixel = acc.map(|v| v / ws);
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_anamorphic_streaks(
+    hdr: &mut [[f32; 3]],
+    z: &[f32],
+    w: usize,
+    h: usize,
+    streaks: f32,
+    ghosts: f32,
+    tonemap_sky: bool,
+    tone_sky: impl Fn([f32; 3]) -> [f32; 3] + Sync,
+) {
+    let hw = w.div_ceil(2).max(1);
+    let hh = h.div_ceil(2).max(1);
+    let mut hi = vec![[0.0f32; 3]; hw * hh];
+    crate::parallel::rows(&mut hi, hw, |y, row| {
+        for (x, p) in row.iter_mut().enumerate() {
+            let mut sum = [0.0f32; 3];
+            let mut cnt = 0.0f32;
+            for sy in 2 * y..(2 * y + 2).min(h) {
+                for sx in 2 * x..(2 * x + 2).min(w) {
+                    let c = hdr[sy * w + sx];
+                    let clamped = c.map(|v| v.clamp(0.0, 14.0));
+                    let peak = clamped[0].max(clamped[1]).max(clamped[2]);
+                    let gain = (1.0 - 1.6 / peak.max(1e-12)).max(0.0);
+                    for k in 0..3 {
+                        sum[k] += clamped[k] * gain;
+                    }
+                    cnt += 1.0;
+                }
+            }
+            *p = sum.map(|v| v / cnt.max(1.0));
+        }
+    });
+    let mut streak_buf = hi.clone();
+    if streaks > 0.0 {
+        let mut tmp = vec![[0.0f32; 3]; hw * hh];
+        for step in [1usize, 3, 9, 27] {
+            crate::parallel::rows(&mut tmp, hw, |y, row| {
+                let row_off = y * hw;
+                for (x, p) in row.iter_mut().enumerate() {
+                    let xl = x.saturating_sub(step);
+                    let xr = (x + step).min(hw - 1);
+                    let xl2 = x.saturating_sub(step * 2);
+                    let xr2 = (x + step * 2).min(hw - 1);
+                    for k in 0..3 {
+                        p[k] = 0.12 * streak_buf[row_off + xl2][k]
+                            + 0.22 * streak_buf[row_off + xl][k]
+                            + 0.32 * streak_buf[row_off + x][k]
+                            + 0.22 * streak_buf[row_off + xr][k]
+                            + 0.12 * streak_buf[row_off + xr2][k];
+                    }
+                }
+            });
+            std::mem::swap(&mut streak_buf, &mut tmp);
+        }
+    }
+    let sample_hi = |buf: &[[f32; 3]], fx: f32, fy: f32| -> [f32; 3] {
+        let x = fx.clamp(0.0, (hw - 1) as f32);
+        let y = fy.clamp(0.0, (hh - 1) as f32);
+        let x0 = x.floor() as usize;
+        let y0 = y.floor() as usize;
+        let x1 = (x0 + 1).min(hw - 1);
+        let y1 = (y0 + 1).min(hh - 1);
+        let tx = x - x0 as f32;
+        let ty = y - y0 as f32;
+        std::array::from_fn(|k| {
+            let a = buf[y0 * hw + x0][k] * (1.0 - tx) + buf[y0 * hw + x1][k] * tx;
+            let b = buf[y1 * hw + x0][k] * (1.0 - tx) + buf[y1 * hw + x1][k] * tx;
+            a * (1.0 - ty) + b * ty
+        })
+    };
+    let streak_tint = [0.86f32, 0.94, 1.12];
+    let g_tint1 = [0.68f32, 0.92, 1.18];
+    let g_tint2 = [1.15f32, 0.84, 0.66];
+    crate::parallel::rows(hdr, w, |y, row| {
+        let fy = (y as f32 + 0.5) * 0.5 - 0.5;
+        let ny = (y as f32 + 0.5) / h as f32 - 0.5;
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let fx = (x as f32 + 0.5) * 0.5 - 0.5;
+            let nx = (x as f32 + 0.5) / w as f32 - 0.5;
+            let mut add = [0.0f32; 3];
+            if streaks > 0.0 {
+                let s = sample_hi(&streak_buf, fx, fy);
+                for k in 0..3 {
+                    add[k] += s[k] * streak_tint[k] * streaks;
+                }
+            }
+            if ghosts > 0.0 {
+                let r2 = nx * nx + ny * ny;
+                let vig = (1.0 - r2 * 2.2).clamp(0.0, 1.0);
+                let g1x = (0.5 - nx * 0.65) * hw as f32 - 0.5;
+                let g1y = (0.5 - ny * 0.65) * hh as f32 - 0.5;
+                let g2x = (0.5 - nx * 1.25) * hw as f32 - 0.5;
+                let g2y = (0.5 - ny * 1.25) * hh as f32 - 0.5;
+                let s1 = sample_hi(&hi, g1x, g1y);
+                let s2 = sample_hi(&hi, g2x, g2y);
+                for k in 0..3 {
+                    add[k] += (s1[k] * g_tint1[k] + s2[k] * g_tint2[k] * 0.7) * vig * ghosts;
+                }
+            }
+            let i = y * w + x;
+            let fin = if z[i] > 0.0 || tonemap_sky {
+                add
+            } else {
+                tone_sky(add)
+            };
+            for k in 0..3 {
+                pixel[k] += fin[k];
+            }
+        }
+    });
+}
+
+fn apply_barrel_distortion(rgb: &mut [u8], w: usize, h: usize, k: f64) {
+    let src = rgb.to_vec();
+    let cx = w as f64 * 0.5;
+    let cy = h as f64 * 0.5;
+    crate::parallel::rows(rgb, w * 3, |y, row| {
+        let dy = (y as f64 + 0.5 - cy) / cy;
+        for (x, dst) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let dx = (x as f64 + 0.5 - cx) / cx;
+            let r2 = dx * dx + dy * dy * 0.26;
+            let scale = 1.0 + k * r2;
+            let fx = (cx + dx * scale * cx - 0.5).clamp(0.0, (w - 1) as f64);
+            let fy = (cy + dy * scale * cy - 0.5).clamp(0.0, (h - 1) as f64);
+            let x0 = fx.floor() as usize;
+            let y0 = fy.floor() as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            let tx = fx - x0 as f64;
+            let ty = fy - y0 as f64;
+            for ch in 0..3 {
+                let c00 = src[(y0 * w + x0) * 3 + ch] as f64;
+                let c10 = src[(y0 * w + x1) * 3 + ch] as f64;
+                let c01 = src[(y1 * w + x0) * 3 + ch] as f64;
+                let c11 = src[(y1 * w + x1) * 3 + ch] as f64;
+                let v =
+                    (c00 * (1.0 - tx) + c10 * tx) * (1.0 - ty) + (c01 * (1.0 - tx) + c11 * tx) * ty;
+                dst[ch] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    });
 }
 
 fn agx(rgb: [f32; 3]) -> [f32; 3] {
@@ -1386,12 +1984,26 @@ fn apply_outline(
     });
 }
 
+#[cfg(test)]
 fn bloom(
     hdr: &mut [[f32; 3]],
     w: usize,
     h: usize,
     threshold: f32,
     intensity: f32,
+    radius: usize,
+    composite: impl Fn(usize, [f32; 3]) -> [f32; 3] + Sync,
+) {
+    bloom_core(hdr, w, h, threshold, radius, |i, raw| {
+        composite(i, raw.map(|v| v * intensity))
+    });
+}
+
+fn bloom_core(
+    hdr: &mut [[f32; 3]],
+    w: usize,
+    h: usize,
+    threshold: f32,
     radius: usize,
     composite: impl Fn(usize, [f32; 3]) -> [f32; 3] + Sync,
 ) {
@@ -1450,7 +2062,7 @@ fn bloom(
             break;
         }
     }
-    let gain = intensity / levels.len() as f32;
+    let gain = 1.0 / levels.len() as f32;
     while let Some((sw, sh, src)) = levels.pop() {
         let final_level = levels.is_empty();
         let (dw, dh, dst, factor) = match levels.last_mut() {
@@ -1499,6 +2111,9 @@ mod tests {
             key: V(1., 0., 0.),
             exposure: 1.,
             frame,
+            time: 0.0,
+            cur_cam: None,
+            prev_cam: None,
         }
     }
     fn process(options: &str, rgb: Vec<[f32; 3]>, w: usize, z: &[f32], frame: usize) -> Vec<u8> {
@@ -1534,11 +2149,101 @@ mod tests {
         ];
         let z = [1.; 6];
         let agx = process(r#"{"tonemap_mode":"agx"}"#, radiance.clone(), 6, &z, 0);
+        let hable = process(r#"{"tonemap_mode":"hable"}"#, radiance.clone(), 6, &z, 0);
         let aces = process(r#"{"tonemap_mode":"aces"}"#, radiance, 6, &z, 0);
         assert_eq!(agx[0], 0);
         assert!(agx[3] > agx[0] && agx[6] > agx[3] && agx[9] > agx[6]);
         assert!(agx[16] > agx[13] && agx[17] > agx[14]);
         assert_ne!(agx, aces);
+        assert_eq!(hable[0], 0);
+        assert!(hable[3] > hable[0] && hable[6] > hable[3]);
+        assert_ne!(hable, aces);
+    }
+    #[test]
+    fn cine_lens_grade_halation_distortion_streaks_and_motion_blur() {
+        // Halation produces warm red-orange bleed around a bright cluster
+        let (w, h) = (33, 33);
+        let mut hdr = vec![[0.05; 3]; w * h];
+        let z = vec![1.0f32; w * h];
+        for dy in -1isize..=1 {
+            for dx in -1isize..=1 {
+                let py = (h as isize / 2 + dy) as usize;
+                let px = (w as isize / 2 + dx) as usize;
+                hdr[py * w + px] = [40.0, 40.0, 40.0];
+            }
+        }
+        let base = process(r#"{"tonemap_mode":"hable"}"#, hdr.clone(), w, &z, 0);
+        let hal = process(
+            r#"{"tonemap_mode":"hable","lens":{"halation":0.8}}"#,
+            hdr.clone(),
+            w,
+            &z,
+            0,
+        );
+        let n_idx = ((h / 2) * w + w / 2 + 2) * 3;
+        assert!(hal[n_idx] > base[n_idx], "expected red halation bleed");
+        assert!(hal[n_idx] > hal[n_idx + 2], "halation should skew warm");
+
+        // Anamorphic streaks + grade + distortion run cleanly and produce distinct output
+        let graded = process(
+            r#"{"tonemap_mode":"hable","lens":{"anamorphic_streaks":0.35,"anamorphic_ghosts":0.05,"distortion":0.08,"dof_anamorphic":0.6,"edge_blur":6.0,"grade":{"split_tone":true,"contrast":0.45,"black_lift":0.01,"saturation":1.1}}}"#,
+            hdr,
+            w,
+            &z,
+            0,
+        );
+        assert_ne!(graded, base);
+
+        // Motion blur depth gate: foreground object should NOT smear onto distant sky pixel
+        let (mw, mh) = (24, 16);
+        let mut m_hdr = vec![[0.05, 0.08, 0.14]; mw * mh];
+        let mut m_z = vec![0.0f32; mw * mh];
+        for y in 4..12 {
+            for x in 8..16 {
+                m_hdr[y * mw + x] = [2.0, 0.1, 0.1];
+                m_z[y * mw + x] = 0.5; // d = 2.0 m
+            }
+        }
+        let cam_cur = CameraBasis {
+            eye: V(0.0, 0.0, 5.0),
+            right: V(1.0, 0.0, 0.0),
+            up: V(0.0, 1.0, 0.0),
+            back: V(0.0, 0.0, 1.0),
+            focal: 40.0,
+            ortho: false,
+        };
+        let cam_prev = CameraBasis {
+            eye: V(-0.6, 0.0, 5.0),
+            ..cam_cur
+        };
+        let f_mb = Film::new(
+            &parse(br#"{"tonemap_mode":"hable","lens":{"motion_blur":{"shutter":1.5,"samples":16,"max_px":32}}}"#).unwrap(),
+            mw,
+            mh,
+        )
+        .unwrap();
+        let mut im_mb = Image::new(mw, mh);
+        let mut hdr_copy = m_hdr.clone();
+        f_mb.post(
+            &mut im_mb,
+            &mut hdr_copy,
+            &m_z,
+            &[],
+            &[],
+            &[],
+            FilmView {
+                cur_cam: Some(cam_cur),
+                prev_cam: Some(cam_prev),
+                ..view(1)
+            },
+        );
+        // Sky pixel adjacent to moving red foreground must stay blue sky (no red bleed)
+        let sky_px = (8 * mw + 6) * 3;
+        assert!(
+            im_mb.rgb[sky_px] <= 66 && im_mb.rgb[sky_px + 2] > im_mb.rgb[sky_px],
+            "sky pixel leaked foreground red: {:?}",
+            &im_mb.rgb[sky_px..sky_px + 3]
+        );
     }
     #[test]
     fn balance_vignette_and_grain_are_frame_deterministic() {

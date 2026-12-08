@@ -143,6 +143,8 @@ struct Frame {
     pub(super) mask_id: Vec<u16>,
     pub(super) hero_mask: Vec<u8>,
     pub(super) vfx_cover: Vec<u8>,
+    pub(super) diag_n: Vec<[f32; 3]>,
+    pub(super) diag_curv: Vec<f32>,
     readability: Option<crate::readability::FrameReadability>,
 }
 impl Frame {
@@ -156,6 +158,8 @@ impl Frame {
         let need_n = film.ao
             || ((film.ssr.is_some() || film.ssgi.is_some() || film.outline.is_some())
                 && !hdr.is_empty());
+        let need_zebra = names.iter().any(|n| n == "zebra");
+        let need_curv = names.iter().any(|n| n == "curvature");
         let ssr_surf = if film.ssr.is_some() && !hdr.is_empty() {
             vec![[255, 0]; w * h]
         } else {
@@ -173,6 +177,16 @@ impl Frame {
         };
         let hero_mask = if has_rgb { vec![0; w * h] } else { Vec::new() };
         let vfx_cover = if has_rgb { vec![0; w * h] } else { Vec::new() };
+        let diag_n = if need_zebra || need_curv {
+            vec![[0.0; 3]; w * h]
+        } else {
+            Vec::new()
+        };
+        let diag_curv = if need_curv {
+            vec![0.0; w * h]
+        } else {
+            Vec::new()
+        };
         Self {
             images: names
                 .iter()
@@ -198,6 +212,8 @@ impl Frame {
             mask_id,
             hero_mask,
             vfx_cover,
+            diag_n,
+            diag_curv,
             readability: None,
             hdr,
             has_emitter: false,
@@ -481,12 +497,23 @@ impl Frame {
             }
         }
     }
-    fn prepare_environment(&mut self, view: View, style: Style, film: &Film) {
+    fn prepare_environment(&mut self, view: View, style: Style, film: &Film, time: f32) {
         if !self.hdr.is_empty() {
             let rig = view
                 .lights
                 .unwrap_or_else(|| Lights::preset(style, film.exposure, view.basis(), true));
             self.environment = Some(Environment::new(rig, film.environment_colors()));
+            if film.tonemap_sky()
+                && let Some(atmo) = film.atmosphere
+            {
+                self.hdr = crate::film::atmosphere::render_sky_hdr_cpu(
+                    &atmo,
+                    &camera_basis(&view, 1),
+                    view.w,
+                    view.h,
+                    time,
+                );
+            }
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -884,6 +911,10 @@ impl Frame {
                         }
                         if !blend && !self.hero_mask.is_empty() {
                             self.hero_mask[i] = u8::from(node_offset == 0);
+                        }
+                        if !blend && !self.diag_n.is_empty() {
+                            let n_f = if normal.2 < 0.0 { -normal } else { normal };
+                            self.diag_n[i] = [n_f.0 as f32, n_f.1 as f32, n_f.2 as f32];
                         }
                         if !blend {
                             self.z[i] = if emitter {
@@ -1561,11 +1592,212 @@ impl Frame {
         is_flash
     }
 
+    fn resolve_diagnostic_passes(&mut self, view: View) {
+        let sw = view.w;
+        let sh = view.h;
+        if sw == 0 || sh == 0 || (self.diag_n.is_empty() && self.diag_curv.is_empty()) {
+            return;
+        }
+        let z = &self.z;
+        let dn = &self.diag_n;
+        let dc = &self.diag_curv;
+        let view_vec = |px: usize, py: usize| -> V {
+            if view.ortho {
+                V(0.0, 0.0, 1.0)
+            } else {
+                let vx = (px as f64 + 0.5 - sw as f64 * 0.5) / view.focal.max(1e-6);
+                let vy = (sh as f64 * 0.5 - (py as f64 + 0.5)) / view.focal.max(1e-6);
+                V(-vx, -vy, 1.0).unit()
+            }
+        };
+        let same_surf = |zc: f32, znb: f32| -> bool {
+            znb != 0.0 && ((zc.abs() - znb.abs()).abs() / zc.abs().max(znb.abs()).max(1e-6)) < 0.03
+        };
+        let norm_at = |idx: usize, v: V| -> V {
+            let raw = V(dn[idx][0] as f64, dn[idx][1] as f64, dn[idx][2] as f64);
+            let n = if raw.len() < 1e-6 {
+                V(0.0, 0.0, 1.0)
+            } else {
+                raw.unit()
+            };
+            if n.dot(v) < 0.0 { -n } else { n }
+        };
+
+        for (name, img) in &mut self.images {
+            match name.as_str() {
+                "zebra" if !dn.is_empty() => {
+                    let phase_at = |px: usize, py: usize| -> f64 {
+                        let v = view_vec(px, py);
+                        let n = norm_at(py * sw + px, v);
+                        let r = n * (2.0 * n.dot(v)) - v;
+                        (0.94 * r.1 + 0.34 * r.0) * 14.0
+                    };
+                    crate::parallel::rows(&mut img.rgb, sw * 3, |y, row| {
+                        for x in 0..sw {
+                            let i = y * sw + x;
+                            let zc = z[i];
+                            if zc == 0.0 {
+                                row[3 * x..3 * x + 3].copy_from_slice(&[26, 28, 34]);
+                                continue;
+                            }
+                            let v = view_vec(x, y);
+                            let n = norm_at(i, v);
+                            let phi = phase_at(x, y);
+                            let mut dphi_dx = 0.0;
+                            let left_ok = x > 0 && same_surf(zc, z[i - 1]);
+                            let right_ok = x + 1 < sw && same_surf(zc, z[i + 1]);
+                            if left_ok && right_ok {
+                                dphi_dx = 0.5 * (phase_at(x + 1, y) - phase_at(x - 1, y));
+                            } else if right_ok {
+                                dphi_dx = phase_at(x + 1, y) - phi;
+                            } else if left_ok {
+                                dphi_dx = phi - phase_at(x - 1, y);
+                            }
+                            let mut dphi_dy = 0.0;
+                            let up_ok = y > 0 && same_surf(zc, z[i - sw]);
+                            let down_ok = y + 1 < sh && same_surf(zc, z[i + sw]);
+                            if up_ok && down_ok {
+                                dphi_dy = 0.5 * (phase_at(x, y + 1) - phase_at(x, y - 1));
+                            } else if down_ok {
+                                dphi_dy = phase_at(x, y + 1) - phi;
+                            } else if up_ok {
+                                dphi_dy = phi - phase_at(x, y - 1);
+                            }
+                            let fw = dphi_dx.hypot(dphi_dy).max(0.03);
+                            let s = (phi * std::f64::consts::PI).sin();
+                            let sharp = (s / (fw * 1.15).max(0.06)).clamp(-1.0, 1.0);
+                            let band = 0.5 + 0.5 * (sharp * (1.5 - 0.5 * sharp * sharp));
+                            let atten = (-0.5 * (fw * 1.35).powi(2)).exp();
+                            let val = 0.5 + (band - 0.5) * atten;
+                            let c = 18.0 + val * 228.0;
+                            let nv = n.dot(v).clamp(0.0, 1.0);
+                            let rim = (1.0 - nv).powi(3);
+                            row[3 * x] = c.round().clamp(0.0, 255.0) as u8;
+                            row[3 * x + 1] =
+                                (c * (1.0 - 0.08 * rim)).round().clamp(0.0, 255.0) as u8;
+                            row[3 * x + 2] = (c + 14.0 * rim).round().clamp(0.0, 255.0) as u8;
+                        }
+                    });
+                }
+                "curvature" if !dn.is_empty() && !dc.is_empty() => {
+                    let lerp_rgb = |a: [f64; 3], b: [f64; 3], t: f64| -> [u8; 3] {
+                        let t = t.clamp(0.0, 1.0);
+                        std::array::from_fn(|k| {
+                            (a[k] + (b[k] - a[k]) * t).round().clamp(0.0, 255.0) as u8
+                        })
+                    };
+                    crate::parallel::rows(&mut img.rgb, sw * 3, |y, row| {
+                        for x in 0..sw {
+                            let i = y * sw + x;
+                            let zc = z[i];
+                            if zc == 0.0 {
+                                row[3 * x..3 * x + 3].copy_from_slice(&[32, 34, 40]);
+                                continue;
+                            }
+                            if dc[i] >= 2.5 {
+                                // Un-beveled razor edge warning (magenta/red)
+                                row[3 * x..3 * x + 3].copy_from_slice(&[255, 24, 118]);
+                                continue;
+                            }
+                            let vc = view_vec(x, y);
+                            let nc = norm_at(i, vc);
+                            let left_ok = x > 0 && same_surf(zc, z[i - 1]);
+                            let right_ok = x + 1 < sw && same_surf(zc, z[i + 1]);
+                            let div_x = if left_ok && right_ok {
+                                let nl = norm_at(i - 1, view_vec(x - 1, y));
+                                let nr = norm_at(i + 1, view_vec(x + 1, y));
+                                0.5 * (nr.0 - nl.0)
+                            } else if right_ok {
+                                norm_at(i + 1, view_vec(x + 1, y)).0 - nc.0
+                            } else if left_ok {
+                                nc.0 - norm_at(i - 1, view_vec(x - 1, y)).0
+                            } else {
+                                0.0
+                            };
+                            let up_ok = y > 0 && same_surf(zc, z[i - sw]);
+                            let down_ok = y + 1 < sh && same_surf(zc, z[i + sw]);
+                            let div_y = if up_ok && down_ok {
+                                let nu = norm_at(i - sw, view_vec(x, y - 1));
+                                let nd = norm_at(i + sw, view_vec(x, y + 1));
+                                0.5 * (nu.1 - nd.1)
+                            } else if up_ok {
+                                norm_at(i - sw, view_vec(x, y - 1)).1 - nc.1
+                            } else if down_ok {
+                                nc.1 - norm_at(i + sw, view_vec(x, y + 1)).1
+                            } else {
+                                0.0
+                            };
+                            // Concave depth pocket cavity term (z stores 1/cam_z; smaller z = further = valley)
+                            let mut z_nb_sum = 0.0f32;
+                            let mut z_nb_n = 0;
+                            if left_ok {
+                                z_nb_sum += z[i - 1].abs();
+                                z_nb_n += 1;
+                            }
+                            if right_ok {
+                                z_nb_sum += z[i + 1].abs();
+                                z_nb_n += 1;
+                            }
+                            if up_ok {
+                                z_nb_sum += z[i - sw].abs();
+                                z_nb_n += 1;
+                            }
+                            if down_ok {
+                                z_nb_sum += z[i + sw].abs();
+                                z_nb_n += 1;
+                            }
+                            let cavity = if z_nb_n >= 2 {
+                                let rel = ((zc.abs() - z_nb_sum / z_nb_n as f32)
+                                    / zc.abs().max(1e-6))
+                                    as f64;
+                                (rel * 35.0).clamp(-0.6, 0.2)
+                            } else {
+                                0.0
+                            };
+                            let k = ((div_x + div_y) * 1.45 + dc[i] as f64 * 0.85 + cavity)
+                                .clamp(-1.0, 1.0);
+                            let color = if k.abs() < 0.06 {
+                                [128, 128, 128]
+                            } else if k > 0.0 {
+                                let t = (k - 0.06) / 0.94;
+                                if t < 0.55 {
+                                    lerp_rgb([128.0, 128.0, 128.0], [245.0, 205.0, 55.0], t / 0.55)
+                                } else {
+                                    lerp_rgb(
+                                        [245.0, 205.0, 55.0],
+                                        [255.0, 130.0, 30.0],
+                                        (t - 0.55) / 0.45,
+                                    )
+                                }
+                            } else {
+                                let t = (-k - 0.06) / 0.94;
+                                if t < 0.55 {
+                                    lerp_rgb([128.0, 128.0, 128.0], [40.0, 210.0, 225.0], t / 0.55)
+                                } else {
+                                    lerp_rgb(
+                                        [40.0, 210.0, 225.0],
+                                        [30.0, 105.0, 245.0],
+                                        (t - 0.55) / 0.45,
+                                    )
+                                }
+                            };
+                            row[3 * x..3 * x + 3].copy_from_slice(&color);
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn resolve(
         &mut self,
         film: &Film,
         view: View,
+        prev_view: Option<View>,
         frame: usize,
+        time: f32,
         geometry: &[Geometry],
         style: Style,
         impacts: &[crate::vfx::ImpactInstance],
@@ -1573,6 +1805,7 @@ impl Frame {
         let ss = film.ss;
         let w = view.w / ss;
         let h = view.h / ss;
+        self.resolve_diagnostic_passes(view);
         let depth = if ss == 2 {
             let mut depth = vec![0.; w * h];
             let mut normals = if !self.normals.is_empty() {
@@ -1681,7 +1914,7 @@ impl Frame {
                                         as u8
                                 }
                                 "depth" => img.rgb[near],
-                                "rgb" => {
+                                "rgb" | "zebra" | "curvature" => {
                                     ((s.iter().map(|&j| img.rgb[3 * j + k] as u16).sum::<u16>()
                                         + 2)
                                         / 4) as u8
@@ -1766,6 +1999,9 @@ impl Frame {
                     key: view.normal(view.key()),
                     exposure: view.lights.map_or(film.exposure, |l| l.exposure),
                     frame,
+                    time,
+                    cur_cam: Some(camera_basis(&view, ss)),
+                    prev_cam: prev_view.map(|pv| camera_basis(&pv, ss)),
                 },
             );
             let is_impact_flash =
@@ -1813,6 +2049,7 @@ impl Frame {
             emitter: bool,
             alpha_test: bool,
             front: bool,
+            clipped_near: bool,
             mask: [u8; 3],
             xmin: usize,
             xmax: usize,
@@ -1919,6 +2156,7 @@ impl Frame {
                         * g.winding;
                     let basis = paint.and_then(|m| m.basis(mid, tri, tri.map(|i| verts[i])));
                     let slot = clipped.len() as u32;
+                    let clipped_near = n != 3 || a.2 < NEAR || b.2 < NEAR || c.2 < NEAR;
                     clipped.push(ClippedTri {
                         geom_idx,
                         tri_idx,
@@ -1929,6 +2167,7 @@ impl Frame {
                         emitter,
                         alpha_test,
                         front: area * g.winding < 0.0,
+                        clipped_near,
                         mask,
                         xmin,
                         xmax,
@@ -1954,6 +2193,8 @@ impl Frame {
         let use_albedo = !self.albedo.is_empty();
         let use_mask_id = !self.mask_id.is_empty();
         let use_hero_mask = !self.hero_mask.is_empty();
+        let use_diag_n = !self.diag_n.is_empty();
+        let use_diag_curv = !self.diag_curv.is_empty();
 
         let mut z_bands: Vec<&mut [f32]> = self.z.chunks_mut(strip_elems).collect();
         let mut hdr_bands: Vec<&mut [[f32; 3]]> = if use_hdr {
@@ -1986,6 +2227,16 @@ impl Frame {
         } else {
             Vec::new()
         };
+        let mut diag_n_bands: Vec<&mut [[f32; 3]]> = if use_diag_n {
+            self.diag_n.chunks_mut(strip_elems).collect()
+        } else {
+            Vec::new()
+        };
+        let mut diag_curv_bands: Vec<&mut [f32]> = if use_diag_curv {
+            self.diag_curv.chunks_mut(strip_elems).collect()
+        } else {
+            Vec::new()
+        };
 
         let mut img_bands: Vec<(ImgPass, Vec<&mut [u8]>)> = Vec::new();
         for (name, img) in &mut self.images {
@@ -2011,6 +2262,8 @@ impl Frame {
             albedo: Option<&'a mut [[u8; 3]]>,
             mask_id: Option<&'a mut [u16]>,
             hero_mask: Option<&'a mut [u8]>,
+            diag_n: Option<&'a mut [[f32; 3]]>,
+            diag_curv: Option<&'a mut [f32]>,
             imgs: Vec<(ImgPass, &'a mut [u8])>,
         }
 
@@ -2034,6 +2287,12 @@ impl Frame {
             } else {
                 None
             };
+            let diag_n_slice = if use_diag_n { diag_n_bands.pop() } else { None };
+            let diag_curv_slice = if use_diag_curv {
+                diag_curv_bands.pop()
+            } else {
+                None
+            };
             if !bins[s].is_empty() {
                 works.push(StripWork {
                     y0: s * STRIP_H,
@@ -2046,6 +2305,8 @@ impl Frame {
                     albedo: alb_slice,
                     mask_id: mask_slice,
                     hero_mask: hero_slice,
+                    diag_n: diag_n_slice,
+                    diag_curv: diag_curv_slice,
                     imgs,
                 });
             }
@@ -2121,7 +2382,12 @@ impl Frame {
                         if ct.alpha_test
                             && let Some(m) = g.paint
                         {
-                            let vcol = interp_vcol(g.mesh, tri, bar);
+                            let mut vcol = interp_vcol(g.mesh, tri, bar);
+                            if let Some(t) = g.tint {
+                                vcol[0] *= t[0];
+                                vcol[1] *= t[1];
+                                vcol[2] *= t[2];
+                            }
                             if !m.opaque_eval(g.mid, tri, bar.1, bar.2, &g.mat_mod, vcol, ct.front)
                             {
                                 continue;
@@ -2162,7 +2428,12 @@ impl Frame {
                 let mut ssr_sample = [255_u8, 0_u8];
                 let mut albedo_sample = [0_u8; 3];
 
-                let vcol = interp_vcol(g.mesh, tri, bar);
+                let mut vcol = interp_vcol(g.mesh, tri, bar);
+                if let Some(t) = g.tint {
+                    vcol[0] *= t[0];
+                    vcol[1] *= t[1];
+                    vcol[2] *= t[2];
+                }
                 let rgb = if film.pbr {
                     let mut eb = 0.0;
                     let mut surface = if let Some(m) = paint {
@@ -2335,6 +2606,46 @@ impl Frame {
                 if let Some(h_buf) = sw.hero_mask.as_deref_mut() {
                     h_buf[li] = u8::from(g.offset == 0);
                 }
+                if let Some(dn_buf) = sw.diag_n.as_deref_mut() {
+                    let n_f = if normal.2 < 0.0 { -normal } else { normal };
+                    dn_buf[li] = [n_f.0 as f32, n_f.1 as f32, n_f.2 as f32];
+                }
+                if let Some(dc_buf) = sw.diag_curv.as_deref_mut() {
+                    let mut cval = if let Some(cv) = g.diag_curv.as_deref() {
+                        let c0 = cv[tri[0]].clamp(-1.0, 1.0);
+                        let c1 = cv[tri[1]].clamp(-1.0, 1.0);
+                        let c2 = cv[tri[2]].clamp(-1.0, 1.0);
+                        c0 * bar.0 as f32 + c1 * bar.1 as f32 + c2 * bar.2 as f32
+                    } else {
+                        0.0
+                    };
+                    if let Some(rmask) = g.diag_razor.as_deref() {
+                        let r = rmask[ct.tri_idx];
+                        if r != 0 {
+                            let near_razor = if !ct.clipped_near {
+                                let px = (li % w) as f64 + 0.5;
+                                let py = (sw.y0 + li / w) as f64 + 0.5;
+                                let [pa, pb, pc] = ct.proj;
+                                let edge_dist = |p: V, q: V| -> f64 {
+                                    let len = (q.0 - p.0).hypot(q.1 - p.1).max(1e-4);
+                                    ((q.0 - p.0) * (py - p.1) - (q.1 - p.1) * (px - p.0)).abs()
+                                        / len
+                                };
+                                ((r & 1 != 0) && edge_dist(pa, pb) <= 1.8)
+                                    || ((r & 2 != 0) && edge_dist(pb, pc) <= 1.8)
+                                    || ((r & 4 != 0) && edge_dist(pc, pa) <= 1.8)
+                            } else {
+                                ((r & 1 != 0) && bar.2 <= 0.08)
+                                    || ((r & 2 != 0) && bar.0 <= 0.08)
+                                    || ((r & 4 != 0) && bar.1 <= 0.08)
+                            };
+                            if near_razor {
+                                cval = 3.0;
+                            }
+                        }
+                    }
+                    dc_buf[li] = cval;
+                }
                 if ct.emitter {
                     sw.z[li] = -sw.z[li];
                     strip_emitted = true;
@@ -2443,11 +2754,15 @@ struct Geometry<'a> {
     mesh: &'a crate::model::Mesh,
     paint: Option<&'a Materials>,
     mat_mod: crate::material::FrameMatMod,
+    tint: Option<[f32; 3]>,
     positions: std::borrow::Cow<'a, [V]>,
     normals: Vec<V>,
+    diag_curv: Option<std::borrow::Cow<'a, [f32]>>,
+    diag_razor: Option<std::borrow::Cow<'a, [u8]>>,
     mid: usize,
     offset: usize,
     winding: f64,
+    is_env: bool,
 }
 #[allow(clippy::too_many_arguments)]
 fn draw(
@@ -2566,11 +2881,13 @@ fn draw(
 
     if film.floor {
         let y = film.floor_y.unwrap_or_else(|| {
-            geometry
+            let min_y = geometry
                 .iter()
+                .filter(|g| !g.is_env)
                 .flat_map(|g| g.positions.iter())
                 .map(|p| p.1)
-                .fold(f64::INFINITY, f64::min)
+                .fold(f64::INFINITY, f64::min);
+            if min_y.is_finite() { min_y } else { ground }
         });
         frame.floor(view, style, center, radius, y, shadows.as_ref(), film)
     }
@@ -2638,7 +2955,7 @@ fn draw(
     }
 }
 #[allow(clippy::too_many_arguments)]
-pub fn panel(
+pub(crate) fn panel_pass(
     m: &Model,
     points: &[Vec<V>],
     cam: &crate::render_types::Camera,
@@ -2647,6 +2964,7 @@ pub fn panel(
     style: Style,
     film: &Film,
     frame_index: usize,
+    pass: &str,
 ) -> Image {
     let radius = points
         .iter()
@@ -2670,25 +2988,37 @@ pub fn panel(
         focus,
         ortho: true,
     };
-    let mut frame = Frame::new(&["rgb".to_owned()], view.w, view.h, film);
-    frame.prepare_environment(view, style, film);
+    let mut frame = Frame::new(&[pass.to_owned()], view.w, view.h, film);
+    if pass == "rgb" {
+        frame.prepare_environment(view, style, film, 0.0);
+    }
+    let diag = (!frame.diag_curv.is_empty())
+        .then(|| crate::mesh_qa::vertex_curvature_markers(m, world, 35.0));
     let geometry: Vec<_> = m
         .meshes
         .iter()
         .enumerate()
         .map(|(mid, mesh)| Geometry {
             mesh,
-            paint,
+            paint: if pass == "rgb" { paint } else { None },
             mat_mod: crate::material::FrameMatMod::default(),
+            tint: None,
             positions: std::borrow::Cow::Borrowed(&points[mid]),
             normals: mesh
                 .skin_normals(world)
                 .into_iter()
                 .map(|n| view.normal(n))
                 .collect(),
+            diag_curv: diag
+                .as_ref()
+                .map(|(c, _)| std::borrow::Cow::Borrowed(c[mid].as_slice())),
+            diag_razor: diag
+                .as_ref()
+                .map(|(_, r)| std::borrow::Cow::Borrowed(r[mid].as_slice())),
             mid,
             offset: 0,
             winding: mesh.winding(world),
+            is_env: false,
         })
         .collect();
     let ground = points
@@ -2699,8 +3029,103 @@ pub fn panel(
     draw(
         &mut frame, &geometry, view, style, film, cam.center, radius, ground,
     );
-    frame.resolve(film, view, frame_index, &geometry, style, &[]);
+    frame.resolve(film, view, None, frame_index, 0.0, &geometry, style, &[]);
     frame.images.pop().unwrap().1
+}
+
+pub(crate) fn view_from_camera_spec(
+    m: &Model,
+    world: &crate::model::World,
+    cam_spec: &J,
+    w: usize,
+    h: usize,
+    view_name: &str,
+    lo: V,
+    hi: V,
+) -> R<View> {
+    let center = lo.lerp(hi, 0.5);
+    let extent = hi - lo;
+    let radius = (hi - center).len().max(0.01);
+    let subj = SubjectFrame::from_actor(m, world, crate::math::Tr::default().mat(), lo, hi, None);
+    let cam = if *cam_spec != J::Null {
+        cam_spec.clone()
+    } else {
+        let (yaw, pitch) = match view_name {
+            "right" | "side" => (90.0, 0.0),
+            "left" => (-90.0, 0.0),
+            "back" => (180.0, 0.0),
+            "top" => (0.0, 89.0),
+            "three_quarter" | "q45" | "game" => (35.0, 18.0),
+            _ => (0.0, 0.0),
+        };
+        let scale_h = (extent.1.max(extent.0).max(extent.2)) * 1.25;
+        obj([
+            ("projection", st("ortho")),
+            ("yaw_deg", J::Num(yaw)),
+            ("pitch_deg", J::Num(pitch)),
+            ("ortho_scale", J::Num(scale_h.max(0.05))),
+            ("distance", J::Num(radius * 4.0)),
+            ("target", nums(center.a())),
+        ])
+    };
+    let wrapper = obj([("camera", cam)]);
+    evaluate_camera(&wrapper, 0.0, 30.0, &subj, V::default(), w, h)
+}
+
+pub(crate) struct DiagBuffers {
+    pub mask: Vec<u8>,
+    pub normals: Vec<[f32; 3]>,
+    pub curvature: Vec<f32>,
+}
+
+pub(crate) fn render_diagnostic_buffers(
+    m: &Model,
+    world: &crate::model::World,
+    view: View,
+    center: V,
+    radius: f64,
+) -> R<DiagBuffers> {
+    let film = Film::new(&obj([("quality", st("fast"))]), view.w, view.h)?;
+    let style = Style::from(&J::Null, true);
+    let mut frame = Frame::new(&["curvature".to_owned()], view.w, view.h, &film);
+    let (curv, razor) = crate::mesh_qa::vertex_curvature_markers(m, world, 35.0);
+    let geometry: Vec<_> = m
+        .meshes
+        .iter()
+        .enumerate()
+        .map(|(mid, mesh)| Geometry {
+            mesh,
+            paint: None,
+            mat_mod: crate::material::FrameMatMod::default(),
+            tint: None,
+            positions: std::borrow::Cow::Owned(mesh.skin(world)),
+            normals: mesh
+                .skin_normals(world)
+                .into_iter()
+                .map(|n| view.normal(n))
+                .collect(),
+            diag_curv: Some(std::borrow::Cow::Borrowed(curv[mid].as_slice())),
+            diag_razor: Some(std::borrow::Cow::Borrowed(razor[mid].as_slice())),
+            mid,
+            offset: 0,
+            winding: mesh.winding(world),
+            is_env: false,
+        })
+        .collect();
+    let ground = geometry
+        .iter()
+        .flat_map(|g| g.positions.iter())
+        .map(|p| p.1)
+        .fold(f64::INFINITY, f64::min);
+    draw(
+        &mut frame, &geometry, view, style, &film, center, radius, ground,
+    );
+    let mask = frame.z.iter().map(|&zv| u8::from(zv != 0.0)).collect();
+    Ok(DiagBuffers {
+        mask,
+        normals: frame.diag_n,
+        curvature: frame.diag_curv,
+    })
 }
 pub fn batch_path(j: &J, folder: &Path, id: &str) -> PathBuf {
     if j["frame"] != J::Null {
@@ -2838,7 +3263,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     if names.iter().any(|n| {
         !matches!(
             n.as_str(),
-            "rgb" | "alpha" | "depth" | "mask" | "normal" | "pose2d"
+            "rgb" | "alpha" | "depth" | "mask" | "normal" | "pose2d" | "zebra" | "curvature"
         )
     }) {
         return fail("unknown shot pass");
@@ -2868,11 +3293,15 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 || k["ortho_scale"] != J::Null
                 || j["camera"]["ortho_scale"] != J::Null
         });
-    let film = if zero {
+    let mut film = if zero {
         Film::new(j, 1, 1)?
     } else {
         Film::new(j, w, h)?
     };
+    let terrain_cfg = crate::environment::TerrainConfig::parse(&j["terrain"])?;
+    if terrain_cfg.is_some() && j["floor"] == J::Null {
+        film.floor = false;
+    }
     let sw = w * film.ss;
     let sh = h * film.ss;
     let mut render_names = names.clone();
@@ -3064,6 +3493,34 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
     }
     let center = V::from(lo).lerp(hi.into(), 0.5);
     let radius = (V::from(hi) - center).len().max(0.01);
+    let terrain_sun_dir = film
+        .atmosphere
+        .map_or([-0.55f32, 0.45, -0.70], |a| a.sun_dir);
+    let terrain_built = terrain_cfg
+        .as_ref()
+        .map(|t| crate::environment::build_terrain_mesh(t, [center.0, center.2], terrain_sun_dir));
+    let instance_groups = if !zero {
+        crate::environment::parse_instance_groups(
+            j,
+            terrain_cfg.as_ref(),
+            [center.0, center.2],
+            &mut |p| load(p),
+            mem_limit,
+            &mut budget,
+            &mut texture_budget,
+        )?
+    } else {
+        Vec::new()
+    };
+    let mut env_far = terrain_cfg.map_or(0.0f64, |t| t.radius * 1.45);
+    for ig in &instance_groups {
+        let sx = f64::from(ig.crown_center_ext[3]) * 2.0 + 50.0;
+        for it in &ig.items {
+            let dx = f64::from(it.mat[12]) - center.0;
+            let dz = f64::from(it.mat[14]) - center.2;
+            env_far = env_far.max((dx * dx + dz * dz).sqrt() + sx);
+        }
+    }
     let duration = actors
         .iter()
         .map(|a| a.timeline.duration())
@@ -3118,7 +3575,14 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
         .unwrap_or_else(|| crate::system::default_renderer());
     let renderer_mode = crate::gpu::parse_renderer_mode(requested_renderer)?;
     let mut renderer_fallback: Option<String> = None;
+    let has_diag_pass = names.iter().any(|n| n == "zebra" || n == "curvature");
     let gpu_caps: Option<crate::gpu::GpuCaps> = if zero {
+        None
+    } else if has_diag_pass {
+        if !matches!(renderer_mode, crate::gpu::RendererMode::Cpu) {
+            renderer_fallback =
+                Some("diagnostic passes (zebra/curvature) routed to deterministic CPU path".into());
+        }
         None
     } else {
         match renderer_mode {
@@ -3518,9 +3982,25 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 .max(NEAR);
         }
         let light_f = if has_ramp { eval_f.round() as usize } else { f };
-        let rig =
+        let mut rig =
             Lights::preset(style, film.exposure, view.basis(), film.pbr).evaluate(keys, light_f)?;
-        if !keys.is_empty() {
+        if keys.is_empty()
+            && let Some(atmo) = film.atmosphere
+        {
+            rig.dir[0] = V(
+                f64::from(atmo.sun_dir[0]),
+                f64::from(atmo.sun_dir[1]),
+                f64::from(atmo.sun_dir[2]),
+            )
+            .unit();
+            rig.color[0] = V(
+                f64::from(atmo.sun_color[0]),
+                f64::from(atmo.sun_color[1]),
+                f64::from(atmo.sun_color[2]),
+            );
+            rig.intensity[0] = 2.4;
+            view.lights = Some(rig);
+        } else if !keys.is_empty() {
             view.lights = Some(rig);
         }
         for (name, file) in &mut tracks {
@@ -3540,6 +4020,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
             )?;
         }
         fov_range = [fov_range[0].min(view.fov), fov_range[1].max(view.fov)];
+        if env_far > 0.0 {
+            view.range[1] = view.range[1].max(env_far);
+        }
         views.push(view);
     }
     let mut track_result = obj([]);
@@ -3588,6 +4071,8 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 &film,
                 style,
                 &actors,
+                terrain_built.as_ref(),
+                &instance_groups,
                 &effects,
                 center,
                 radius,
@@ -3710,6 +4195,8 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                     let f = start + i;
                     let view = views[i];
                     let local = resolved_lights(f)?;
+                    let prev_view = (i > 0 && !is_camera_cut(&views[i - 1], &views[i], radius))
+                        .then(|| views[i - 1]);
                     prepare_gpu_frame(
                         f,
                         i,
@@ -3720,6 +4207,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                         &film,
                         style,
                         view,
+                        prev_view,
                         local,
                         &actors,
                         &effects,
@@ -3750,7 +4238,7 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                 let time = f as f64 / fps;
                 let view = views[i];
                 let mut frame = Frame::new(&render_names, sw, sh, &film);
-                frame.prepare_environment(view, style, &film);
+                frame.prepare_environment(view, style, &film, time as f32);
                 frame.local = resolved_lights(f)?;
                 let mut geometry = vec![];
                 let mut node_offset = 0;
@@ -3770,6 +4258,9 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                             if let Some(sf) = seq.resolve_index(eval_frame, fps) {
                                 let (ref sm, ref sp) = seq.frames[sf];
                                 let sworld = sm.world(&sm.rest);
+                                let diag = (!frame.diag_curv.is_empty()).then(|| {
+                                    crate::mesh_qa::vertex_curvature_markers(sm, &sworld, 35.0)
+                                });
                                 for (mid, mesh) in sm.meshes.iter().enumerate() {
                                     let mat_mod = a.mat_keys.evaluate(mid, eval_frame);
                                     if !mat_mod.visible {
@@ -3789,15 +4280,26 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                                         mesh,
                                         paint: sp.as_ref(),
                                         mat_mod,
+                                        tint: None,
                                         positions: positions.into(),
                                         normals,
+                                        diag_curv: diag
+                                            .as_ref()
+                                            .map(|(c, _)| std::borrow::Cow::Owned(c[mid].clone())),
+                                        diag_razor: diag
+                                            .as_ref()
+                                            .map(|(_, r)| std::borrow::Cow::Owned(r[mid].clone())),
                                         mid,
                                         offset: node_offset,
                                         winding: place.winding() * mesh.winding(&sworld),
+                                        is_env: false,
                                     });
                                 }
                             }
                         } else {
+                            let diag = (!frame.diag_curv.is_empty()).then(|| {
+                                crate::mesh_qa::vertex_curvature_markers(&a.model, &world, 35.0)
+                            });
                             for (mid, mesh) in a.model.meshes.iter().enumerate() {
                                 let mat_mod = a.mat_keys.evaluate(mid, eval_frame);
                                 if !mat_mod.visible {
@@ -3820,11 +4322,19 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                                     mesh,
                                     paint: a.paint.as_ref(),
                                     mat_mod,
+                                    tint: None,
                                     positions: positions.into(),
                                     normals,
+                                    diag_curv: diag
+                                        .as_ref()
+                                        .map(|(c, _)| std::borrow::Cow::Owned(c[mid].clone())),
+                                    diag_razor: diag
+                                        .as_ref()
+                                        .map(|(_, r)| std::borrow::Cow::Owned(r[mid].clone())),
                                     mid,
                                     offset: node_offset,
                                     winding: place.winding() * mesh.winding(&world),
+                                    is_env: false,
                                 });
                             }
                         }
@@ -3859,13 +4369,138 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                                 mesh,
                                 paint: pp.as_ref(),
                                 mat_mod: mat_mod.clone(),
+                                tint: None,
                                 positions: positions.into(),
                                 normals,
+                                diag_curv: None,
+                                diag_razor: None,
                                 mid,
                                 offset: p_node_offset,
                                 winding: inst.transform.winding() * mesh.winding(&pworld),
+                                is_env: false,
                             });
                         }
+                    }
+                }
+                if let Some(ref tb) = terrain_built {
+                    let tm = &tb.model.meshes[0];
+                    let normals = tm.normals.iter().map(|&n| view.normal(n)).collect();
+                    geometry.push(Geometry {
+                        mesh: tm,
+                        paint: Some(&tb.paint),
+                        mat_mod: crate::material::FrameMatMod::default(),
+                        tint: None,
+                        positions: std::borrow::Cow::Borrowed(&tm.verts),
+                        normals,
+                        diag_curv: None,
+                        diag_razor: None,
+                        mid: 0,
+                        offset: node_offset,
+                        winding: 1.0,
+                        is_env: true,
+                    });
+                    node_offset += 1;
+                }
+                if !instance_groups.is_empty() {
+                    const CPU_MAX_INSTANCES_PER_GROUP: usize = 256;
+                    for ig in &instance_groups {
+                        let step = (ig.items.len() / CPU_MAX_INSTANCES_PER_GROUP).max(1);
+                        let pworld = ig.model.world(&ig.model.rest);
+                        let rest_meshes: Vec<(Vec<V>, Vec<V>, f64)> = ig
+                            .model
+                            .meshes
+                            .iter()
+                            .map(|m| (m.skin(&pworld), m.skin_normals(&pworld), m.winding(&pworld)))
+                            .collect();
+                        for (ii, item) in ig
+                            .items
+                            .iter()
+                            .step_by(step)
+                            .take(CPU_MAX_INSTANCES_PER_GROUP)
+                            .enumerate()
+                        {
+                            let m = &item.mat;
+                            let tint = item.tint_seed;
+                            let has_tint = (tint[0] - 1.0).abs() > 1e-4
+                                || (tint[1] - 1.0).abs() > 1e-4
+                                || (tint[2] - 1.0).abs() > 1e-4;
+                            let m_cof = [
+                                [
+                                    (m[5] * m[10] - m[9] * m[6]) as f64,
+                                    (m[6] * m[8] - m[4] * m[10]) as f64,
+                                    (m[4] * m[9] - m[5] * m[8]) as f64,
+                                ],
+                                [
+                                    (m[9] * m[2] - m[1] * m[10]) as f64,
+                                    (m[10] * m[0] - m[8] * m[2]) as f64,
+                                    (m[8] * m[1] - m[9] * m[0]) as f64,
+                                ],
+                                [
+                                    (m[1] * m[6] - m[5] * m[2]) as f64,
+                                    (m[2] * m[4] - m[6] * m[0]) as f64,
+                                    (m[0] * m[5] - m[1] * m[4]) as f64,
+                                ],
+                            ];
+                            let det_pos = f64::from(m[0]) * m_cof[0][0]
+                                + f64::from(m[1]) * m_cof[0][1]
+                                + f64::from(m[2]) * m_cof[0][2];
+                            let w_sign = if det_pos < 0.0 { -1.0 } else { 1.0 };
+                            for (mid, mesh) in ig.model.meshes.iter().enumerate() {
+                                let (ref rverts, ref rnorms, mw) = rest_meshes[mid];
+                                let positions: Vec<V> = rverts
+                                    .iter()
+                                    .map(|p| {
+                                        V(
+                                            f64::from(m[0]) * p.0
+                                                + f64::from(m[4]) * p.1
+                                                + f64::from(m[8]) * p.2
+                                                + f64::from(m[12]),
+                                            f64::from(m[1]) * p.0
+                                                + f64::from(m[5]) * p.1
+                                                + f64::from(m[9]) * p.2
+                                                + f64::from(m[13]),
+                                            f64::from(m[2]) * p.0
+                                                + f64::from(m[6]) * p.1
+                                                + f64::from(m[10]) * p.2
+                                                + f64::from(m[14]),
+                                        )
+                                    })
+                                    .collect();
+                                let normals: Vec<V> = rnorms
+                                    .iter()
+                                    .map(|n| {
+                                        let wn = (V(
+                                            m_cof[0][0] * n.0
+                                                + m_cof[1][0] * n.1
+                                                + m_cof[2][0] * n.2,
+                                            m_cof[0][1] * n.0
+                                                + m_cof[1][1] * n.1
+                                                + m_cof[2][1] * n.2,
+                                            m_cof[0][2] * n.0
+                                                + m_cof[1][2] * n.1
+                                                + m_cof[2][2] * n.2,
+                                        ) * w_sign)
+                                            .unit();
+                                        view.normal(wn)
+                                    })
+                                    .collect();
+                                geometry.push(Geometry {
+                                    mesh,
+                                    paint: ig.paint.as_ref(),
+                                    mat_mod: crate::material::FrameMatMod::default(),
+                                    tint: has_tint.then_some([tint[0], tint[1], tint[2]]),
+                                    positions: positions.into(),
+                                    normals,
+                                    diag_curv: None,
+                                    diag_razor: None,
+                                    mid,
+                                    offset: node_offset + ii + 1,
+                                    winding: w_sign * mw,
+                                    is_env: true,
+                                });
+                            }
+                        }
+                        node_offset += ig.items.len() + 1;
                     }
                 }
                 if !geometry.is_empty() {
@@ -3890,7 +4525,18 @@ pub fn execute(j: &J, load: impl Fn(&Path) -> R<Arc<Model>>) -> R<J> {
                     |pt| view.px_world(pt),
                     |quad, sprite| frame.effect_quad(quad, sprite, view),
                 );
-                frame.resolve(&film, view, f, &geometry, style, &effects.impacts);
+                let prev_view = (i > 0 && !is_camera_cut(&views[i - 1], &views[i], radius))
+                    .then(|| views[i - 1]);
+                frame.resolve(
+                    &film,
+                    view,
+                    prev_view,
+                    f,
+                    time as f32,
+                    &geometry,
+                    style,
+                    &effects.impacts,
+                );
                 if !chapters.is_empty() {
                     for (name, image) in &mut frame.images {
                         if name == "rgb" || (film.transparent && name == "alpha") {
@@ -4103,6 +4749,8 @@ fn build_gpu_shot_setup(
     film: &Film,
     style: Style,
     actors: &[Actor],
+    terrain_built: Option<&crate::environment::TerrainBuilt>,
+    instance_groups_built: &[crate::environment::InstanceGroupBuilt],
     effects: &crate::vfx::Effects,
     center: V,
     radius: f64,
@@ -4116,7 +4764,7 @@ fn build_gpu_shot_setup(
     let has_rgb = passes.iter().any(|n| n == "rgb");
     let stream_readback = video && !seq && passes.len() == 1 && has_rgb && !film.transparent;
 
-    let backdrop_rgba = if has_rgb && !film.transparent {
+    let backdrop_rgba = if has_rgb && !film.transparent && !film.tonemap_sky() {
         if film.pbr {
             let data: Vec<f32> = film
                 .hdr_backdrop(sw, sh)
@@ -4138,7 +4786,10 @@ fn build_gpu_shot_setup(
     let mut gltf_textures = Vec::new();
     let mut custom_shaders = Vec::new();
     let mut next_owner = 0usize;
-    let mut register_model = |model: &Model, paint: Option<&Materials>| -> Vec<usize> {
+    let mut build_static_meshes = |model: &Model,
+                                   paint: Option<&Materials>,
+                                   with_rest_pn: bool|
+     -> Vec<crate::gpu::GpuMeshStatic> {
         let owner_idx = next_owner;
         next_owner += 1;
         if let Some(p) = paint {
@@ -4150,9 +4801,9 @@ fn build_gpu_shot_setup(
                 custom_shaders.push((owner_idx, sidx, spec.clone()));
             }
         }
-        let mut ids = Vec::with_capacity(model.meshes.len());
+        let world_opt = with_rest_pn.then(|| model.world(&model.rest));
+        let mut built = Vec::with_capacity(model.meshes.len());
         for (mid, m) in model.meshes.iter().enumerate() {
-            ids.push(meshes.len());
             let paint_desc = paint.map(|p| p.paint_desc(mid));
             let uv0 = paint
                 .and_then(|p| p.uv_set(mid, 0))
@@ -4172,7 +4823,18 @@ fn build_gpu_shot_setup(
             } else {
                 Vec::new()
             };
-            meshes.push(crate::gpu::GpuMeshStatic {
+            let static_pos_norms = world_opt.as_ref().map(|world| {
+                m.skin(world)
+                    .into_iter()
+                    .zip(m.skin_normals(world))
+                    .map(|(p, n)| {
+                        [
+                            p.0 as f32, p.1 as f32, p.2 as f32, n.0 as f32, n.1 as f32, n.2 as f32,
+                        ]
+                    })
+                    .collect()
+            });
+            built.push(crate::gpu::GpuMeshStatic {
                 actor_idx: owner_idx,
                 paint: paint_desc,
                 double_sided: m.double_sided,
@@ -4182,7 +4844,17 @@ fn build_gpu_shot_setup(
                 uv0,
                 uv1,
                 colors,
+                static_pos_norms,
             });
+        }
+        built
+    };
+    let mut register_model = |model: &Model, paint: Option<&Materials>| -> Vec<usize> {
+        let built = build_static_meshes(model, paint, false);
+        let mut ids = Vec::with_capacity(built.len());
+        for gm in built {
+            ids.push(meshes.len());
+            meshes.push(gm);
         }
         ids
     };
@@ -4207,6 +4879,41 @@ fn build_gpu_shot_setup(
         .iter()
         .map(|(pm, pp)| register_model(pm, pp.as_ref()))
         .collect();
+    let terrain_mesh_ids = if let Some(tb) = terrain_built {
+        let built = build_static_meshes(&tb.model, Some(&tb.paint), true);
+        let mut ids = Vec::with_capacity(built.len());
+        for gm in built {
+            ids.push(meshes.len());
+            meshes.push(gm);
+        }
+        ids
+    } else {
+        Vec::new()
+    };
+    let instance_groups: Vec<crate::gpu::GpuInstanceGroupStatic> = instance_groups_built
+        .iter()
+        .map(|ig| {
+            let proto = build_static_meshes(&ig.model, ig.paint.as_ref(), true);
+            let instances = ig
+                .items
+                .iter()
+                .map(|it| {
+                    let mut row = [0.0f32; 20];
+                    row[..16].copy_from_slice(&it.mat);
+                    row[16..20].copy_from_slice(&it.tint_seed);
+                    row
+                })
+                .collect();
+            crate::gpu::GpuInstanceGroupStatic {
+                meshes: proto,
+                instances,
+                wind_sway: ig.wind_sway,
+                crown_shadow: ig.crown_shadow,
+                cast_shadows: ig.cast_shadows,
+                crown_center_ext: ig.crown_center_ext,
+            }
+        })
+        .collect();
 
     let vfx_textures = effects
         .textures()
@@ -4228,7 +4935,7 @@ fn build_gpu_shot_setup(
         floor_color: film.floor_color.map(|c| c.map(|v| v as f32)),
         pbr: film.pbr,
         tone: film.tone,
-        agx: film.agx(),
+        tone_mode: film.tone_mode() as i32,
         transparent: film.transparent,
         ssr: film.ssr.map(|v| v as f32),
         ssgi: film.ssgi.map(|v| v as f32),
@@ -4290,6 +4997,8 @@ fn build_gpu_shot_setup(
         balance: film.balance(),
         vignette: film.vignette(),
         grain: film.grain(),
+        lens: film.lens,
+        atmosphere: film.atmosphere,
         shading_flat: style.shading == "flat",
         shading_toon: style.shading == "toon" || style.lighting == "toon",
         lighting_dramatic: style.lighting == "dramatic",
@@ -4312,6 +5021,8 @@ fn build_gpu_shot_setup(
             radius: radius as f32,
             default_floor_y: default_floor_y as f32,
             meshes,
+            terrain_mesh_ids,
+            instance_groups,
             gltf_textures,
             vfx_textures,
             custom_shaders,
@@ -4323,6 +5034,27 @@ fn build_gpu_shot_setup(
         },
     )
 }
+fn camera_basis(v: &View, ss: usize) -> crate::film::CameraBasis {
+    crate::film::CameraBasis {
+        eye: v.eye,
+        right: v.right,
+        up: v.up,
+        back: v.back,
+        focal: v.focal / ss.max(1) as f64,
+        ortho: v.ortho,
+    }
+}
+
+fn is_camera_cut(prev: &View, cur: &View, scene_radius: f64) -> bool {
+    if prev.ortho != cur.ortho {
+        return true;
+    }
+    if prev.back.dot(cur.back).clamp(-1.0, 1.0) < 0.85 {
+        return true;
+    }
+    (cur.eye - prev.eye).len() > (scene_radius * 2.5).max(8.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_gpu_frame(
     f: usize,
@@ -4334,6 +5066,7 @@ fn prepare_gpu_frame(
     film: &Film,
     style: Style,
     view: View,
+    prev_view: Option<View>,
     local: Vec<crate::render_types::LocalLight>,
     actors: &[Actor],
     effects: &crate::vfx::Effects,
@@ -4819,6 +5552,7 @@ fn prepare_gpu_frame(
             frame: f,
             time: vfx_t as f32,
             view,
+            prev_view,
             lights,
             env_levels,
             local_lights,
@@ -4962,16 +5696,20 @@ mod tests {
             mesh: &mesh,
             paint: None,
             mat_mod: crate::material::FrameMatMod::default(),
+            tint: None,
             positions: std::borrow::Cow::Borrowed(&mesh.verts),
             normals: mesh.normals.clone(),
+            diag_curv: None,
+            diag_razor: None,
             mid: 0,
             offset: 0,
             winding: 1.,
+            is_env: false,
         }];
 
         let local = LocalLights::parse(&j)?.resolve(0, |_, _| unreachable!())?;
         let mut seq_frame = Frame::new(&["rgb".into()], view.w, view.h, &film);
-        seq_frame.prepare_environment(view, Style::legacy(), &film);
+        seq_frame.prepare_environment(view, Style::legacy(), &film, 0.0);
         seq_frame.local = local.clone();
         seq_frame.mesh(
             geom[0].mesh,
@@ -4990,10 +5728,10 @@ mod tests {
             &film,
             None,
         );
-        seq_frame.resolve(&film, view, 0, &geom, Style::legacy(), &[]);
+        seq_frame.resolve(&film, view, None, 0, 0.0, &geom, Style::legacy(), &[]);
 
         let mut par_frame = Frame::new(&["rgb".into()], view.w, view.h, &film);
-        par_frame.prepare_environment(view, Style::legacy(), &film);
+        par_frame.prepare_environment(view, Style::legacy(), &film, 0.0);
         par_frame.local = local;
         draw(
             &mut par_frame,
@@ -5005,7 +5743,7 @@ mod tests {
             3.,
             0.,
         );
-        par_frame.resolve(&film, view, 0, &geom, Style::legacy(), &[]);
+        par_frame.resolve(&film, view, None, 0, 0.0, &geom, Style::legacy(), &[]);
 
         let seq_rgb = &seq_frame
             .images

@@ -7,8 +7,10 @@ mod batch;
 mod buffers;
 mod clip_edit;
 mod constraints;
+mod discovery;
 mod dynamics;
 mod edit;
+mod environment;
 mod film;
 mod fluid2d;
 mod forma;
@@ -22,6 +24,8 @@ mod landmarks;
 mod material;
 mod math;
 mod mesh_health;
+mod mesh_polish;
+mod mesh_qa;
 mod micro_motion;
 mod model;
 mod motion;
@@ -43,6 +47,7 @@ mod retopo;
 mod rig;
 mod server;
 mod shadow;
+mod shape_diff;
 mod shot;
 mod shot_beats;
 mod silhouette;
@@ -184,6 +189,9 @@ fn run(j: &J, m: &model::Model) -> R<J> {
         "root-motion" => stages::root(m, j),
         "inspect" if j["compact"] == J::Bool(true) => m.compact(),
         "inspect" => m.inspect(),
+        "mesh-qa" => mesh_qa::execute(m, j),
+        "mesh-polish" => mesh_polish::execute(m, j),
+        "shape-diff" => shape_diff::execute(m, j),
         "calibrate-camera" => silhouette::calibrate(m, j),
         "silhouette-fit" => silhouette::fit(m, j),
         "clip-edit" => clip_edit::edit(m, j),
@@ -237,7 +245,11 @@ fn read_job(path: &Path, operation: Option<&str>, dry: bool) -> R<J> {
         }
         j["op"] = st(op)
     }
-    if operation == Some("inspect") && std::env::args().any(|a| a == "--compact") {
+    if matches!(
+        j["op"].s().ok(),
+        Some("inspect" | "mesh-qa" | "mesh-polish" | "shape-diff")
+    ) && std::env::args().any(|a| a == "--compact")
+    {
         j["compact"] = J::Bool(true)
     }
     if dry {
@@ -334,7 +346,13 @@ fn entry() -> R<()> {
         .transpose()?;
     args.retain(|a| !a.starts_with("--ready-event="));
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
-        let schema = parse(include_bytes!(concat!(env!("OUT_DIR"), "/job.schema.json")))?;
+        if args.first().map(String::as_str) == Some("tool") {
+            println!(
+                "FormFrame Progressive Tool Discovery:\n  formframe tool index --json\n  formframe tool domain <domain> --json\n  formframe tool describe [--op <op>] [--domain <domain>] [--fields f1,f2] [--with-result] --json\n  formframe tool template [list|<op>|<workflow>] [--minimal] --json"
+            );
+            return Ok(());
+        }
+        let schema = discovery::schema();
         if let Some(op) = args.first().filter(|s| !s.starts_with('-')) {
             let op = &schema["$defs"][format!("op_{op}").as_str()];
             if *op != J::Null {
@@ -346,7 +364,7 @@ fn entry() -> R<()> {
             println!("{}", schema["x-cli"].dump())
         } else {
             println!(
-                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] JOB.json|-\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto), FORMFRAME_CACHE_TTL_S (default 300, 0=off), FORMFRAME_FORMA_BIN, FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1\n  formframe <command> --help  |  formframe tool describe --json"
+                "FormFrame — Headless cross-platform motion and modeling CLI (Windows / macOS / Linux)\n  formframe forma --help  |  formframe forma spec  |  formframe forma eval [OPTIONS] FILE\n  formframe tool index --json  |  formframe tool domain <domain> --json  |  formframe tool describe --op <op> [--fields a,b] --json  |  formframe tool template <op|workflow> --json\n  formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME]\n  formframe <command>|submit [--auto-start] [--pipe NAME] [--cpu-pct N] [--mem-mb N] [--renderer cpu|gpu|auto] [--standalone [--threads N|auto] [--renders N|auto] [--pin|--no-pin]] [--dry-run] [--json] JOB.json|-\n  Environment: FORMFRAME_THREADS, FORMFRAME_RENDERS (1..=256|auto), FORMFRAME_CPU_PCT (10..=100, default 80 on Windows), FORMFRAME_MEM_MB (256..=65536), FORMFRAME_RENDERER (cpu|gpu|auto), FORMFRAME_CACHE_TTL_S (default 300, 0=off), FORMFRAME_FORMA_BIN, FORMFRAME_PIPE, FORMFRAME_PIN=1, FORMFRAME_NO_PIN=1\n  formframe <command> --help  |  formframe tool describe --json"
             );
             println!(
                 "Commands: {}",
@@ -431,7 +449,12 @@ fn entry() -> R<()> {
     } else {
         None
     };
-    if args.first().is_some_and(|s| s == "inspect") {
+    if args.first().is_some_and(|s| {
+        matches!(
+            s.as_str(),
+            "inspect" | "mesh-qa" | "mesh-polish" | "shape-diff" | "submit"
+        )
+    }) {
         args.retain(|s| s != "--compact")
     }
     let dry = args.iter().any(|a| a == "--dry-run");
@@ -442,8 +465,8 @@ fn entry() -> R<()> {
             && a != "--auto-start"
             && a != "--notify-ready"
     });
-    if args == ["tool", "describe"] {
-        args = vec!["schema".into()]
+    if args.first().map(String::as_str) == Some("tool") {
+        return run_tool(&args[1..]);
     }
     match args.first().map(String::as_str) {
         Some("schema") if args.len() == 1 => {
@@ -477,7 +500,119 @@ fn entry() -> R<()> {
             server::print_response(&job, response)
         }
         _ => fail(
-            "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME] | submit JOB.json|- | schema",
+            "formframe serve [--cpu-pct N] [--threads N|auto] [--renders N|auto] [--mem-mb N] [--renderer cpu|gpu|auto] [--pin|--no-pin] [--pipe NAME] | submit JOB.json|- | tool index|domain|describe|template | schema",
+        ),
+    }
+}
+fn run_tool(args: &[String]) -> R<()> {
+    match args.first().map(String::as_str) {
+        Some("index") if args.len() == 1 => {
+            println!("{}", discovery::index()?.dump());
+            Ok(())
+        }
+        Some("domain") if args.len() == 2 => {
+            println!("{}", discovery::domain(&args[1])?.dump());
+            Ok(())
+        }
+        Some("describe") if args.len() == 1 => {
+            println!(
+                "{}",
+                include_str!(concat!(env!("OUT_DIR"), "/job.schema.json"))
+            );
+            Ok(())
+        }
+        Some("describe") => {
+            let mut op: Option<String> = None;
+            let mut domain: Option<String> = None;
+            let mut fields: Option<Vec<String>> = None;
+            let mut with_result = false;
+            let mut i = 1;
+            while i < args.len() {
+                let flag = args[i].as_str();
+                if flag == "--with-result" {
+                    with_result = true;
+                    i += 1;
+                } else if let Some(val) = flag.strip_prefix("--op=") {
+                    op = Some(val.to_owned());
+                    i += 1;
+                } else if flag == "--op" {
+                    i += 1;
+                    op = Some(args.get(i).ok_or("missing --op value")?.clone());
+                    i += 1;
+                } else if let Some(val) = flag.strip_prefix("--domain=") {
+                    domain = Some(val.to_owned());
+                    i += 1;
+                } else if flag == "--domain" {
+                    i += 1;
+                    domain = Some(args.get(i).ok_or("missing --domain value")?.clone());
+                    i += 1;
+                } else if let Some(val) = flag.strip_prefix("--fields=") {
+                    fields = Some(
+                        val.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect(),
+                    );
+                    i += 1;
+                } else if flag == "--fields" {
+                    i += 1;
+                    let val = args.get(i).ok_or("missing --fields value")?;
+                    fields = Some(
+                        val.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect(),
+                    );
+                    i += 1;
+                } else {
+                    return fail(&format!("unknown tool describe argument '{flag}'"));
+                }
+            }
+            if op.is_some() && domain.is_some() {
+                return fail("cannot combine --op and --domain in tool describe");
+            }
+            if let Some(op_name) = op {
+                let res = discovery::describe_op(&op_name, fields.as_deref(), with_result)?;
+                println!("{}", res.dump());
+                Ok(())
+            } else if let Some(dom) = domain {
+                if fields.is_some() {
+                    return fail("--fields requires --op");
+                }
+                let res = discovery::describe_domain(&dom, with_result)?;
+                println!("{}", res.dump());
+                Ok(())
+            } else if with_result || fields.is_some() {
+                fail("--fields and --with-result require --op (or --domain for --with-result)")
+            } else {
+                println!(
+                    "{}",
+                    include_str!(concat!(env!("OUT_DIR"), "/job.schema.json"))
+                );
+                Ok(())
+            }
+        }
+        Some("template") => {
+            let mut target: Option<&str> = None;
+            let mut minimal = false;
+            for arg in &args[1..] {
+                if arg == "--minimal" {
+                    minimal = true;
+                } else if arg.starts_with('-') {
+                    return fail(&format!("unknown tool template flag '{arg}'"));
+                } else if target.is_none() {
+                    target = Some(arg.as_str());
+                } else {
+                    return fail("tool template accepts at most one template name");
+                }
+            }
+            println!("{}", discovery::template(target, minimal)?.dump());
+            Ok(())
+        }
+        _ => fail(
+            "usage: formframe tool [index | domain <domain> | describe [--op <op> [--fields a,b]] [--domain <domain>] [--with-result] | template [list|<op|workflow>] [--minimal]]",
         ),
     }
 }
@@ -487,7 +622,7 @@ fn main() {
             ("error", st(&e.to_string())),
             (
                 "hint",
-                st("Check the input path, JSON and command syntax with tool describe."),
+                st("Check command/fields with: formframe tool index | formframe tool describe --op <op>."),
             ),
         ])
         .dump();

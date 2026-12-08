@@ -80,7 +80,31 @@ fn fields(v: &J, s: &J, defs: &J, name: &str, allow_refs: bool) -> R<()> {
         for (k, v) in obj {
             let field = &s["properties"][k.as_str()];
             if *field == J::Null && s["additionalProperties"] == J::Bool(false) {
-                return fail(&format!("{name}: unknown field '{k}'; check tool describe"));
+                let valid_keys: Vec<&str> = s["properties"]
+                    .obj()
+                    .map(|m| m.keys().map(String::as_str).collect())
+                    .unwrap_or_default();
+                let mut msg = format!("{name}: unknown field '{k}'");
+                if let Some(sugg) = crate::discovery::suggest_closest(k, valid_keys.iter().copied())
+                {
+                    msg.push_str(&format!("; did you mean '{sugg}'?"));
+                }
+                if !valid_keys.is_empty() {
+                    let preview: Vec<&str> = valid_keys.iter().copied().take(8).collect();
+                    msg.push_str(&format!(
+                        "; valid: [{}]{}",
+                        preview.join(", "),
+                        if valid_keys.len() > 8 { ", ..." } else { "" }
+                    ));
+                }
+                return fail(&format!(
+                    "{msg}; {}",
+                    if name.contains('.') {
+                        "check tool describe".to_owned()
+                    } else {
+                        format!("run: formframe tool describe --op {name}")
+                    }
+                ));
             }
             if *v != J::Null {
                 if *field != J::Null {
@@ -137,6 +161,19 @@ pub(crate) fn collect_input_paths(j: &J) -> R<Vec<(String, String)>> {
         && let Ok(p) = j["background"]["image"].s()
     {
         paths.push((format!("missing background image {p}"), p.to_owned()));
+    }
+    match &j["reference"] {
+        J::Str(p) => {
+            paths.push((format!("reference: missing input {p}"), p.to_owned()));
+        }
+        J::Arr(items) => {
+            for item in items {
+                if let Ok(p) = item["image"].s() {
+                    paths.push((format!("reference.image: missing input {p}"), p.to_owned()));
+                }
+            }
+        }
+        _ => {}
     }
     for k in ["views", "views2d"] {
         if let J::Obj(views) = &j[k] {
@@ -284,12 +321,23 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
     }
     let spec = &schema["$defs"][&format!("op_{op}")[..]];
     if *spec == J::Null {
-        return fail(&format!("unknown operation '{op}'; run tool describe"));
+        let all_ops: Vec<&str> = schema["$defs"]
+            .obj()?
+            .keys()
+            .filter_map(|k| k.strip_prefix("op_"))
+            .collect();
+        let mut msg = format!("unknown operation '{op}'; run: formframe tool index");
+        if let Some(sugg) = crate::discovery::suggest_closest(op, all_ops) {
+            msg.push_str(&format!("; did you mean '{sugg}'?"));
+        }
+        return fail(&msg);
     }
     for k in spec["required"].items()? {
         let name = k.s()?;
         if j[name] == J::Null {
-            return fail(&format!("{op}: missing required field '{name}'"));
+            return fail(&format!(
+                "{op}: missing required field '{name}'; run: formframe tool template {op}"
+            ));
         }
     }
     fields(j, spec, &schema["$defs"], op, allow_refs || op == "batch")?;
@@ -378,7 +426,29 @@ fn request_inner(j: &J, allow_refs: bool) -> R<()> {
     }
     for (k, v) in j.obj()? {
         if *v != J::Null && spec["properties"][k.as_str()] == J::Null {
-            return fail(&format!("{op}: unknown field '{k}'; check tool describe"));
+            let valid_keys: Vec<&str> = spec["properties"]
+                .obj()
+                .map(|m| {
+                    m.keys()
+                        .map(String::as_str)
+                        .filter(|p| *p != "op")
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut msg = format!("{op}: unknown field '{k}'");
+            if let Some(sugg) = crate::discovery::suggest_closest(k, valid_keys.iter().copied()) {
+                msg.push_str(&format!("; did you mean '{sugg}'?"));
+            }
+            let preview: Vec<&str> = valid_keys.iter().copied().take(10).collect();
+            if !preview.is_empty() {
+                msg.push_str(&format!(
+                    "; valid fields: [{}]{}",
+                    preview.join(", "),
+                    if valid_keys.len() > 10 { ", ..." } else { "" }
+                ));
+            }
+            msg.push_str(&format!("; run: formframe tool describe --op {op}"));
+            return fail(&msg);
         }
     }
     Ok(())
@@ -463,5 +533,20 @@ mod tests {
         )
         .unwrap();
         assert!(request(&bad_bw).is_err());
+    }
+
+    #[test]
+    fn validation_suggests_typos_and_op_commands() {
+        let bad_field =
+            parse(br#"{"op":"mesh-polish","model":"a.glb","output":"b.glb","bevel_raduis":0.01}"#)
+                .unwrap();
+        let err = request(&bad_field).unwrap_err().to_string();
+        assert!(err.contains("bevel_radius"), "got: {err}");
+        assert!(err.contains("tool describe --op mesh-polish"), "got: {err}");
+
+        let bad_op = parse(br#"{"op":"mesh-polsh","model":"a.glb"}"#).unwrap();
+        let err2 = request(&bad_op).unwrap_err().to_string();
+        assert!(err2.contains("mesh-polish"), "got: {err2}");
+        assert!(err2.contains("tool index"), "got: {err2}");
     }
 }
